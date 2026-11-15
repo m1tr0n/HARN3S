@@ -11,7 +11,8 @@
     "session:check": "node scripts/session-compact.mjs --check",
     "session:compact": "node scripts/session-compact.mjs --force",
     "skills:link": "node scripts/link-agent-skills.mjs",
-    "harness:global": "node scripts/install-global-harness.mjs"
+    "harness:global": "node scripts/install-global-harness.mjs",
+    "bench:ab": "node scripts/ab-benchmark.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

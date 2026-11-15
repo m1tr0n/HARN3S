@@ -7,9 +7,9 @@
 ## 1. Архитектура и ключевые возможности (v3.0)
 
 1. **Поддержка 4 агентных сред без дублирования кода (Zero-Duplication)**:
-   - **Каноническая точка входа**: [`AGENTS.md`](AGENTS.md) ($\le 80$ строк, $<800$ токенов) + указатели [`CLAUDE.md`](CLAUDE.md), [`GEMINI.md`](GEMINI.md) и [`.cursor/rules/harness.mdc`](.cursor/rules/harness.mdc).
-   - **Единое системное ядро**: [`harness/global/core.mjs`](harness/global/core.mjs) реализует атомарную запись JSON (`writeAtomicJson` через `tmp + fsync + POSIX rename`) и рекурсивный парсер shell-команд (разворачивающий `$(...)` любой глубины вложенности, backticks, `bash -c`, `eval`, `xargs`, `find -exec` и нормализующий глобальные флаги `git -C` / `--no-pager`).
-   - **Zero-Spawn In-Process диспетчеризация**: адаптер [`.claude/hooks/agy-adapter.mjs`](.claude/hooks/agy-adapter.mjs) вызывает все 6 хуков (`guard-bash`, `guard-docs`, `session-start`, `handoff`, `after-docs`, `stop-checks`) напрямую в памяти одного процесса (`< 5 мс` вместо каскадного спавна подпроцессов).
+   - **Каноническая точка входа**: [`AGENTS.md`](AGENTS.md) ($\le 80$ строк) + [`CLAUDE.md`](CLAUDE.md), [`GEMINI.md`](GEMINI.md), [`.cursor/rules/harness.mdc`](.cursor/rules/harness.mdc) и [`docs/MODEL-RULES.md`](docs/MODEL-RULES.md) (суммарный статический бюджет жёстко ограничен порогом $\le 1100$ токенов через `rules:check`).
+   - **Единое системное ядро**: [`harness/global/core.mjs`](harness/global/core.mjs) реализует атомарную запись JSON (`writeAtomicJson` через `tmp + fsync + POSIX rename`), рекурсивный парсер shell-команд (`$(...)`, backticks, `bash -c`, `eval`, `xargs`, `find -exec`, POSIX-склейка кавычек `.e""nv`) и позиционную проверку аргументов `cp`/`install`/`ln` (не блокирует `cp AGENTS.md /tmp/...`, блокирует перезапись защищённых файлов). Динамические векторы (`$VAR`, `base64 -d | sh`, непрозрачные скрипты) документированы как граница OS-sandbox и Antigravity `Request Review`.
+   - **Zero-Spawn In-Process диспетчеризация**: адаптер [`.claude/hooks/agy-adapter.mjs`](.claude/hooks/agy-adapter.mjs) вызывает все 7 хуков (`guard-bash`, `guard-docs`, `guard-read`, `session-start`, `handoff`, `after-docs`, `stop-checks`) напрямую в памяти одного процесса (`< 5 мс` вместо каскадного спавна подпроцессов).
    - **Универсальный рубеж коммита**: [`.githooks/pre-commit`](.githooks/pre-commit) автоматически запускает `rules-check.ts` и `floor-guard.mjs --staged` даже в тех средах, где нет `PreToolUse`-хуков (Codex CLI, Cursor, ручной `git commit`).
 2. **Разделение контекстного давления и паттерн `Elephant-Goldfish`**:
    - Правила для основного агента-кодера в [`docs/MODEL-RULES.md`](docs/MODEL-RULES.md) предельно компактны.
@@ -25,8 +25,9 @@
 
 | Команда | Назначение |
 | :--- | :--- |
-| `npm test` | Запуск граничных unit- и интеграционных тестов обвязки ([`tests/harness-v3.test.mjs`](tests/harness-v3.test.mjs)) |
-| `npm run rules:check` | Детерминированная проверка `SESSION.md`, append-only `DECISIONS.md`, `PROTECTED.txt` и синхронизации скиллов |
+| `npm test` | Запуск unit-, интеграционных и red-team тестов ([`tests/harness-v3.test.mjs`](tests/harness-v3.test.mjs), [`tests/redteam.test.mjs`](tests/redteam.test.mjs)) |
+| `npm run bench:ab` | 3-плечевой A/B-бенчмарк (`no-harness` vs `v1` vs `current`) и раннер 10 задач ([`benchmarks/tasks.json`](benchmarks/tasks.json)) |
+| `npm run rules:check` | Детерминированная проверка `SESSION.md`, бюджета $\le 1100$ токенов, append-only `DECISIONS.md`, `PROTECTED.txt` и синхронизации скиллов |
 | `npm run floor:check` | Проверка `git diff` на отсутствие подавлений линтера/типов/тестов (`Floor Guard`) |
 | `npm run self-search` | Профайлер контекстного бюджета (`HarnessTax` / лимит 24 КБ) и майнер JSONL-транскриптов сессий |
 | `npm run session:check` | Проверка размера ($\le 4000$ символов), структуры и `sha256`-дайджеста [`docs/SESSION.md`](docs/SESSION.md) |

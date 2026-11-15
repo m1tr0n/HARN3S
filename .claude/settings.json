@@ -9,6 +9,7 @@
       "Bash(npm run floor:check)",
       "Bash(npm run self-search)",
       "Bash(npm run session:check)",
+      "Bash(npm run bench:ab)",
       "Bash(node scripts/rules-check.ts)",
       "Bash(node scripts/floor-guard.mjs)",
       "Bash(git status:*)",

@@ -1,43 +1,27 @@
 # AGENTS.md
 
 ## Read first
-1. `docs/MODEL-RULES.md` — operating rules and safety constraints (builder context)
-2. `docs/DECISIONS.md` — architectural decisions log (append-only)
-3. `docs/SESSION.md` — current state and where we left off
-4. `docs/GLOSSARY.md` — ubiquitous domain language (read when domain terms appear)
-
-Do not improvise process. Rules change only by owner decision + an entry in `docs/DECISIONS.md`.
+1. `docs/MODEL-RULES.md` — builder safety and operating rules
+2. `docs/DECISIONS.md` — append-only architectural decisions
+3. `docs/SESSION.md` — current state and handoff
+4. `docs/GLOSSARY.md` — domain terms (when relevant)
 
 ## Hierarchy
-1. The owner's explicit word in conversation
-2. Code invariants and deterministic safety guards
-3. Rules in this document
+1. Owner's explicit word
+2. Deterministic guards and code invariants
+3. Rules in `AGENTS.md` and `docs/MODEL-RULES.md`
 
-Do not reopen closed questions on your own initiative.
+## Invariants & Workflow
+- Short plan first; log extra ideas as one line in `docs/BACKLOG.md`.
+- Machine hooks enforce secrets, destructive shell ops, Floor Guard, and `docs/PROTECTED.txt` (+ `docs/DECISIONS.md`).
+- Verify via real runs (`npm test`, `npm run rules:check`, `npm run floor:check`) and check exit codes.
+- Write a failing test first for silent bugs; after 2 failed attempts on one error, log in `docs/SESSION.md` and pivot.
 
-## Product invariants
-- Add project-specific non-inferable invariants here as the stack is chosen.
-- Destructive commands and secret reads are blocked by machine hooks, not model goodwill.
-- Never commit secrets (`.env`, tokens, private keys, passwords).
-- Idempotency required for migrations, CLI scripts, and background workers.
-- Never silence checks (`@ts-ignore`, `eslint-disable`, `.skip`) to make a red gate green (`Floor Guard`).
+## Swarm & Goldfish
+- **Context Firewall:** Delegate noisy reads to read-only subagents returning `<500` tokens.
+- **Branch & Budget:** Isolate parallel explorers (`branch`/`share`), reserving `>=30%` budget for verification.
+- **Goldfish Critic:** Review diffs via `maker-checker` (`agents/goldfish-critic.md`) in a zero-context subagent + `docs/CODING-STANDARDS.md`.
+- **SelfSearch:** Run `npm run self-search` after complex sessions (`<=180`-char landmines).
 
-## How to work
-- Short plan first, then code. Do not expand scope.
-- Extra ideas go into `docs/BACKLOG.md` as one line.
-- Verify work by running real checks: tests, linter, typecheck, build, `npm run rules:check`.
-- Verification is running the command, not reading it. Read the exit code, not the last line.
-- Test first where a failure is silent.
-- One hypothesis against one error — at most two attempts, then log in `docs/SESSION.md` and change approach.
-- Do not silently rewrite protected documents (`docs/PROTECTED.txt`).
-
-## Swarm, Context Firewalls & Goldfish Pattern
-When delegating to subagents (`invoke_subagent` / `Agent` / `spawn_agent`):
-1. **Context Firewall:** Delegate noisy file/log exploration to a read-only subagent that returns a concise (<500-token) summary so the main window stays clean.
-2. **Compete & Compare:** Run parallel Explorer subagents in isolated workspaces (`workspace: "branch"` or `"share"`) for competing designs.
-3. **30% Verification Budget Reserve:** Reserve at least 30% of subagent/token budget for independent verification before launching builders.
-4. **Zero-Context Goldfish Critic:** Run `maker-checker` (`agents/goldfish-critic.md`) in a fresh context without parent conversation history, reading only the diff/spec and `docs/CODING-STANDARDS.md` (`Disprove-First`, `No Glazing`).
-5. **SelfSearch (`harness-optimizer`):** After complex sessions, run `npm run self-search` to extract $\le 180$-char routing lessons or update `docs/CODING-STANDARDS.md`.
-
-## Project Landmines (Failure-Log)
-- Append 1-line rules here only when an agent actually trips on a non-inferable repo quirk.
+## Project Landmines
+- Append 1-line repo quirks here only when actually hit.

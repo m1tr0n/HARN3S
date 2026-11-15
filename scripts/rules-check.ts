@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, existsSync, readdirSync, lstatSync } from "node:fs";
 import path from "node:path";
+import { BUDGET_CAPS, measureStaticBudget } from "./harness-metrics.mjs";
 
 type Check = { name: string; run: () => string | null };
 
@@ -75,6 +76,13 @@ const checks: Check[] = [
       if (lines > 80) return `AGENTS.md has ${lines} lines (limit 80 to prevent HarnessTax context bloat)`;
       if (bytes > 24_000) return `AGENTS.md is ${bytes} bytes (limit 24,000 bytes)`;
       return null;
+    },
+  },
+  {
+    name: `static context budget <= ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS} rule tokens & <= ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS} idle skill tokens`,
+    run: () => {
+      const budget = measureStaticBudget(ROOT);
+      return budget.failures.length ? budget.failures.join("; ") : null;
     },
   },
   {

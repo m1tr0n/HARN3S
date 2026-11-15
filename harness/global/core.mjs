@@ -1,8 +1,8 @@
-// Unified Systems Core of the Universal OO-Harness v3.0.
+// Unified Systems Core of the Universal OO-Harness.
 // Shared between the global layer (~/.agent-harness/) and project hooks (.claude/hooks/*.mjs):
 //   1. Atomic JSON persistence (temp-file + fsync + POSIX renameat) for lock-free subagent safety.
-//   2. Recursive shell command analyzer (heredoc stripping, $(...), backticks, bash -c / eval / xargs
-//      unwrapping, and git global flag normalization).
+//   2. Quote-aware recursive shell command analyzer (heredoc stripping, balanced $(...), backticks,
+//      bash -c / eval / xargs / find -exec unwrapping, command wrappers, and git flag normalization).
 //   3. Secret-file & protected-document mutation enforcement.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -15,7 +15,6 @@ import {
   readFileSync,
   renameSync,
   unlinkSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import os from "node:os";
@@ -30,7 +29,7 @@ export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it
 export const reasonFor = (why) => `Refused by the harness: ${why}. ${REFUSAL_TAIL}`;
 export const SECRET_READ = "that file holds secrets (.env, private key, credentials); ask the owner for the specific non-secret configuration instead";
 
-// --- 1. Atomic JSON Persistence (Race-Free across Parallel Subagents) -------
+// --- 1. Atomic JSON Persistence ---------------------------------------------
 
 /**
  * Atomically writes JSON to `filePath` via a sibling temporary file, fsync, and POSIX rename.
@@ -75,7 +74,7 @@ export function updateJsonState(filePath, mutator, fallback = {}) {
   try {
     writeAtomicJson(filePath, next);
   } catch {
-    /* non-fatal state write */
+    /* non-fatal best-effort state write */
   }
   return next;
 }
@@ -88,7 +87,7 @@ const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$
 export function isSecretName(name) {
   const cleaned = String(name ?? "").trim().replace(/^["']|["']$/g, "");
   if (!cleaned || cleaned.startsWith("-")) return false;
-  const base = cleaned.split(/[\\/]/).pop();
+  const base = path.posix.basename(cleaned.replace(/\\/g, "/"));
   if (!base) return false;
   if (/^\.env(\..+)?$/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
   if (/^id_(rsa|dsa|ecdsa|ed25519)$/i.test(base)) return true;
@@ -96,7 +95,7 @@ export function isSecretName(name) {
   return /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
 }
 
-// --- 3. Recursive Shell Command Analyzer ------------------------------------
+// --- 3. Quote-Aware Shell Tokenizer & Recursive Unwrapper -------------------
 
 const READERS = new Set([
   "cat", "type", "more", "less", "head", "tail", "get-content", "gc", "bat", "nl", "strings", "xxd", "od",
@@ -104,27 +103,62 @@ const READERS = new Set([
   "source", ".",
 ]);
 
-/** Strip heredoc bodies (`<< EOF ... EOF`) so literal text inside heredocs never triggers false positives. */
+/** Strip terminated unquoted heredoc bodies (`<< EOF ... EOF`) line-by-line while preserving opener commands and unterminated lines. */
 export function stripHeredocs(command) {
-  const opener = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
-  let kept = "";
-  let rest = String(command ?? "");
-  for (let i = 0; i < 20; i++) {
-    const found = opener.exec(rest);
-    if (!found) break;
-    kept += rest.slice(0, found.index) + "\n";
-    const body = rest.slice(found.index + found[0].length);
-    const terminator = new RegExp("\n[ \t]*" + found[2] + "[ \t]*(?:\n|$)");
-    const end = terminator.exec(body);
-    if (!end) return kept;
-    rest = body.slice(end.index + end[0].length);
+  const lines = String(command ?? "").split(/\r?\n/);
+  const out = [];
+  const pending = [];
+  let heldBody = [];
+
+  for (const line of lines) {
+    if (pending.length > 0) {
+      heldBody.push(line);
+      const { tag, stripTabs } = pending[0];
+      const norm = stripTabs ? line.replace(/^\t+/, "") : line;
+      if (norm === tag) {
+        pending.shift();
+        if (pending.length === 0) heldBody = [];
+      }
+      continue;
+    }
+
+    let kept = "";
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === "\\" && !inSingle && i + 1 < line.length) {
+        kept += line.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      if (c === "'" && !inDouble) { inSingle = !inSingle; kept += c; continue; }
+      if (c === '"' && !inSingle) { inDouble = !inDouble; kept += c; continue; }
+      if (!inSingle && !inDouble && c === "#") {
+        kept += line.slice(i);
+        break;
+      }
+      if (!inSingle && !inDouble && c === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+        const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line.slice(i));
+        if (m) {
+          pending.push({ tag: m[3], stripTabs: m[1] === "-" });
+          i += m[0].length - 1;
+          continue;
+        }
+      }
+      kept += c;
+    }
+    out.push(kept);
   }
-  return kept + rest;
+
+  // Never drop commands when a delimiter lacks a closing terminator line.
+  if (pending.length > 0 && heldBody.length > 0) out.push(...heldBody);
+  return out.join("\n");
 }
 
 /**
  * Extracts all balanced `$(...)`, `<(...)`, and `>(...)` subshell expressions from `text`,
- * correctly handling nested parentheses such as `$(node -e "fs.writeFileSync('AGENTS.md', 'x')")`.
+ * respecting single/double quotes and backslash escapes.
  */
 export function extractBalancedSubshells(text) {
   const results = [];
@@ -132,7 +166,6 @@ export function extractBalancedSubshells(text) {
   for (let i = 0; i < str.length - 2; i++) {
     const ch = str[i];
     if ((ch === "$" || ch === "<" || ch === ">") && str[i + 1] === "(") {
-      // Skip arithmetic expansion $(( ... )) opener
       if (ch === "$" && str[i + 2] === "(") continue;
       let depth = 1;
       let inSingle = false;
@@ -160,9 +193,160 @@ export function extractBalancedSubshells(text) {
   return results;
 }
 
+/** Splits a shell string by top-level `;`, `\n`, `&`, `&&`, `||`, `|` outside quotes and compound groups. */
+export function splitShellPipeline(text) {
+  const str = String(text ?? "");
+  const parts = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i];
+    if (c === "\\" && !inSingle) {
+      i++;
+      continue;
+    }
+    if (c === "'" && !inDouble) { inSingle = !inSingle; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (inSingle || inDouble) continue;
+
+    if (c === "(") { parenDepth++; continue; }
+    if (c === ")" && parenDepth > 0) { parenDepth--; continue; }
+    if (c === "{" && (i === 0 || /[\s;|&(\n]/.test(str[i - 1])) && /[\s\n]/.test(str[i + 1] ?? "")) {
+      braceDepth++;
+      continue;
+    }
+    if (c === "}" && braceDepth > 0 && /[\s;\n]/.test(str[i - 1] ?? "")) {
+      braceDepth--;
+      continue;
+    }
+    if (parenDepth > 0 || braceDepth > 0) continue;
+
+    if (c === ";" || c === "\n" || c === "\r") {
+      const seg = str.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      start = i + 1;
+    } else if ((c === "&" && str[i + 1] === "&") || (c === "|" && str[i + 1] === "|")) {
+      const seg = str.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      i++;
+      start = i + 1;
+    } else if (c === "|" || (c === "&" && str[i - 1] !== ">" && str[i - 1] !== "<" && str[i + 1] !== ">")) {
+      const seg = str.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Tokenizes a shell command segment into unquoted words, collapsing adjacent quotes
+ * (e.g., `.e""nv` -> `.env`) and splitting unquoted redirection tokens (`>`, `>>`, `<`).
+ */
+export function tokenizeShellArgs(segment) {
+  const str = String(segment ?? "");
+  const tokens = [];
+  let cur = "";
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  const flush = () => {
+    if (hasToken) {
+      tokens.push(cur);
+      cur = "";
+      hasToken = false;
+    }
+  };
+
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i];
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+      else cur += c;
+      hasToken = true;
+      continue;
+    }
+    if (inDouble) {
+      if (c === "\\" && i + 1 < str.length && /["\\$`\n]/.test(str[i + 1])) {
+        cur += str[++i];
+      } else if (c === '"') {
+        inDouble = false;
+      } else {
+        cur += c;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (c === "\\" && i + 1 < str.length) {
+      cur += str[++i];
+      hasToken = true;
+      continue;
+    }
+    if (c === "'") { inSingle = true; hasToken = true; continue; }
+    if (c === '"') { inDouble = true; hasToken = true; continue; }
+    if (/\s/.test(c)) { flush(); continue; }
+
+    // Split unquoted redirection operators (>>, >, <, 1>, 2>, &>) cleanly
+    if (c === ">" || c === "<") {
+      if (hasToken && /^[012&]$/.test(cur)) {
+        cur += c;
+        if (c === ">" && str[i + 1] === ">") cur += str[++i];
+        flush();
+      } else {
+        flush();
+        let op = c;
+        if (c === ">" && str[i + 1] === ">") op += str[++i];
+        tokens.push(op);
+      }
+      continue;
+    }
+
+    cur += c;
+    hasToken = true;
+  }
+  flush();
+  return tokens;
+}
+
+/** Strips leading env assignments and wrapper commands (`sudo`, `env`, `command`, `nohup`, `time`). */
+function unwrapCommandTokens(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx++;
+      continue;
+    }
+    const base = path.posix.basename(tok.replace(/\\/g, "/")).toLowerCase();
+    if (base === "sudo" || base === "command" || base === "env" || base === "nohup" || base === "time") {
+      idx++;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const fl = tokens[idx];
+        if ((base === "sudo" && (fl === "-u" || fl === "-g")) || (base === "env" && (fl === "-u" || fl === "-C"))) {
+          idx += 2;
+        } else {
+          idx++;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  if (idx >= tokens.length) return { bin: "", args: [], all: [] };
+  const bin = path.posix.basename(tokens[idx].replace(/\\/g, "/")).toLowerCase();
+  return { bin, args: tokens.slice(idx + 1), all: tokens.slice(idx) };
+}
+
 /**
  * Recursively extracts all executable command segments, including nested `$(...)` subshells,
- * backticks `` `...` ``, process substitutions `<(...)`, and dynamic evaluators (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`).
+ * backticks `` `...` ``, process substitutions, and dynamic evaluators (`bash -c`, `eval`, `xargs`, `find -exec`).
  */
 export function segments(command) {
   const clean = stripHeredocs(command);
@@ -170,151 +354,472 @@ export function segments(command) {
   const seen = new Set();
   const result = [];
 
-  while (queue.length > 0 && result.length < 120) {
+  while (queue.length > 0 && result.length < 150) {
     const current = queue.shift();
     if (!current || seen.has(current)) continue;
     seen.add(current);
 
-    // 1. Extract balanced $(...) and <(...) / >(...) subshells (supports nested parens)
-    for (const inner of extractBalancedSubshells(current)) {
-      queue.push(inner);
-    }
-    // 2. Extract `...` backtick subshells
+    for (const inner of extractBalancedSubshells(current)) queue.push(inner);
     for (const match of current.matchAll(/`([^`]+)`/g)) {
       if (match[1]) queue.push(match[1]);
     }
 
-    // 3. Split by shell control operators
-    const parts = current
-      .split(/&&|\|\||;|\||\r?\n/)
-      .map((s) => s.trim().replace(/\s+/g, " "))
-      .filter(Boolean);
-
-    for (const part of parts) {
+    for (const part of splitShellPipeline(current)) {
+      if (part.startsWith("(") && part.endsWith(")") && !part.startsWith("((")) {
+        const inner = part.slice(1, -1).trim();
+        if (inner) queue.push(inner);
+      } else if (/^\{\s+[\s\S]*[\s;]\}$/.test(part)) {
+        const inner = part.slice(1, -1).trim();
+        if (inner) queue.push(inner);
+      }
       result.push(part);
+      const tokens = tokenizeShellArgs(part);
+      const { bin, args } = unwrapCommandTokens(tokens);
 
-      // 4. Unwrap `bash -c "..."`, `sh -c '...'`, `zsh -c "..."`, `eval "..."`
-      const shellEval = part.match(/^(?:(?:\/usr\/bin\/|\/bin\/)?(?:ba|z|da|k)?sh|eval)\s+(?:-[a-zA-Z]*c\s+)?(["'])(.+)\1$/);
-      if (shellEval?.[2]) queue.push(shellEval[2]);
-
-      // 5. Unwrap `xargs <cmd>` and `find ... -exec <cmd>`
-      const xargsMatch = part.match(/^xargs\s+(?:-[a-zA-Z0-9]+\s+(?:\S+\s+)?)*(.+)$/);
-      if (xargsMatch?.[1]) queue.push(xargsMatch[1]);
-      const findExecMatch = part.match(/^find\s+.*\s-exec(?:dir)?\s+(.+?)\s*(?:\\;|;\s*$|\+\s*$)/);
-      if (findExecMatch?.[1]) queue.push(findExecMatch[1]);
+      if (/^(?:ba|z|da|k)?sh$/.test(bin)) {
+        const cIdx = args.findIndex((a) => /^-[a-zA-Z]*c$/.test(a));
+        if (cIdx !== -1 && args[cIdx + 1]) queue.push(args[cIdx + 1]);
+      } else if (bin === "eval" && args.length > 0) {
+        queue.push(args.join(" "));
+      } else if (bin === "xargs" && args.length > 0) {
+        let i = 0;
+        const VALUE_FLAGS = new Set(["-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-s", "-a"]);
+        while (i < args.length && args[i].startsWith("-")) {
+          if (VALUE_FLAGS.has(args[i])) i += 2;
+          else i++;
+        }
+        if (i < args.length) queue.push(args.slice(i).join(" "));
+      } else if (bin === "find") {
+        const exIdx = args.findIndex((a) => a === "-exec" || a === "-execdir");
+        if (exIdx !== -1) {
+          const endIdx = args.findIndex((a, idx) => idx > exIdx && (a === ";" || a === "+"));
+          const slice = args.slice(exIdx + 1, endIdx === -1 ? undefined : endIdx);
+          if (slice.length > 0) queue.push(slice.join(" "));
+        }
+      }
     }
   }
   return result;
 }
 
-/**
- * Strips global git flags (`-C <dir>`, `-c <key=val>`, `--git-dir=...`, `--work-tree=...`, `--no-pager`)
- * so `git -C . reset --hard` or `git --no-pager push -f` cannot bypass subcommand inspection.
- */
-function normalizeGitSubcommand(words) {
-  let idx = 0;
-  if (words[idx] === "env") {
-    idx++;
-    while (idx < words.length && /^[a-z_][a-z0-9_]*=/i.test(words[idx])) idx++;
+// --- 4. Protected Path Matching & Git / FS Guard Rules ----------------------
+
+function normalizeRelative(raw) {
+  const s = String(raw ?? "").replace(/\\/g, "/");
+  return s === "/" ? "/" : s.replace(/\/+$/, "");
+}
+
+function matchesProtectedPath(token, target, root = null) {
+  const raw = String(token ?? "").trim();
+  if (!raw || raw.startsWith("-") || raw.includes("*")) return false;
+  const norm = raw.replace(/\\/g, "/");
+  if (root) {
+    const rel = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
+    return rel === target;
   }
-  const bin = (words[idx] ?? "").split("/").pop();
+  if (path.posix.isAbsolute(norm)) return false;
+  const cleanRel = path.posix.normalize(norm).replace(/^\.\//, "").replace(/\/+$/, "");
+  return cleanRel === target;
+}
+
+function parseCopyTargets(args) {
+  const VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix"]);
+  let targetDir = null;
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--target-directory=")) {
+      targetDir = a.slice("--target-directory=".length);
+      continue;
+    }
+    if (a === "-t" || a === "--target-directory") {
+      targetDir = args[++i] ?? null;
+      continue;
+    }
+    if (VALUE_FLAGS.has(a)) {
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) continue;
+    positional.push(a);
+  }
+  return { targetDir, positional };
+}
+
+function checkProtectedMutation(tokens, text, protectedSet, root) {
+  if (protectedSet.size === 0) return null;
+  const protectedList = [...protectedSet];
+  const hitOf = (tok) => protectedList.find((target) => matchesProtectedPath(tok, target, root)) ?? null;
+
+  // 1. Shell output redirections (outside quotes — handled by tokenizeShellArgs)
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (/^(?:[012&]?>>?)$/.test(tokens[i])) {
+      const hit = hitOf(tokens[i + 1]);
+      if (hit) return hit;
+    }
+  }
+
+  const { bin, args } = unwrapCommandTokens(tokens);
+  if (!bin) return null;
+
+  // 2. tee / dd of=
+  if (bin === "tee") {
+    for (const a of args) {
+      if (!a.startsWith("-")) {
+        const hit = hitOf(a);
+        if (hit) return hit;
+      }
+    }
+  }
+  if (bin === "dd") {
+    for (const a of args) {
+      if (a.startsWith("of=")) {
+        const hit = hitOf(a.slice(3));
+        if (hit) return hit;
+      }
+    }
+  }
+
+  // 3. cp / install / ln: only destination paths count (never block reading source like `cp AGENTS.md /tmp/backup.md`)
+  if (bin === "cp" || bin === "install" || bin === "ln") {
+    const { targetDir, positional } = parseCopyTargets(args);
+    if (targetDir) {
+      const hitDir = hitOf(targetDir);
+      if (hitDir) return hitDir;
+      const dirClean = normalizeRelative(targetDir);
+      for (const src of positional) {
+        const combined = dirClean === "." ? path.posix.basename(src) : `${dirClean}/${path.posix.basename(src)}`;
+        const hit = hitOf(combined);
+        if (hit) return hit;
+      }
+    } else if (positional.length >= 2) {
+      const dst = positional[positional.length - 1];
+      const hitDst = hitOf(dst);
+      if (hitDst) return hitDst;
+      const dstClean = normalizeRelative(dst);
+      for (const src of positional.slice(0, -1)) {
+        const combined = dstClean === "." ? path.posix.basename(src) : `${dstClean}/${path.posix.basename(src)}`;
+        const hit = hitOf(combined);
+        if (hit) return hit;
+      }
+    } else if (bin === "ln" && positional.length === 1) {
+      const hit = hitOf(path.posix.basename(positional[0].replace(/\\/g, "/")));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  // 4. mv: both source (removal) and destination (overwrite) affect protected paths
+  if (bin === "mv") {
+    const { targetDir, positional } = parseCopyTargets(args);
+    for (const p of positional) {
+      const hit = hitOf(p);
+      if (hit) return hit;
+    }
+    if (targetDir) {
+      const dirClean = normalizeRelative(targetDir);
+      for (const src of positional) {
+        const combined = dirClean === "." ? path.posix.basename(src) : `${dirClean}/${path.posix.basename(src)}`;
+        const hit = hitOf(combined);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  // 5. rm / unlink / shred / truncate / chmod
+  if (bin === "rm" || bin === "unlink" || bin === "shred" || bin === "truncate") {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (bin === "truncate" && (a === "-s" || a === "--size")) { i++; continue; }
+      if (a.startsWith("-")) continue;
+      const hit = hitOf(a);
+      if (hit) return hit;
+    }
+  }
+
+  // 6. sed -i / perl -i
+  if (bin === "sed" || bin === "perl") {
+    const inPlace = args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"));
+    if (inPlace) {
+      for (const a of args) {
+        if (a.startsWith("-")) continue;
+        const hit = hitOf(a);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  // 7. Inline script writers
+  if (/^(node|python3?|ruby|perl|bun|deno)$/.test(bin) && args.some((a) => a === "-e" || a === "-c" || a === "eval")) {
+    if (/\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync)\b/.test(text)) {
+      for (const target of protectedList) {
+        const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`["'](\\./)?${escaped}["']`).test(text)) return target;
+      }
+    }
+  }
+
+  return null;
+}
+
+/** Strips global git flags (`-C <dir>`, `-c k=v`, `--no-pager`) while recording `-c` config overrides. */
+function normalizeGitSubcommand(tokens) {
+  const { bin, args } = unwrapCommandTokens(tokens);
   if (bin !== "git") return null;
-  idx++;
+  let idx = 0;
+  const overrides = [];
   const FLAGS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
-  while (idx < words.length && words[idx].startsWith("-")) {
-    const flag = words[idx];
-    if (FLAGS_WITH_VALUE.has(flag)) {
+  while (idx < args.length && args[idx].startsWith("-")) {
+    const flag = args[idx];
+    if (flag === "-c" && args[idx + 1]) {
+      overrides.push(args[idx + 1]);
+      idx += 2;
+    } else if (flag.startsWith("-c") && flag.length > 2) {
+      overrides.push(flag.slice(2));
+      idx += 1;
+    } else if (FLAGS_WITH_VALUE.has(flag)) {
       idx += 2;
     } else {
       idx += 1;
     }
   }
-  return idx < words.length ? words.slice(idx) : null;
+  return idx < args.length || overrides.length > 0 ? { args: args.slice(idx), overrides } : null;
 }
 
-/**
- * Unified command security analyzer. Returns a refusal reason string or null.
- * @param {string} command
- * @param {{ protectedPaths?: string[] }} [options]
- */
-export function refusalFor(command, options = {}) {
-  const executable = stripHeredocs(command);
-  const protectedPaths = options.protectedPaths ?? [];
-  const allSegments = segments(command);
-  const candidateTexts = [executable, ...allSegments];
-
-  // Check protected paths against shell redirection, in-place mutation, deletion, git checkout/restore,
-  // or inline script writes across both the outer command and all recursively unwrapped subshells.
-  for (const target of protectedPaths) {
-    if (target === "docs/DECISIONS.md") continue;
-    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const redirectRe = new RegExp(`(>>?|\\btee\\b(\\s+-a)?|\\bdd\\b[^;|&\\n]*\\bof=)\\s*["']?(\\./)?${escaped}(\\b|$)`);
-    const inPlaceRe = new RegExp(
-      `\\b(sed\\s+-i|perl\\s+-i|cp\\b.*\\s|mv\\b.*\\s|install\\b.*\\s|rm\\b|unlink\\b|shred\\b|truncate\\b|git\\s+(?:[^;|&\\n]*\\s)?(?:checkout|restore)\\b)[^;|&\\n]*["']?(\\./)?${escaped}(\\b|$)`
-    );
-    const scriptNameRe = new RegExp(`["'](\\./)?${escaped}["']`);
-
-    for (const text of candidateTexts) {
-      const redirectHit = redirectRe.test(text);
-      const inPlaceOrCopyHit = inPlaceRe.test(text);
-      const inlineScriptWriteHit =
-        /\b(node|python3?|ruby|perl|bun|deno)\s+(-e|-c|eval)\b/.test(text) &&
-        /\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync)\b/.test(text) &&
-        scriptNameRe.test(text);
-      if (redirectHit || inPlaceOrCopyHit || inlineScriptWriteHit) {
-        return `${target} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`;
+function checkGitCommand(parsedGit, protectedSet, root) {
+  for (const kv of parsedGit.overrides) {
+    const eq = kv.indexOf("=");
+    if (eq !== -1 && kv.slice(0, eq).trim().toLowerCase() === "core.hookspath") {
+      if (kv.slice(eq + 1).trim() !== ".githooks") {
+        return "overriding `core.hooksPath` via `git -c` disables pre-commit enforcement";
       }
     }
   }
+  const git = parsedGit.args;
+  if (git.length === 0) return null;
+  const sub = git[0]?.toLowerCase();
+  const rest = git.slice(1);
+  const restLower = rest.map((w) => w.toLowerCase());
+  const isTreeWildcard = (w) => {
+    if (w === ":/") return true;
+    const c = w.replace(/\\/g, "/").replace(/\/+$/, "");
+    return c === "." || c === ".." || c === "*";
+  };
 
-  for (const seg of allSegments) {
-    const s = seg.toLowerCase();
-    const rawWords = seg.split(" ");
-    const words = s.split(" ");
-    const git = normalizeGitSubcommand(rawWords);
-    if (git) {
-      const sub = git[0]?.toLowerCase();
-      const rest = git.slice(1);
-      const restLower = rest.map((w) => w.toLowerCase());
-      if (sub === "reset" && restLower.includes("--hard")) return "`git reset --hard` discards uncommitted work irreversibly";
-      if (sub === "push" && restLower.some((w) => w === "-f" || w.startsWith("--force") || /^\+\S/.test(w))) return "a force-push rewrites shared history";
-      if (sub === "clean" && restLower.some((w) => /^-[a-z]*f/.test(w) || w === "--force")) return "`git clean -f` deletes untracked files irreversibly";
-      if ((sub === "checkout" && restLower.includes("--") && restLower.includes(".")) || (sub === "restore" && restLower.includes(".") && !restLower.includes("--staged"))) {
-        return "discarding every change in the tree is irreversible";
+  if (sub === "reset" && restLower.includes("--hard")) {
+    return "`git reset --hard` discards uncommitted work irreversibly";
+  }
+  if (sub === "push") {
+    if (restLower.includes("--no-verify")) return "`--no-verify` bypasses verification hooks";
+    if (restLower.some((w) => w === "-f" || w.startsWith("--force") || /^\+[^+]/.test(w))) {
+      return "a force-push rewrites shared history";
+    }
+  }
+  if (sub === "commit") {
+    const VALUE_FLAGS = new Set(["-m", "-F", "-C", "-c", "-t", "-p", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--pathspec-from-file"]);
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === "--") break;
+      if (VALUE_FLAGS.has(a)) { i++; continue; }
+      if (a === "--no-verify") {
+        return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)";
       }
-      if (sub === "add" && restLower.some((w) => w === "." || w === "-a" || w === "--all" || w === ":/")) {
-        return "`git add .` / `-A` stages secrets and stray files; stage files by name";
+      if (/^-[a-zA-Z0-9]+$/.test(a)) {
+        for (const ch of a.slice(1)) {
+          if ("mFCctp".includes(ch)) break; // attached argument (e.g. `-mnew`), not another flag
+          if (ch === "n") {
+            return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)";
+          }
+        }
       }
-      if (sub === "branch" && rest.includes("-D")) return "`git branch -D` deletes an unmerged branch";
     }
-
-    if (/^(?:sudo\s+)?(rm|remove-item|ri|del|rd|rmdir)\b/.test(s)) {
-      const recursive = /(\s-[a-z]*r[a-z]*\b|\s--recursive\b|\s-recurse\b|\s\/s\b)/.test(s);
-      const target = /\s(\/|~|\.|\.\.|\*|\$home|[a-z]:[\\/]?|~[\\/])(\s|$)/.test(s + " ");
-      if (recursive && target) return "a recursive delete of a root, the home directory or the whole project";
+  }
+  if (sub === "merge" && restLower.includes("--no-verify")) {
+    return "`git merge --no-verify` bypasses verification hooks";
+  }
+  if (sub === "clean" && restLower.some((w) => /^-[a-z]*f/.test(w) || w === "--force")) {
+    return "`git clean -f` deletes untracked files irreversibly";
+  }
+  if (sub === "stash" && restLower.some((w) => w === "drop" || w === "clear")) {
+    return "`git stash drop/clear` permanently discards stashed changes";
+  }
+  if (sub === "add" && restLower.some((w) => w === "-a" || w === "--all" || w === ":/" || isTreeWildcard(w))) {
+    return "`git add .` / `-A` stages secrets and stray files; stage files by name";
+  }
+  if (sub === "branch" && rest.includes("-D")) {
+    return "`git branch -D` deletes an unmerged branch";
+  }
+  if (sub === "config" && restLower.includes("core.hookspath")) {
+    const isRead = restLower.includes("--get") || restLower.includes("--get-all") || restLower.includes("-l") || restLower.includes("--list");
+    const isUnset = restLower.some((w) => w.startsWith("--unset") || w === "--remove-section");
+    if (isUnset) return "unsetting `core.hooksPath` disables the repository pre-commit guard";
+    if (!isRead) {
+      const pos = rest.filter((w) => !w.startsWith("-"));
+      const kIdx = pos.findIndex((w) => w.toLowerCase() === "core.hookspath");
+      if (kIdx !== -1 && pos.length > kIdx + 1 && pos[kIdx + 1] !== ".githooks") {
+        return "changing `core.hooksPath` away from `.githooks` disables pre-commit enforcement";
+      }
     }
-
-    if (/prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(seg)) {
-      return "a destructive database reset, drop, or unbounded delete";
+  }
+  if (sub === "checkout") {
+    const CREATING = new Set(["-b", "-B", "--orphan"]);
+    let sawBranchCreate = false;
+    let afterDashDash = false;
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === "--") { afterDashDash = true; continue; }
+      if (!afterDashDash && CREATING.has(a)) { sawBranchCreate = true; i++; continue; }
+      if (!afterDashDash && a.startsWith("-")) continue;
+      if (isTreeWildcard(a) && (afterDashDash || !sawBranchCreate)) {
+        return "`git checkout .` discards all uncommitted working-tree changes";
+      }
+      if (!sawBranchCreate || afterDashDash) {
+        const hit = [...protectedSet].find((target) => matchesProtectedPath(a, target, root));
+        if (hit) return `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance`;
+      }
     }
-
-    if (/docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(s)) {
-      return "removing Docker volumes destroys stored data";
-    }
-
-    // Secret file read via reader binary or shell redirection (`< .env`)
-    const cmdBin = words[0]?.split("/").pop();
-    if (READERS.has(cmdBin) && rawWords.slice(1).some((w) => isSecretName(w))) {
-      return SECRET_READ;
-    }
-    if (/(?:^|[\s<])\.env(?!\.(?:example|sample|template|dist|defaults?|schema|test)\b)(\.[A-Za-z0-9_-]+)?(?=$|[\s"';|&)])/.test(seg)) {
-      return SECRET_READ;
+  }
+  if (sub === "restore") {
+    const hasStaged = restLower.includes("--staged") || rest.includes("-S");
+    const hasWorktree = restLower.includes("--worktree") || rest.includes("-W");
+    if (!hasStaged || hasWorktree) {
+      for (const a of rest) {
+        if (a.startsWith("--source=") || a.startsWith("-s")) continue;
+        if (a === "--" || a.startsWith("-")) continue;
+        if (isTreeWildcard(a)) return "`git restore .` discards uncommitted working-tree changes";
+        const hit = [...protectedSet].find((target) => matchesProtectedPath(a, target, root));
+        if (hit) return `${hit} is protected (docs/PROTECTED.txt); restoring it from shell bypasses DECISIONS governance`;
+      }
     }
   }
   return null;
 }
 
-// --- 4. Workspace Key, Seen Tracker & Handoff -------------------------------
+const DANGEROUS_RM_TARGETS = new Set([
+  "/", "~", ".", "..", "*", "$home", "${home}", "$pwd", "${pwd}",
+  os.homedir().replace(/\\/g, "/").toLowerCase(),
+]);
+
+function checkRmCommand(bin, args) {
+  if (!/^(rm|remove-item|ri|del|rd|rmdir)$/.test(bin)) return null;
+  let recursive = false;
+  const targets = [];
+  for (const a of args) {
+    const low = a.toLowerCase();
+    if (low === "--recursive" || low === "-recurse" || low === "/s" || /^-[a-z]*r[a-z]*$/.test(low)) {
+      recursive = true;
+      continue;
+    }
+    if (low.startsWith("-") && low !== "-") continue;
+    targets.push(a);
+  }
+  if (!recursive) return null;
+  for (const t of targets) {
+    let norm = t.replace(/\\/g, "/");
+    if (norm === "/*") norm = "/";
+    else if (norm.endsWith("/*")) norm = norm.slice(0, -2) || "/";
+    if (norm !== "~" && !norm.startsWith("$")) norm = path.posix.normalize(norm);
+    if (norm.length > 1) norm = norm.replace(/\/+$/, "");
+    const low = norm.toLowerCase();
+    if (DANGEROUS_RM_TARGETS.has(low) || /^[a-z]:[\\/]?$/.test(low)) {
+      return "a recursive delete of a root, the home directory or the whole project";
+    }
+  }
+  return null;
+}
+
+function checkFindDelete(args) {
+  if (!args.includes("-delete")) return null;
+  const searchPaths = [];
+  for (const a of args) {
+    if (a.startsWith("-") || a === "(" || a === "!") break;
+    searchPaths.push(a);
+  }
+  const tmpPrefix = os.tmpdir().replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+  const allSafeTmp =
+    searchPaths.length > 0 &&
+    searchPaths.every((p) => {
+      const norm = path.posix.normalize(p.replace(/\\/g, "/"));
+      return (norm.startsWith("/tmp/") && norm.length > 5) || (norm.startsWith(tmpPrefix) && norm.length > tmpPrefix.length);
+    });
+  if (!allSafeTmp) {
+    return "`find ... -delete` performs unreviewed bulk file deletion outside `/tmp`";
+  }
+  return null;
+}
+
+/**
+ * Unified command security analyzer. Returns a refusal reason string or null.
+ * @param {string} command
+ * @param {{ protectedPaths?: string[], root?: string | null }} [options]
+ */
+export function refusalFor(command, options = {}) {
+  const protectedSet = new Set((options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"));
+  const root = options.root ?? null;
+  const allSegments = segments(command);
+
+  for (const seg of allSegments) {
+    const tokens = tokenizeShellArgs(seg);
+    if (tokens.length === 0) continue;
+
+    // 1. Protected file mutation / deletion check (excludes DECISIONS.md, excludes read-only `cp src /tmp/dst`)
+    const protectedHit = checkProtectedMutation(tokens, seg, protectedSet, root);
+    if (protectedHit) {
+      return `${protectedHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`;
+    }
+
+    // 2. Normalized git command rules
+    const git = normalizeGitSubcommand(tokens);
+    if (git) {
+      const gitWhy = checkGitCommand(git, protectedSet, root);
+      if (gitWhy) return gitWhy;
+    }
+
+    // 3. Unwrapped non-git binary rules
+    const { bin, args } = unwrapCommandTokens(tokens);
+    const rmWhy = checkRmCommand(bin, args);
+    if (rmWhy) return rmWhy;
+
+    if (bin === "find") {
+      const findWhy = checkFindDelete(args);
+      if (findWhy) return findWhy;
+    }
+
+    if (/prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(seg)) {
+      return "a destructive database reset, drop, or unbounded delete";
+    }
+    if (bin === "docker" || bin === "docker-compose") {
+      const low = seg.toLowerCase();
+      if (/docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(low)) {
+        return "removing Docker volumes destroys stored data";
+      }
+    }
+
+    // 4. Secret reads (readers, quote-folded tokens, non-print arg tokens, or shell `< .env` input redirection)
+    const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]);
+    if (READERS.has(bin) && args.some((a) => !a.startsWith("-") && isSecretName(a))) {
+      return SECRET_READ;
+    }
+    for (let i = 0; i < tokens.length - 1; i++) {
+      if (tokens[i] === "<" && isSecretName(tokens[i + 1])) return SECRET_READ;
+    }
+    if (bin && !SECRET_PRINT_SAFE_BINS.has(bin)) {
+      for (const a of args) {
+        if (a.startsWith("-")) continue;
+        const candidate = a.startsWith("@") ? a.slice(1) : a;
+        if (isSecretName(candidate)) return SECRET_READ;
+      }
+    }
+  }
+  return null;
+}
+
+// --- 5. Workspace Key, Seen Tracker & Handoff -------------------------------
 
 export const keyOf = (ws) => {
   const p = path.resolve(ws).replace(/\\/g, "/");

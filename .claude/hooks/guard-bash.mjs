@@ -30,7 +30,7 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
   if (!command.trim()) return { status: 0, output: {} };
 
   const protectedPaths = loadProtectedPaths(root);
-  const why = refusalFor(command, { protectedPaths });
+  const why = refusalFor(command, { protectedPaths, root });
   if (!why) return { status: 0, output: {} };
 
   return {

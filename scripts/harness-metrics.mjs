@@ -16,47 +16,71 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const strict = process.argv.includes("--strict");
 
-const AGY_FILE_CAP_BYTES = 24_000;
-const SKILL_BUDGET_BYTES = 8_500;
-const ALWAYS_ON_FILES = [
+export const BUDGET_CAPS = Object.freeze({
+  STATIC_RULES_MAX_TOKENS: 1100,
+  IDLE_SKILLS_MAX_TOKENS: 150,
+  SINGLE_RULE_FILE_MAX_BYTES: 24_000,
+  SINGLE_SKILL_MAX_BYTES: 8_500,
+});
+
+export const STATIC_RULE_FILES = Object.freeze([
   "AGENTS.md",
   "CLAUDE.md",
   "GEMINI.md",
   "docs/MODEL-RULES.md",
-  "docs/SESSION.md",
-];
+  ".cursor/rules/harness.mdc",
+]);
 
-const estimateTokens = (text) => Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+export const estimateTokens = (text) => Math.ceil(Buffer.byteLength(text, "utf8") / 4);
 
-function auditStaticBudget() {
-  console.log("=== 1. Static Context Budget Audit (HarnessTax & Antigravity Limits) ===");
-  let totalAlwaysOnTokens = 0;
-  let violations = 0;
+function inspectTextFile(root, rel) {
+  const abs = path.join(root, rel);
+  if (!existsSync(abs)) return null;
+  const content = readFileSync(abs, "utf8");
+  const bytes = Buffer.byteLength(content, "utf8");
+  return {
+    rel,
+    lines: content.split(/\r?\n/).length,
+    chars: content.length,
+    bytes,
+    tokens: estimateTokens(content),
+  };
+}
 
-  for (const rel of ALWAYS_ON_FILES) {
-    const abs = path.join(ROOT, rel);
-    if (!existsSync(abs)) continue;
-    const content = readFileSync(abs, "utf8");
-    const bytes = Buffer.byteLength(content, "utf8");
-    const lines = content.split(/\r?\n/).length;
-    const tokens = estimateTokens(content);
-    totalAlwaysOnTokens += tokens;
+export function measureStaticBudget(root = ROOT) {
+  const failures = [];
+  const staticFiles = [];
+  let staticTokens = 0;
 
-    const status = bytes > AGY_FILE_CAP_BYTES ? "❌ OVER 24KB CAP" : "✓";
-    if (bytes > AGY_FILE_CAP_BYTES) violations++;
-    console.log(`  ${status} ${rel.padEnd(22)} ${String(lines).padStart(4)} lines | ${String(bytes).padStart(6)} B | ~${String(tokens).padStart(4)} tokens`);
+  for (const rel of STATIC_RULE_FILES) {
+    const info = inspectTextFile(root, rel);
+    if (!info) continue;
+    staticFiles.push(info);
+    staticTokens += info.tokens;
+    if (info.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
+      failures.push(`${rel} is ${info.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
+    }
   }
 
-  console.log(`  → Total BaseHarness Always-On Footprint: ~${totalAlwaysOnTokens} tokens (Target: <1,200 tokens; AGY cap: 20,000)\n`);
+  if (staticTokens > BUDGET_CAPS.STATIC_RULES_MAX_TOKENS) {
+    failures.push(
+      `static always-on rules total ~${staticTokens} tokens (cap ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS})`
+    );
+  }
 
-  console.log("=== 2. Skills Progressive Disclosure Audit (.agents/skills/*) ===");
-  const skillsDir = path.join(ROOT, ".agents", "skills");
-  let idleDescTokens = 0;
+  const sessionFile = inspectTextFile(root, "docs/SESSION.md");
+  if (sessionFile && sessionFile.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
+    failures.push(`docs/SESSION.md is ${sessionFile.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
+  }
 
+  const skills = [];
+  let idleSkillTokens = 0;
+  const skillsDir = path.join(root, ".agents", "skills");
   if (existsSync(skillsDir)) {
     for (const name of readdirSync(skillsDir).sort()) {
       const skillFile = path.join(skillsDir, name, "SKILL.md");
@@ -67,17 +91,49 @@ function auditStaticBudget() {
       const hasCodexYaml = existsSync(path.join(skillsDir, name, "agents", "openai.yaml"));
       const descMatch = content.match(/description:\s*(.+)/);
       const descTokens = descMatch ? estimateTokens(descMatch[1]) : 20;
-      if (!userOnly) idleDescTokens += descTokens;
-
-      const overBudget = bytes > SKILL_BUDGET_BYTES;
-      if (overBudget) violations++;
-      const modeTag = userOnly ? "[user-invoked: 0 idle tok]" : `[model-invoked: ~${descTokens} tok]`;
-      const codexTag = hasCodexYaml ? "codex:✓" : "codex:missing";
-      console.log(`  ${overBudget ? "❌" : "✓"} ${name.padEnd(22)} ${String(bytes).padStart(5)} B | ${modeTag.padEnd(28)} | ${codexTag}`);
+      if (!userOnly) idleSkillTokens += descTokens;
+      const overBudget = bytes > BUDGET_CAPS.SINGLE_SKILL_MAX_BYTES;
+      if (overBudget) {
+        failures.push(`skill ${name} SKILL.md is ${bytes} B (cap ${BUDGET_CAPS.SINGLE_SKILL_MAX_BYTES} B)`);
+      }
+      skills.push({ name, bytes, userOnly, hasCodexYaml, descTokens, overBudget });
     }
   }
-  console.log(`  → Idle Skill Catalog Footprint (Claude/Codex): ~${idleDescTokens} tokens\n`);
-  return violations;
+
+  if (idleSkillTokens > BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS) {
+    failures.push(
+      `idle model-invoked skills catalog ~${idleSkillTokens} tokens (cap ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS})`
+    );
+  }
+
+  return { staticFiles, staticTokens, sessionFile, skills, idleSkillTokens, failures, violations: failures.length };
+}
+
+function auditStaticBudget(root = ROOT) {
+  const report = measureStaticBudget(root);
+  console.log("=== 1. Static Context Budget Audit (HarnessTax & Antigravity Limits) ===");
+  for (const f of report.staticFiles) {
+    const status = f.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES ? "❌ OVER 24KB CAP" : "✓";
+    console.log(`  ${status} ${f.rel.padEnd(26)} ${String(f.lines).padStart(4)} lines | ${String(f.bytes).padStart(6)} B | ~${String(f.tokens).padStart(4)} tokens`);
+  }
+  const budgetMark = report.staticTokens <= BUDGET_CAPS.STATIC_RULES_MAX_TOKENS ? "✓" : "❌";
+  console.log(`  ${budgetMark} Static Always-On Rules Total: ~${report.staticTokens} tokens (Hard cap: ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS}; AGY cap: 20,000)`);
+  if (report.sessionFile) {
+    const sf = report.sessionFile;
+    console.log(`  • docs/SESSION.md (dynamic)   ${String(sf.lines).padStart(4)} lines | ${String(sf.bytes).padStart(6)} B | ~${String(sf.tokens).padStart(4)} tokens (4,000-char handoff cap)\n`);
+  } else {
+    console.log();
+  }
+
+  console.log("=== 2. Skills Progressive Disclosure Audit (.agents/skills/*) ===");
+  for (const s of report.skills) {
+    const modeTag = s.userOnly ? "[user-invoked: 0 idle tok]" : `[model-invoked: ~${s.descTokens} tok]`;
+    const codexTag = s.hasCodexYaml ? "codex:✓" : "codex:missing";
+    console.log(`  ${s.overBudget ? "❌" : "✓"} ${s.name.padEnd(22)} ${String(s.bytes).padStart(5)} B | ${modeTag.padEnd(28)} | ${codexTag}`);
+  }
+  const idleMark = report.idleSkillTokens <= BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS ? "✓" : "❌";
+  console.log(`  ${idleMark} Idle Skill Catalog Footprint: ~${report.idleSkillTokens} tokens (Hard cap: ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS})\n`);
+  return report.violations;
 }
 
 function findLatestTranscript() {
@@ -159,6 +215,8 @@ function mineTrajectory() {
   );
 }
 
-const violations = auditStaticBudget();
-mineTrajectory();
-if (strict && violations > 0) process.exit(1);
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const violations = auditStaticBudget();
+  mineTrajectory();
+  if (strict && violations > 0) process.exit(1);
+}
