@@ -1,0 +1,3 @@
+#!/bin/sh
+# Runs harness integrity check before every commit.
+npm run rules:check

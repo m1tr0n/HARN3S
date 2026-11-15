@@ -1,0 +1,9 @@
+# Files protected from accidental or silent modification by agents.
+# Changes to these files require an entry in docs/DECISIONS.md.
+AGENTS.md
+docs/MODEL-RULES.md
+docs/DECISIONS.md
+docs/PROTECTED.txt
+scripts/rules-check.ts
+.agents/hooks.json
+.claude/hooks/agy-adapter.mjs
