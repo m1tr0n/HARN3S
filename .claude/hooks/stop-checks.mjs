@@ -1,27 +1,28 @@
 #!/usr/bin/env node
-// Stop hook. Checks state when work is finished.
+// Stop hook. Verifies untracked files, runs Floor Guard in-process (zero child node spawn),
+// and tracks consecutive failures via atomic JSON state (Two-Attempt Loop Detector).
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { readJsonSafe, updateJsonState } from "../../harness/global/core.mjs";
+import { scanDiff } from "../../scripts/floor-guard.mjs";
 
-const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-const STATE = path.join(ROOT, ".claude", "hooks", ".stop-state.json");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 
-const run = (cmd, args) => {
+const run = (cmd, args, cwd) => {
   try {
-    return execFileSync(cmd, args, { cwd: ROOT, stdio: "pipe", timeout: 15_000 }).toString().trim();
+    return execFileSync(cmd, args, { cwd, stdio: "pipe", timeout: 10_000 }).toString().trim();
   } catch {
     return null;
   }
 };
 
-async function main() {
-  let previous = {};
-  try {
-    previous = JSON.parse(readFileSync(STATE, "utf8"));
-  } catch {}
+export function evaluate(_payload = {}, root = DEFAULT_ROOT) {
+  const stateFile = path.join(root, ".claude", "hooks", ".stop-state.json");
+  const previous = readJsonSafe(stateFile, {});
 
-  const untrackedNow = (run("git", ["status", "--porcelain", "--untracked-files=all"]) ?? "")
+  const untrackedNow = (run("git", ["status", "--porcelain", "--untracked-files=all"], root) ?? "")
     .split("\n")
     .filter((l) => l.startsWith("??"))
     .map((l) => l.slice(3).trim())
@@ -35,41 +36,45 @@ async function main() {
     messages.push(`New untracked files left: ${leftBehind.slice(0, 5).join(", ")}${leftBehind.length > 5 ? "..." : ""}`);
   }
 
-  // Run Floor Guard to ensure no linter/type/test suppressions were added in the diff
+  // Run Floor Guard in-process against current git diff (zero V8 child spawn overhead)
   let floorFailure = null;
-  try {
-    execFileSync(process.execPath, [path.join(ROOT, "scripts", "floor-guard.mjs")], {
-      cwd: ROOT,
-      stdio: "pipe",
-      timeout: 10_000,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    });
-  } catch (e) {
-    floorFailure = String(e.stderr || e.stdout || "Floor Guard failed").trim();
+  const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
+  const violations = scanDiff(diff);
+  if (violations.length > 0) {
+    floorFailure =
+      "Floor Guard failed — reward-hacking / check suppression detected:\n" +
+      violations.map((v) => `  • ${v.file} [${v.rule}]: ${v.message}`).join("\n");
     messages.push(floorFailure);
   }
 
   // Deterministic Two-Attempt Loop Detector (MODEL-RULES §5)
-  const failureSig = floorFailure ? `floor:${floorFailure.slice(0, 120)}` : null;
+  const failureSig = floorFailure ? `floor:${violations.map((v) => `${v.file}:${v.rule}`).join(",")}` : null;
   const repeatCount = failureSig && previous.lastFailureSig === failureSig ? (previous.repeatCount || 1) + 1 : failureSig ? 1 : 0;
-  try {
-    writeFileSync(STATE, JSON.stringify({ ...previous, lastFailureSig: failureSig, repeatCount }));
-  } catch {}
+  updateJsonState(stateFile, (prev) => ({ ...prev, lastFailureSig: failureSig, repeatCount }));
+
   if (repeatCount >= 2) {
     messages.push(
       "LOOP DETECTOR (MODEL-RULES §5): 2 consecutive stops hit the same check failure. Stop repeating the same hypothesis, record the blocker in docs/SESSION.md, and change approach."
     );
   }
 
-  process.stdout.write(
-    JSON.stringify({
+  return {
+    status: 0,
+    output: {
       ...(floorFailure ? { decision: "block", reason: messages.join("\n") } : {}),
       hookSpecificOutput: {
         hookEventName: "Stop",
         additionalContext: messages.length ? messages.join("; ") : "Session clean.",
       },
-    })
-  );
+    },
+  };
 }
 
-main().catch(() => process.stdout.write("{}"));
+async function main() {
+  const { output } = evaluate();
+  process.stdout.write(JSON.stringify(output));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => process.stdout.write("{}"));
+}

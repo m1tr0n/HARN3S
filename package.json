@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "rules:check": "node scripts/rules-check.ts",
     "floor:check": "node scripts/floor-guard.mjs",
     "self-search": "node scripts/harness-metrics.mjs",

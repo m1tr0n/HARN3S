@@ -1,121 +1,69 @@
 #!/usr/bin/env node
-// PreToolUse on Write|Edit. One job: a protected document is not edited before
-// its DECISIONS entry exists.
-//
-// Why a second guard when `rules:check` already checks this. Because of *when*.
-// The checker runs at commit time and `after-docs.mjs` runs after the write —
-// both correct, both late. MODEL-RULES §14 wants three things before a
-// protected file changes: an explicit diff, the owner's yes, and an entry in
-// `docs/DECISIONS.md` in the same change. A machine cannot see the owner's yes,
-// but it can see the entry, and demanding the entry first reorders the work:
-// the reasoning gets written while it is still in front of the model, not
-// reconstructed afterwards to satisfy a red check.
-//
-// The shape is borrowed from ECC's GateGuard (MIT, github.com/affaan-m/ECC):
-// deny the first attempt, name the facts that are missing, allow the retry once
-// they exist. Their finding is that asking a model "are you sure?" changes
-// nothing, while requiring a concrete artefact changes the output. Nothing of
-// their code is used — this is ~60 lines against our own PROTECTED.txt.
-//
-// Blocks only writes to paths listed in docs/PROTECTED.txt, and never blocks
-// DECISIONS.md itself. Any failure inside this hook allows the write: a guard
-// that breaks the session when git is busy would be worse than the gap.
-//
-//   echo '{"tool_name":"Edit","tool_input":{"file_path":"docs/01-brief.md"}}' | node .claude/hooks/guard-docs.mjs
+// PreToolUse on Write|Edit. Blocks edits to paths listed in docs/PROTECTED.txt
+// unless a dated entry (`## YYYY-MM-DD — ...`) exists in docs/DECISIONS.md.
+// Exports `evaluate(payload, root)` for zero-spawn in-process execution.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 const DECISIONS = "docs/DECISIONS.md";
 
-/** Paths from docs/PROTECTED.txt, comments and blank lines dropped. */
-function protectedPaths() {
-  const listing = readFileSync(path.join(projectDir, "docs/PROTECTED.txt"), "utf8");
+function protectedPaths(root) {
+  const listing = readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8");
   return listing
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("#"));
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*/, "").trim())
+    .filter(Boolean);
 }
 
-/**
- * True when this change adds an ENTRY to the journal — a dated heading, not a
- * touched file.
- *
- * The first version asked `git status --porcelain` whether DECISIONS.md had
- * changed at all, which a single appended space satisfies: the audit of
- * 2026-09-19 pointed out that the cheapest way past the guard was to breathe on
- * the file. What the rule actually asks for is a decision, and a decision has a
- * date and a sentence.
- *
- * «This change» is what `rules:check` reads at the same moment: the working
- * tree locally, the base diff only where `RULES_BASE_REF` is set (CI). The
- * first version compared against `origin/main` everywhere, and on a long branch
- * that is always true — `feat/local-dev` carried 25 entries `main` did not, so
- * every protected write passed (DECISIONS 2026-09-23).
- */
-function decisionsEntryAdded() {
-  // `HEAD` covers the ordinary case — the entry is written and the document
-  // edited in the same sitting. `HEAD~1` covers the entry that went into the
-  // previous commit, which is the shape of a two-step edit the owner approved
-  // between the halves. A base ref only when one is set on purpose.
+function decisionsEntryAdded(root) {
   const refs = ["HEAD", "HEAD~1"];
   if (process.env.RULES_BASE_REF) refs.unshift(process.env.RULES_BASE_REF);
   for (const ref of refs) {
     let diff = "";
     try {
       diff = execFileSync("git", ["diff", "--unified=0", ref, "--", DECISIONS], {
-        cwd: projectDir,
+        cwd: root,
         encoding: "utf8",
       });
     } catch {
-      continue; // unknown ref (a fresh clone has no origin/main): try the next
+      continue;
     }
-    // `## 2026-09-19 — …`: the shape every entry in the file carries, and the
-    // shape `rules:check` reads when it checks that entries are never rewritten.
     if (/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff)) return true;
   }
   return false;
 }
 
-function read(stream) {
-  return new Promise((resolve) => {
-    let data = "";
-    stream.setEncoding("utf8");
-    stream.on("data", (chunk) => (data += chunk));
-    stream.on("end", () => resolve(data));
-  });
-}
+/**
+ * Pure synchronous evaluator for both in-process adapter dispatch and CLI execution.
+ * Returns `{ status: 0 | 2, output: object, stderr?: string }`.
+ */
+export function evaluate(payload, root = DEFAULT_ROOT) {
+  const target = payload?.tool_input?.file_path;
+  if (!target) return { status: 0, output: {} };
 
-const raw = await read(process.stdin);
-let target;
-try {
-  target = JSON.parse(raw)?.tool_input?.file_path;
-} catch {
-  process.exit(0); // unparseable payload: not this hook's business
-}
-if (!target) process.exit(0);
+  let relative;
+  try {
+    relative = path.relative(root, path.resolve(root, target)).split(path.sep).join("/");
+  } catch {
+    return { status: 0, output: {} };
+  }
 
-let relative;
-try {
-  relative = path.relative(projectDir, path.resolve(projectDir, target)).split(path.sep).join("/");
-} catch {
-  process.exit(0);
-}
+  if (relative === DECISIONS) return { status: 0, output: {} };
 
-if (relative === DECISIONS) process.exit(0);
+  let blocked = false;
+  try {
+    blocked = protectedPaths(root).includes(relative) && !decisionsEntryAdded(root);
+  } catch {
+    return { status: 0, output: {} };
+  }
 
-let blocked;
-try {
-  blocked = protectedPaths().includes(relative) && !decisionsEntryAdded();
-} catch {
-  process.exit(0); // no list, no git, no opinion
-}
+  if (!blocked) return { status: 0, output: {} };
 
-if (!blocked) process.exit(0);
-
-process.stderr.write(
-  [
+  const reason = [
     `Blocked: ${relative} is protected (docs/PROTECTED.txt) and ${DECISIONS} has no pending entry.`,
     "",
     "MODEL-RULES §6 — a protected file changes only with an explicit diff, the",
@@ -126,6 +74,28 @@ process.stderr.write(
     "  3. Confirm the owner approved the change.",
     "",
     "The write is allowed as soon as the dated entry exists in docs/DECISIONS.md.",
-  ].join("\n"),
-);
-process.exit(2);
+  ].join("\n");
+
+  return { status: 2, output: {}, stderr: reason };
+}
+
+async function main() {
+  let raw = "";
+  for await (const chunk of process.stdin) raw += chunk;
+  let payload = {};
+  try {
+    payload = raw ? JSON.parse(raw) : {};
+  } catch {
+    process.exit(0);
+  }
+  const res = evaluate(payload);
+  if (res.status === 2) {
+    process.stderr.write(res.stderr ?? "Blocked by guard-docs");
+    process.exit(2);
+  }
+  process.exit(0);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => process.exit(0));
+}

@@ -6,7 +6,12 @@ docs/DECISIONS.md
 docs/PROTECTED.txt
 scripts/rules-check.ts
 scripts/floor-guard.mjs
+harness/global/core.mjs
 .agents/hooks.json
+.claude/settings.json
 .claude/hooks/agy-adapter.mjs
+.claude/hooks/guard-bash.mjs
+.claude/hooks/guard-docs.mjs
+.claude/hooks/stop-checks.mjs
 .cursor/rules/harness.mdc
 .githooks/pre-commit

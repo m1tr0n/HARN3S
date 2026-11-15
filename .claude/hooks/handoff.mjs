@@ -27,9 +27,28 @@
 //
 //   echo '{"hook_event_name":"SessionStart","session_id":"x"}' | node .claude/hooks/handoff.mjs
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, fsyncSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+function writePointerAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  let fd = null;
+  try {
+    fd = openSync(tmp, "w", 0o600);
+    writeSync(fd, JSON.stringify(data) + "\n", 0, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, filePath);
+  } catch {
+    if (fd !== null) try { closeSync(fd); } catch {}
+    try { if (existsSync(tmp)) unlinkSync(tmp); } catch {}
+  }
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.env.ZCODE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -236,13 +255,13 @@ export function handle(input, now = Date.now()) {
     }
   }
   if (event === "SessionStart" || event === "Stop") {
-    try {
-      writeFileSync(POINTER, JSON.stringify(me));
-    } catch {
-      /* a pointer that cannot be written is a handoff that will not happen; not an error here */
-    }
+    writePointerAtomic(POINTER, me);
   }
   return note ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } } : {};
+}
+
+export function evaluate(input = {}) {
+  return { status: 0, output: handle(input) };
 }
 
 async function main() {

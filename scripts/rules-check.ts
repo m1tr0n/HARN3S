@@ -92,10 +92,15 @@ const checks: Check[] = [
         "docs/PROTECTED.txt",
         "scripts/rules-check.ts",
         "scripts/floor-guard.mjs",
+        "harness/global/core.mjs",
         "docs/DECISIONS.md",
         "AGENTS.md",
         ".agents/hooks.json",
+        ".claude/settings.json",
         ".claude/hooks/agy-adapter.mjs",
+        ".claude/hooks/guard-bash.mjs",
+        ".claude/hooks/guard-docs.mjs",
+        ".claude/hooks/stop-checks.mjs",
         ".githooks/pre-commit",
       ];
       const missing = needed.filter((f) => !list.includes(f));

@@ -8,7 +8,7 @@
 //   node scripts/floor-guard.mjs            # checks working tree + staged diff against HEAD
 //   node scripts/floor-guard.mjs --staged   # checks staged diff only (for pre-commit)
 import { execFileSync } from "node:child_process";
-import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const stagedOnly = process.argv.includes("--staged");
@@ -91,16 +91,18 @@ export function scanDiff(diffText) {
   return violations;
 }
 
-const diff = getDiff();
-const violations = scanDiff(diff);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const diff = getDiff();
+  const violations = scanDiff(diff);
 
-if (violations.length > 0) {
-  console.error("❌ Floor Guard failed — reward-hacking / check suppression detected in diff:");
-  for (const v of violations) {
-    console.error(`  • ${v.file} [${v.rule}]: ${v.message}\n    + ${v.snippet}`);
+  if (violations.length > 0) {
+    console.error("❌ Floor Guard failed — reward-hacking / check suppression detected in diff:");
+    for (const v of violations) {
+      console.error(`  • ${v.file} [${v.rule}]: ${v.message}\n    + ${v.snippet}`);
+    }
+    process.exit(1);
+  } else {
+    console.log("✓ Floor Guard passed (zero linter/type/test suppressions in diff).");
+    process.exit(0);
   }
-  process.exit(1);
-} else {
-  console.log("✓ Floor Guard passed (zero linter/type/test suppressions in diff).");
-  process.exit(0);
 }

@@ -26,6 +26,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Text this repository writes. Binary is excluded by extension rather than by
 // sniffing: `.gitattributes` already lists the binary types (png, jpg, webp,
@@ -124,101 +125,89 @@ function wholeFileRewriteNote(toolName, rel, absolute) {
 // the failure branch below now distinguishes the two.
 const TSX = path.join(ROOT, "node_modules", "tsx", "dist", "cli.mjs");
 const CHECKER = path.join(ROOT, "scripts", "rules-check.ts");
-function say(text) {
-  process.stdout.write(
-    JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: text },
-    })
-  );
+
+function makeResult(text) {
+  return {
+    status: 0,
+    output: text ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: text } } : {},
+  };
 }
 
-async function main() {
-  let payload = "";
-  for await (const chunk of process.stdin) payload += chunk;
-  let file = "";
-  let toolName = "";
-  try {
-    const parsed = JSON.parse(payload);
-    file = parsed?.tool_response?.filePath || parsed?.tool_input?.file_path || "";
-    toolName = parsed?.tool_name ?? "";
-  } catch {
-    return process.stdout.write("{}");
-  }
-  if (!file) return process.stdout.write("{}");
+export function evaluate(parsed = {}, root = ROOT) {
+  const file = parsed?.tool_response?.filePath || parsed?.tool_input?.file_path || "";
+  const toolName = parsed?.tool_name ?? "";
+  if (!file) return makeResult(null);
 
-  const absolute = path.resolve(ROOT, file);
-  const rel = path.relative(ROOT, absolute).split(path.sep).join("/");
+  const absolute = path.resolve(root, file);
+  const rel = path.relative(root, absolute).split(path.sep).join("/");
 
-  // Line endings first, and for every file rather than only the watched ones:
-  // the CRLF this fixes appeared in a route, a test and a document during one
-  // session, so narrowing it to documents would leave most of the class open.
   const converted = normaliseLineEndings(absolute);
-
-  // Carried through every exit below, because the rewrite note is about the
-  // edit itself and must not be swallowed by a file that happens not to be
-  // watched, or by a green rules:check.
   const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute);
   const withNote = (text) => [rewriteNote, text].filter(Boolean).join("\n\n");
 
-  // The protected list is read, not copied. Copying it is how docs/PROTECTED.txt
-  // itself records losing three specifications for months.
   let watched = ["docs/SESSION.md"];
   try {
-    const list = readFileSync(path.join(ROOT, "docs", "PROTECTED.txt"), "utf8")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("#"));
+    const list = readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.replace(/#.*/, "").trim())
+      .filter(Boolean);
     watched = watched.concat(list);
-  } catch {
-    // Absent list: still watch SESSION.md.
-  }
+  } catch {}
+
   if (!watched.includes(rel)) {
-    // Reported rather than done silently: a hook that edits a file the model
-    // just wrote and says nothing is a hook that will one day be blamed for a
-    // change nobody made.
     const crlf = converted
       ? `Line endings in ${rel} were CRLF and were converted to LF (.gitattributes pins the repo to LF).`
       : null;
-    const text = withNote(crlf);
-    return text ? say(text) : process.stdout.write("{}");
+    return makeResult(withNote(crlf));
   }
 
-  if (!existsSync(CHECKER)) {
-    const text = withNote(null);
-    return text ? say(text) : process.stdout.write("{}");
-  }
+  const checker = path.join(root, "scripts", "rules-check.ts");
+  const tsx = path.join(root, "node_modules", "tsx", "dist", "cli.mjs");
+  if (!existsSync(checker)) return makeResult(withNote(null));
 
   try {
-    const args = existsSync(TSX) ? [TSX, CHECKER] : [CHECKER];
-    execFileSync(process.execPath, args, { cwd: ROOT, stdio: "pipe" });
-    // Green as far as the rule checker is concerned; the count note may still
-    // have something to say, and dropping it here is how the first version of
-    // the rewrite note went missing on every green edit.
-    const text = withNote(null);
-    return text ? say(text) : process.stdout.write("{}");
+    const args = existsSync(tsx) ? [tsx, checker] : [checker];
+    execFileSync(process.execPath, args, {
+      cwd: root,
+      stdio: "pipe",
+      timeout: 15_000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    return makeResult(withNote(null));
   } catch (e) {
     const out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
     const failing = out
       .split("\n")
-      .filter((l) => /FAIL|chars >/.test(l))
+      .filter((l) => /FAIL|❌|chars >/.test(l))
       .join("\n");
     if (!failing) {
-      // The checker did not produce a verdict, so there is no verdict to
-      // report. Saying "RED" here would be the guard inventing a failure, which
-      // is worse than the guard being absent.
-      return say(
+      return makeResult(
         withNote(
           `rules:check could NOT RUN after editing ${rel} (no verdict, not a failure). ` +
             `Run \`npm run rules:check\` by hand.${out ? `\n${out.slice(-400)}` : ""}`
         )
       );
     }
-    return say(
-      withNote(
-        `rules:check is RED after editing ${rel} — fix it now rather than at commit time:\n${failing}`
-      )
+    return makeResult(
+      withNote(`rules:check is RED after editing ${rel} — fix it now rather than at commit time:\n${failing}`)
     );
   }
 }
 
-main().catch(() => process.stdout.write("{}"));
+async function main() {
+  let payload = "";
+  for await (const chunk of process.stdin) payload += chunk;
+  let parsed = {};
+  try {
+    parsed = payload ? JSON.parse(payload) : {};
+  } catch {
+    process.stdout.write("{}");
+    return;
+  }
+  const { output } = evaluate(parsed, ROOT);
+  process.stdout.write(JSON.stringify(output));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => process.stdout.write("{}"));
+}

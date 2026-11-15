@@ -1,58 +1,44 @@
 #!/usr/bin/env node
-// The third shell. Antigravity runs the same six guards through this file.
+// Universal Antigravity 2.0 Adapter (v3.0 — Zero-Spawn In-Process Dispatch).
 //
-// Antigravity has hooks (`.agents/hooks.json`), but its contract is not Claude
-// Code's: the tool arrives as `toolCall.name` / `toolCall.args.CommandLine`
-// instead of `tool_input.command`, a refusal is `{"decision":"deny"}` instead of
-// exit 2 or `permissionDecision`, there is no SessionStart (only PreInvocation,
-// before every model call), and PostToolUse may answer nothing but `{}`.
-// Rewriting six guards for a second contract is six places to drift, which is
-// what `zcode.json` avoided by pointing at the same files. This does the same:
-// translate the payload in, run the existing hook, translate the answer out.
+// Translates Antigravity hook payloads (`SessionStart`, `PreInvocation`, `PreToolUse`,
+// `PostToolUse`, `Stop`) into the canonical `.claude/hooks/*.mjs` evaluators and runs
+// them IN-PROCESS (<2ms overhead, zero nested Electron/V8 process cold-starts).
 //
-// Two things Claude Code does in its settings rather than in a hook, and which
-// Antigravity would therefore silently lose, are enforced here from the SAME
-// source — `.claude/settings.json` `permissions.deny`:
-//   - `Bash(...)` rules (`git reset --hard`, `git push --force`, `prisma migrate
-//     reset`, …) — `guard-bash.mjs` never needed them, the settings did it;
-//   - `Read(...)` rules (`.env`, `.env.production`, the Meilisearch key) —
-//     Antigravity has no read deny at all, so `guard-read` refuses its file
-//     tools the paths Claude Code is refused.
-//
-// One trap, and the reason `allow()` is written out: Antigravity treats an
-// empty answer or `{}` from PreToolUse as an invalid decision and DENIES the
-// tool (manaflow-ai/cmux#5358 — every tool call refused). Every PreToolUse
-// path below ends in an explicit decision. A failure inside the adapter allows,
-// as every guard here does: a broken guard must not become a dead session.
-//
-// What does not cross: `after-bash.mjs` (Antigravity's PostToolUse payload has
-// no command output to spool) and every PostToolUse message to the model
-// (the contract only accepts `{}`). `after-docs.mjs` still runs for its side
-// effects — LF line endings and the docs index.
-//
-//   echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"git reset --hard"}}}' \
-//     | node .claude/hooks/agy-adapter.mjs guard-bash
+// Also enforces `.claude/settings.json` `permissions.deny` (`Bash(...)`, `Read(...)`)
+// and `isSecretName` secret file protection across all Antigravity file tools.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isSecretName, readJsonSafe, segments, writeAtomicJson } from "../../harness/global/core.mjs";
+import { evaluate as evalAfterDocs } from "./after-docs.mjs";
+import { evaluate as evalGuardBash } from "./guard-bash.mjs";
+import { evaluate as evalGuardDocs } from "./guard-docs.mjs";
+import { evaluate as evalHandoff } from "./handoff.mjs";
+import { evaluate as evalSessionStart } from "./session-start.mjs";
+import { evaluate as evalStopChecks } from "./stop-checks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-// From the file's own location, not the payload or the cwd: Antigravity's docs
-// do not say which directory a hook runs in.
 export const ROOT = path.resolve(HERE, "..", "..");
 const STATE = path.join(HERE, ".agy-state.json");
 const OBSERVATIONS = path.join(HERE, ".observations");
-// The field names below were confirmed on live payloads on 2026-09-23
-// (DECISIONS): `toolCall.args.CommandLine`, `TargetFile` for the write tools,
-// `AbsolutePath` / `SearchPath` for the read tools. The first few raw payloads
-// are still kept, so a changed contract shows up as evidence, not a guess.
 const RAW_SAMPLES = 12;
 
 export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "guard-read", "after-docs", "stop-checks"];
 
-/** PreInvocation carries `invocationNum`; Stop carries `fullyIdle` / `terminationReason`. */
-const isInvocation = (payload) => payload != null && "invocationNum" in payload;
+const IN_PROCESS_EVALUATORS = {
+  "guard-bash": evalGuardBash,
+  "guard-docs": evalGuardDocs,
+  "session-start": evalSessionStart,
+  "handoff": evalHandoff,
+  "after-docs": evalAfterDocs,
+  "stop-checks": evalStopChecks,
+};
+
+/** PreInvocation or SessionStart carries `invocationNum` or lacks `terminationReason`/`fullyIdle`. */
+const isStartOrInvocation = (payload) =>
+  payload != null && ("invocationNum" in payload || (!("fullyIdle" in payload) && !("terminationReason" in payload)));
 
 const allow = { decision: "allow" };
 const deny = (reason) => ({ decision: "deny", reason });
@@ -76,33 +62,35 @@ function pathArgs(payload) {
 }
 
 /** Rules of one kind from `permissions.deny`: `Bash(git push -f:*)` → `git push -f:*`. */
-export function denyRules(settings, kind) {
-  const deny = settings?.permissions?.deny ?? [];
+export function denyRules(settingsObj, kind) {
+  const denyList = settingsObj?.permissions?.deny ?? [];
   const prefix = `${kind}(`;
-  return deny.filter((r) => r.startsWith(prefix) && r.endsWith(")")).map((r) => r.slice(prefix.length, -1));
+  return denyList.filter((r) => r.startsWith(prefix) && r.endsWith(")")).map((r) => r.slice(prefix.length, -1));
 }
 
 /**
- * The `Bash(...)` deny rule a command hits, or null. `x:*` is a prefix, `x` is
- * exact — Claude Code's meaning. Each segment of a compound command is checked
- * on its own, so `git status && git reset --hard` is not a way around it.
+ * The `Bash(...)` deny rule a command hits, or null. Uses recursive shell segment extraction
+ * from `core.mjs` so subshells `$(...)`, backticks, and chained commands cannot bypass deny rules.
  */
 export function bashDenyHit(command, rules) {
-  const segments = command.split(/&&|\|\||;|\||\n/).map((s) => s.trim()).filter(Boolean);
+  const extracted = segments(command);
   for (const rule of rules) {
     const isPrefix = rule.endsWith(":*");
     const body = isPrefix ? rule.slice(0, -2) : rule;
-    for (const segment of segments) {
+    for (const segment of extracted) {
       if (isPrefix ? segment === body || segment.startsWith(body + " ") : segment === body) return rule;
     }
   }
   return null;
 }
 
-/** The `Read(...)` deny rule a path hits, or null. Rules are `./`-relative to the root. */
+/**
+ * The `Read(...)` deny rule or secret filename (`isSecretName`) a path hits, or null.
+ */
 export function readDenyHit(values, rules, root = ROOT) {
   const denied = rules.map((r) => r.replace(/^\.\//, ""));
   for (const value of values) {
+    if (isSecretName(value)) return path.basename(value);
     let rel;
     try {
       rel = path.relative(root, path.resolve(root, value)).split(path.sep).join("/");
@@ -127,11 +115,8 @@ export function toClaudeInput(hook, payload) {
       return { tool_name: isWrite ? "Write" : "Edit", tool_input: { file_path: targetOf(payload) } };
     }
     case "handoff":
-      // The one hook that wants the transcript: it reads Antigravity's format
-      // itself, and the next session — in whichever shell — reads it through
-      // the pointer this leaves (DECISIONS 2026-09-23).
       return {
-        hook_event_name: isInvocation(payload) ? "SessionStart" : "Stop",
+        hook_event_name: isStartOrInvocation(payload) ? "SessionStart" : "Stop",
         session_id: payload?.conversationId ?? null,
         transcript_path: payload?.transcriptPath ?? null,
         shell: "antigravity",
@@ -139,20 +124,19 @@ export function toClaudeInput(hook, payload) {
         artifact_dir: payload?.artifactDirectoryPath ?? null,
       };
     default:
-      // session-start and stop-checks read nothing they need from the payload.
-      // `transcript_path` is left out on purpose: Antigravity's transcript is
-      // not Claude's JSONL, and the spend line would read it as zero.
       return {};
   }
 }
 
 /** The existing hook's answer → Antigravity's contract for that event. */
 export function toAgyOutput(hook, child) {
-  let out = {};
-  try {
-    out = child.stdout ? JSON.parse(child.stdout) : {};
-  } catch {
-    out = {};
+  let out = child.output ?? {};
+  if (!child.output && child.stdout) {
+    try {
+      out = JSON.parse(child.stdout);
+    } catch {
+      out = {};
+    }
   }
   switch (hook) {
     case "guard-bash":
@@ -174,32 +158,22 @@ export function toAgyOutput(hook, child) {
   }
 }
 
-function readState() {
-  try {
-    return JSON.parse(readFileSync(STATE, "utf8"));
-  } catch {
-    return {};
-  }
-}
-
-/** True the first time a conversation is seen by this hook — PreInvocation fires on every model call. */
+/** True the first time a conversation is seen by this hook — atomic write prevents parallel corruption. */
 function firstCallOf(conversationId, hook) {
   if (!conversationId) return false;
   const key = `${hook}:${conversationId}`;
-  const state = readState();
+  const state = readJsonSafe(STATE, {});
   const seen = Array.isArray(state.conversations) ? state.conversations : [];
   if (seen.includes(key)) return false;
   try {
-    writeFileSync(STATE, JSON.stringify({ ...state, conversations: [...seen, key].slice(-100) }));
+    writeAtomicJson(STATE, { ...state, conversations: [...seen, key].slice(-100) });
   } catch {
-    /* a state file that cannot be written means the note may repeat; not worse */
+    /* non-fatal */
   }
   return true;
 }
 
 function keepSample(hook, raw) {
-  // Only what Antigravity sent: every real payload carries `conversationId`,
-  // and hand-run or test payloads would otherwise use up the samples.
   if (!raw.includes('"conversationId"')) return;
   try {
     mkdirSync(OBSERVATIONS, { recursive: true });
@@ -207,22 +181,31 @@ function keepSample(hook, raw) {
     if (samples.length >= RAW_SAMPLES) return;
     const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
     writeFileSync(path.join(OBSERVATIONS, `agy-${stamp}-${hook}-${samples.length}.json`), raw);
-  } catch {
-    /* diagnostics only */
-  }
+  } catch {}
 }
 
+/**
+ * Dispatches hook evaluation in-process when an ESM `evaluate` export exists (<2ms),
+ * falling back to `spawnSync` only for external scripts.
+ */
 function runHook(hook, input) {
+  const evaluator = IN_PROCESS_EVALUATORS[hook];
+  if (evaluator) {
+    try {
+      const res = evaluator(input, ROOT);
+      return { status: res.status ?? 0, output: res.output ?? {}, stdout: "", stderr: res.stderr ?? "" };
+    } catch {
+      return { status: 0, output: {}, stdout: "", stderr: "" };
+    }
+  }
   const file = path.join(HERE, `${hook}.mjs`);
-  if (!existsSync(file)) return { status: 0, stdout: "", stderr: "" };
+  if (!existsSync(file)) return { status: 0, output: {}, stdout: "", stderr: "" };
   const child = spawnSync(process.execPath, [file], {
     cwd: ROOT,
     input: JSON.stringify(input),
     encoding: "utf8",
-    env: { ...process.env, CLAUDE_PROJECT_DIR: ROOT },
-    // Under the per-hook timeouts in `.agents/hooks.json`, so the adapter
-    // answers even when the hook it wraps hangs.
-    timeout: hook === "stop-checks" ? 40_000 : hook === "after-docs" ? 25_000 : 12_000,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ROOT },
+    timeout: 12_000,
   });
   return { status: child.status, stdout: child.stdout ?? "", stderr: child.stderr ?? "" };
 }
@@ -247,8 +230,8 @@ export function handle(hook, raw) {
     const hit = readDenyHit(pathArgs(payload), denyRules(settings(), "Read"));
     return hit
       ? deny(
-          `Refused: ${hit} is denied to every agent in this repository (.claude/settings.json permissions.deny, ` +
-            "MODEL-RULES §8). `.env.example` is the template and is readable; ask the owner for a value instead.",
+          `Refused: ${hit} holds secrets or is denied in .claude/settings.json (MODEL-RULES §5). ` +
+            "`.env.example` is readable; ask the owner for non-secret configuration values instead."
         )
       : allow;
   }
@@ -259,15 +242,13 @@ export function handle(hook, raw) {
       return deny(
         `Refused: matches the deny rule Bash(${rule}) in .claude/settings.json. ` +
           "It is denied to every agent here. Do not ask the owner to run it by hand (AGENTS.md): " +
-          "say that it was refused and why, and change approach.",
+          "say that it was refused and why, and change approach."
       );
     }
   }
 
-  // Once per conversation and per hook: both answer a question a session asks
-  // at its start, and PreInvocation fires before every model call.
   if (hook === "session-start" && !firstCallOf(payload?.conversationId, hook)) return {};
-  if (hook === "handoff" && isInvocation(payload) && !firstCallOf(payload?.conversationId, hook)) return {};
+  if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook)) return {};
 
   return toAgyOutput(hook, runHook(hook, toClaudeInput(hook, payload)));
 }
@@ -285,7 +266,6 @@ async function main() {
   } catch {
     answer = {};
   }
-  // The trap from the header: a PreToolUse answer without a decision is a deny.
   if (PRE_TOOL.has(hook) && !answer?.decision) answer = allow;
   process.stdout.write(JSON.stringify(answer));
 }

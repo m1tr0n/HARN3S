@@ -1,126 +1,68 @@
 #!/usr/bin/env node
-// PreToolUse guard for Bash. Enforces safety invariants:
-// - No `git add .` or `git add -A` (stage files by name)
-// - No reading secrets (.env files)
-// - No redirection overwriting protected documents (docs/PROTECTED.txt)
-// - No destructive commands without explicit review: git reset --hard, git push --force
-//
-// Exit code is always 0; verdict is JSON on stdout.
+// PreToolUse guard for Bash. Delegates to the unified recursive shell analyzer in
+// `harness/global/core.mjs` and exports `evaluate(payload, root)` for zero-spawn
+// in-process invocation by `agy-adapter.mjs`.
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { reasonFor, refusalFor } from "../../harness/global/core.mjs";
 
-const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 
-function allow() {
-  process.stdout.write("{}");
+function loadProtectedPaths(root) {
+  try {
+    return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.replace(/#.*/, "").trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
 }
 
-function deny(reason) {
-  process.stdout.write(
-    JSON.stringify({
+/**
+ * Pure synchronous evaluator for both in-process adapter dispatch and CLI execution.
+ * Returns `{ status: 0, output: object }`.
+ */
+export function evaluate(payload, root = DEFAULT_ROOT) {
+  const command = String(payload?.tool_input?.command ?? "");
+  if (!command.trim()) return { status: 0, output: {} };
+
+  const protectedPaths = loadProtectedPaths(root);
+  const why = refusalFor(command, { protectedPaths });
+  if (!why) return { status: 0, output: {} };
+
+  return {
+    status: 0,
+    output: {
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
         permissionDecision: "deny",
-        permissionDecisionReason: reason,
+        permissionDecisionReason: reasonFor(why),
       },
-    })
-  );
-}
-
-function stripHeredocs(command) {
-  const opener = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
-  let kept = "";
-  let rest = command;
-  for (let i = 0; i < 20; i++) {
-    const found = opener.exec(rest);
-    if (!found) break;
-    kept += rest.slice(0, found.index) + "\n";
-    const body = rest.slice(found.index + found[0].length);
-    const terminator = new RegExp("\n[ \t]*" + found[2] + "[ \t]*(?:\n|$)");
-    const end = terminator.exec(body);
-    if (!end) return kept;
-    rest = body.slice(end.index + end[0].length);
-  }
-  return kept + rest;
+    },
+  };
 }
 
 async function main() {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return allow();
-
-  let payload;
+  if (!raw.trim()) {
+    process.stdout.write("{}");
+    return;
+  }
+  let payload = {};
   try {
     payload = JSON.parse(raw);
   } catch {
-    return allow();
+    process.stdout.write("{}");
+    return;
   }
-
-  const command = payload?.tool_input?.command ?? "";
-  if (!command) return allow();
-
-  const executable = stripHeredocs(command);
-
-  // 1. git add . / -A
-  if (/\bgit\s+add\s+(-A\b|--all\b|\.(\s|$))/.test(executable)) {
-    return deny(
-      "Refused: MODEL-RULES forbids `git add .` / `-A` — secrets, dumps and stray files get staged that way. Stage the files by name."
-    );
-  }
-
-  // 2. The secrets file (.env)
-  if (/(^|[\s"'=/])\.env(?!\.example)(\.[A-Za-z0-9_-]+)?(?=$|[\s"';|&)])/.test(executable)) {
-    return deny(
-      "Refused: `.env` holds live secrets, and reading it from the shell is denied. `.env.example` is the template and is readable."
-    );
-  }
-
-  // 3. Writing to a protected document from the shell
-  const protectedPaths = (() => {
-    try {
-      return readFileSync(path.join(ROOT, "docs/PROTECTED.txt"), "utf8")
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith("#"));
-    } catch {
-      return [];
-    }
-  })();
-  for (const target of protectedPaths) {
-    if (target === "docs/DECISIONS.md") continue;
-    const name = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const redirectHit = new RegExp(`(>>?|\\btee\\b(\\s+-a)?)\\s+["']?(\\./)?${name}`).test(executable);
-    const inPlaceOrCopyHit = new RegExp(`\\b(sed\\s+-i|perl\\s+-i|cp\\b.*\\s|mv\\b.*\\s)[^;|&\\n]*["']?(\\./)?${name}\\b`).test(executable);
-    const inlineScriptWriteHit =
-      /\b(node|python3?|ruby|perl)\s+(-e|-c)\b/.test(executable) &&
-      /\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync)\b/.test(executable) &&
-      new RegExp(`["'](\\./)?${name}["']`).test(executable);
-    if (redirectHit || inPlaceOrCopyHit || inlineScriptWriteHit) {
-      return deny(
-        `Refused: ${target} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard. Edit it with the file editor after writing a DECISIONS entry.`
-      );
-    }
-  }
-
-  // 4. Irreversible git commands
-  if (/\bgit\s+reset\s+--hard\b/.test(executable)) {
-    return deny("Refused: `git reset --hard` destroys uncommitted work. The harness refuses irreversible operations.");
-  }
-  if (/\bgit\s+push\s+.*(-f\b|--force\b)/.test(executable)) {
-    return deny("Refused: force-push can overwrite shared remote history.");
-  }
-
-  // 5. Destructive DB commands (if psql / mysql used directly)
-  if (/\b(psql|mysql)\b/.test(executable)) {
-    const write = executable.match(
-      /\b(DROP|TRUNCATE|DELETE\s+FROM)\s+(?:TABLE|DATABASE|SCHEMA|[\\"'`]*[A-Za-z_])/i
-    );
-    if (write) {
-      return deny(`Refused: destructive database command detected (\`${write[1].toUpperCase()}\`).`);
-    }
-  }
-
-  return allow();
+  const { output } = evaluate(payload);
+  process.stdout.write(JSON.stringify(output));
 }
 
-main().catch(() => allow());
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => process.stdout.write("{}"));
+}
