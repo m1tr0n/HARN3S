@@ -165,7 +165,7 @@ export function toAgyOutput(hook, child) {
     case "session-start":
     case "handoff": {
       const text = out?.hookSpecificOutput?.additionalContext;
-      return text ? { injectSteps: [{ ephemeralMessage: text }] } : {};
+      return text ? { systemMessage: { systemMessage: text } } : {};
     }
     case "stop-checks":
       return out?.decision === "block" ? { decision: "continue", reason: out.reason } : {};

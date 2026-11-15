@@ -1,0 +1,11 @@
+---
+description: Universal OO-Harness v2.0 routing, safety guards, and Goldfish review rules for Cursor.
+alwaysApply: true
+---
+
+# Cursor Harness Adapter
+
+1. **Read-First Chain:** Always read `AGENTS.md`, `docs/MODEL-RULES.md`, `docs/DECISIONS.md`, and `docs/SESSION.md` before planning or editing code. Check `docs/GLOSSARY.md` when domain concepts are touched.
+2. **Protected Files (`docs/PROTECTED.txt`):** Never modify any file listed in `docs/PROTECTED.txt` without explicit owner approval and appending a dated entry (`## YYYY-MM-DD — ...`) to `docs/DECISIONS.md` in the same change.
+3. **Floor Guard & Verification:** Before finishing a task, run `npm run rules:check` and `npm run floor:check` (plus project tests/typecheck). Never bypass checks with `@ts-ignore`, `eslint-disable`, or `.skip(`.
+4. **Zero-Context Goldfish Review (`agents/goldfish-critic.md`):** When reviewing specs or code diffs, dispatch a fresh subagent task reading only `agents/goldfish-critic.md`, `docs/CODING-STANDARDS.md`, and the target files/diff. Never simulate a Goldfish review in the parent conversation history.

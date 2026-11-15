@@ -11,7 +11,8 @@
 //
 // Idempotent: an existing link or directory is left alone. Run once per clone:
 //   npm run skills:link
-import { existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,10 +28,36 @@ mkdirSync(TARGET, { recursive: true });
 
 let linked = 0;
 let present = 0;
+let codexSynced = 0;
+
 for (const name of readdirSync(SOURCE)) {
   const from = path.join(SOURCE, name);
+  const skillMd = path.join(from, "SKILL.md");
   // Real directories with a SKILL.md only: a link here would be a link to a link.
-  if (lstatSync(from).isSymbolicLink() || !existsSync(path.join(from, "SKILL.md"))) continue;
+  if (lstatSync(from).isSymbolicLink() || !existsSync(skillMd)) continue;
+
+  // 1. Sync OpenAI Codex CLI metadata (agents/openai.yaml) from SKILL.md frontmatter
+  const content = readFileSync(skillMd, "utf8");
+  const disableImplicit = /disable-model-invocation:\s*true/.test(content);
+  const descMatch = content.match(/description:\s*(.+)/);
+  const shortDesc = (descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, "") : name).slice(0, 120);
+  const codexDir = path.join(from, "agents");
+  const codexYamlPath = path.join(codexDir, "openai.yaml");
+  const codexYaml = [
+    "interface:",
+    `  display_name: "${name}"`,
+    `  short_description: "${shortDesc.replace(/"/g, '\\"')}"`,
+    "policy:",
+    `  allow_implicit_invocation: ${!disableImplicit}`,
+    "",
+  ].join("\n");
+  mkdirSync(codexDir, { recursive: true });
+  if (!existsSync(codexYamlPath) || readFileSync(codexYamlPath, "utf8") !== codexYaml) {
+    writeFileSync(codexYamlPath, codexYaml, "utf8");
+    codexSynced++;
+  }
+
+  // 2. Link into .claude/skills/<name>
   const to = path.join(TARGET, name);
   let exists = false;
   try {
@@ -47,4 +74,12 @@ for (const name of readdirSync(SOURCE)) {
   console.log(`linked .claude/skills/${name} -> .agents/skills/${name}`);
   linked++;
 }
-console.log(`${linked} linked, ${present} already present`);
+
+// 3. Wire universal .githooks/pre-commit if in a git repo
+if (existsSync(path.join(ROOT, ".git")) && existsSync(path.join(ROOT, ".githooks", "pre-commit"))) {
+  try {
+    execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd: ROOT, stdio: "ignore" });
+  } catch {}
+}
+
+console.log(`${linked} linked, ${present} already present, ${codexSynced} Codex openai.yaml updated`);

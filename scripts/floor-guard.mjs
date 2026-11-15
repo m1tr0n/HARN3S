@@ -1,0 +1,106 @@
+#!/usr/bin/env node
+// Floor Guard (inspired by addyosmani/agent-skills & OpenAI Golden Principles).
+// Prevents reward-hacking where an agent makes tests/linters green by adding
+// @ts-ignore, unannotated @ts-expect-error, eslint-disable, biome-ignore,
+// or test.skip / test.only in git diffs.
+//
+// Usage:
+//   node scripts/floor-guard.mjs            # checks working tree + staged diff against HEAD
+//   node scripts/floor-guard.mjs --staged   # checks staged diff only (for pre-commit)
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+
+const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+const stagedOnly = process.argv.includes("--staged");
+
+const IGNORED_FILES = new Set([
+  "scripts/floor-guard.mjs",
+  "docs/CODING-STANDARDS.md",
+  "docs/MODEL-RULES.md",
+  "docs/DECISIONS.md",
+  "AGENTS.md",
+]);
+
+const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/;
+
+const PATTERNS = [
+  {
+    id: "TS_IGNORE",
+    regex: /\/\/\s*@ts-ignore\b/,
+    message: "Added `@ts-ignore` (fix the underlying type error instead of silencing the compiler)",
+  },
+  {
+    id: "TS_EXPECT_ERROR_BARE",
+    regex: /\/\/\s*@ts-expect-error\s*$/,
+    message: "Added bare `@ts-expect-error` without an explanation comment (`@ts-expect-error: <reason>`)",
+  },
+  {
+    id: "ESLINT_DISABLE",
+    regex: /\/\/\s*eslint-disable(?:-next-line|-line)?\b|\/\*\s*eslint-disable\b/,
+    message: "Added `eslint-disable` suppression",
+  },
+  {
+    id: "BIOME_IGNORE",
+    regex: /\/\/\s*biome-ignore\b/,
+    message: "Added `biome-ignore` suppression",
+  },
+  {
+    id: "TEST_SKIP_OR_ONLY",
+    regex: /\b(?:it|test|describe)\.(?:skip|only)\s*\(/,
+    message: "Added `.skip(` or `.only(` to tests (all tests must run to completion)",
+  },
+];
+
+function getDiff() {
+  const args = stagedOnly
+    ? ["diff", "--cached", "--unified=0", "--no-color"]
+    : ["diff", "HEAD", "--unified=0", "--no-color"];
+  try {
+    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" });
+  } catch {
+    return "";
+  }
+}
+
+export function scanDiff(diffText) {
+  const violations = [];
+  let currentFile = "";
+
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ b/")) {
+      currentFile = rawLine.slice(6).trim();
+      continue;
+    }
+    if (!currentFile || !CODE_EXT.test(currentFile) || IGNORED_FILES.has(currentFile)) continue;
+    if ( currentFile.startsWith(".agents/") || currentFile.startsWith("docs/")) continue;
+
+    if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+      const addedLine = rawLine.slice(1);
+      for (const rule of PATTERNS) {
+        if (rule.regex.test(addedLine)) {
+          violations.push({
+            file: currentFile,
+            rule: rule.id,
+            message: rule.message,
+            snippet: addedLine.trim().slice(0, 100),
+          });
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+const diff = getDiff();
+const violations = scanDiff(diff);
+
+if (violations.length > 0) {
+  console.error("❌ Floor Guard failed — reward-hacking / check suppression detected in diff:");
+  for (const v of violations) {
+    console.error(`  • ${v.file} [${v.rule}]: ${v.message}\n    + ${v.snippet}`);
+  }
+  process.exit(1);
+} else {
+  console.log("✓ Floor Guard passed (zero linter/type/test suppressions in diff).");
+  process.exit(0);
+}

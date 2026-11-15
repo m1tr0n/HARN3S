@@ -1,23 +1,28 @@
 ---
 name: rcc-compaction
-description: Trigger Recurrent Context Compression (RCC) to summarize past transcript turns and update docs/SESSION.md automatically. Use when context is getting bloated.
+disable-model-invocation: true
+description: Recurrent Context Compression (RCC) for docs/SESSION.md with SHA-256 provenance digest.
 ---
 
 # Recurrent Context Compression (RCC)
 
-Compresses active session state in `docs/SESSION.md` while preserving all `## ✅ Done` items and attaching a SHA-256 state digest (`sha256:...`) over the completed deliverables and `docs/DECISIONS.md` tail.
+Keeps `docs/SESSION.md` under the 4,000-character budget by archiving older `## ✅ Done` milestones into `docs/archive/session-history.md` while stamping a cryptographic SHA-256 digest (`sha256:...`) over completed work and `docs/DECISIONS.md`.
 
 ## When to use
-- After completing a major milestone or subtask.
-- Before handing off state between shells or subagents.
+- When `docs/SESSION.md` approaches 4,000 characters or exceeds 5 completed milestones.
+- Before handing off work between Claude Code, Antigravity, Codex CLI, or Cursor.
 
-## Instructions
-1. Preview the compacted state and provenance digest:
+## Workflow
+1. Check current `docs/SESSION.md` size, section integrity, and preview compaction:
    ```bash
-   npx tsx scripts/rcc-compact.ts --dry-run
+   node scripts/session-compact.mjs --dry-run
    ```
-2. Apply compaction to `docs/SESSION.md`:
+2. Apply compaction (archives older `Done` items while keeping the 5 most recent items in `docs/SESSION.md`):
    ```bash
-   npx tsx scripts/rcc-compact.ts --force
+   npm run session:compact
    ```
-3. Verify with `npm run session:check` and `npm run rules:check`.
+3. Verify structure and rules:
+   ```bash
+   npm run session:check
+   npm run rules:check
+   ```

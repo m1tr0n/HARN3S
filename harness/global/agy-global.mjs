@@ -61,7 +61,7 @@ export function handle(hook, payload) {
     case "start": {
       if (standAside || !ws || !firstCall(payload?.conversationId)) return {};
       const note = [handoff(handoffInput("SessionStart", payload), ws), gitLine(ws)].filter(Boolean).join("\n");
-      return note ? { injectSteps: [{ ephemeralMessage: note }] } : {};
+      return note ? { systemMessage: { systemMessage: note } } : {};
     }
     case "stop": {
       if (!standAside && ws) handoff(handoffInput("Stop", payload), ws);

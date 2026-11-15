@@ -1,3 +1,9 @@
-#!/bin/sh
-# Runs harness integrity check before every commit.
-npm run rules:check
+#!/usr/bin/env sh
+# Universal fallback pre-commit guard for shells without live PreToolUse hooks
+# (such as OpenAI Codex CLI, Cursor, or manual commits).
+# Enforces rules:check (PROTECTED.txt + DECISIONS.md + SESSION.md) and Floor Guard.
+
+set -e
+
+node scripts/rules-check.ts
+node scripts/floor-guard.mjs --staged

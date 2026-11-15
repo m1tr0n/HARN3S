@@ -118,15 +118,14 @@ process.stderr.write(
   [
     `Blocked: ${relative} is protected (docs/PROTECTED.txt) and ${DECISIONS} has no pending entry.`,
     "",
-    "MODEL-RULES §14 — a protected file changes only with an explicit diff, the",
-    "owner's yes, and a DECISIONS entry in the same change. Do these first:",
+    "MODEL-RULES §6 — a protected file changes only with an explicit diff, the",
+    "owner's yes, and a dated DECISIONS entry in the same change. Do these first:",
     "",
-    "  1. Read the section you are changing (docs/INDEX.md gives its line).",
-    "  2. Check brief §25 and §31 — the question may be closed already.",
-    `  3. Append the entry to ${DECISIONS}: decision / why / rejected alternatives / status.`,
-    "  4. Show the owner the exact old and new lines, and wait for the yes.",
+    "  1. Read the target file and check docs/DECISIONS.md to ensure no closed decision is violated.",
+    `  2. Append a dated entry (\`## YYYY-MM-DD — ...\`) to ${DECISIONS}: Decision / Why / Rejected alternatives / Status.`,
+    "  3. Confirm the owner approved the change.",
     "",
-    "The write is allowed again as soon as the dated entry exists.",
+    "The write is allowed as soon as the dated entry exists in docs/DECISIONS.md.",
   ].join("\n"),
 );
 process.exit(2);

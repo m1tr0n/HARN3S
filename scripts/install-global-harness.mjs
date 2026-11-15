@@ -85,7 +85,8 @@ export function group(home = HOME) {
   if (/\s/.test(file)) throw new Error(`Antigravity cannot run a hook from a path with spaces: ${file}. Set AGENT_HARNESS_HOME to one without.`);
   const cmd = (hook) => `node ${file} ${hook}`;
   return {
-    PreInvocation: [{ type: "command", command: cmd("start"), timeout: 20 }],
+    SessionStart: [{ type: "command", command: cmd("start"), timeout: 15 }],
+    PreInvocation: [{ type: "command", command: cmd("start"), timeout: 15 }],
     PreToolUse: [
       { matcher: "run_command", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
       { matcher: "read_file|view_file|grep_search", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },

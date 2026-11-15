@@ -1,0 +1,5 @@
+interface:
+  display_name: "domain-grill"
+  short_description: "Stress-test requirements or architecture one question at a time, updating docs/GLOSSARY.md and docs/DECISIONS.md."
+policy:
+  allow_implicit_invocation: false

@@ -54,23 +54,50 @@ const SESSION_HEADINGS = [
 
 const checks: Check[] = [
   {
-    name: "SESSION.md has every required section",
+    name: "SESSION.md has every required section and fits <= 4000 chars",
     run: () => {
       if (!exists("docs/SESSION.md")) return "missing docs/SESSION.md";
       const s = read("docs/SESSION.md");
       const missing = SESSION_HEADINGS.filter((h) => !s.includes(h));
-      return missing.length ? `missing sections: ${missing.join(", ")}` : null;
+      if (missing.length) return `missing sections: ${missing.join(", ")}`;
+      if (s.length > 4000) return `SESSION.md is ${s.length} chars (limit 4000; run npm run session:compact)`;
+      return null;
     },
   },
   {
-    name: "docs/CHANGELOG.md exists",
-    run: () => (exists("docs/CHANGELOG.md") ? null : "missing docs/CHANGELOG.md"),
+    name: "AGENTS.md stays lean (<= 80 lines, <= 24 KB Antigravity cap)",
+    run: () => {
+      if (!exists("AGENTS.md")) return "missing AGENTS.md";
+      const text = read("AGENTS.md");
+      const lines = text.split(/\r?\n/).length;
+      const bytes = Buffer.byteLength(text, "utf8");
+      if (lines > 80) return `AGENTS.md has ${lines} lines (limit 80 to prevent HarnessTax context bloat)`;
+      if (bytes > 24_000) return `AGENTS.md is ${bytes} bytes (limit 24,000 bytes)`;
+      return null;
+    },
   },
   {
-    name: "docs/PROTECTED.txt lists itself and scripts/rules-check.ts",
+    name: "docs/CHANGELOG.md, docs/CODING-STANDARDS.md, docs/GLOSSARY.md, and agents/goldfish-critic.md exist",
+    run: () => {
+      const req = ["docs/CHANGELOG.md", "docs/CODING-STANDARDS.md", "docs/GLOSSARY.md", "agents/goldfish-critic.md"];
+      const missing = req.filter((f) => !exists(f));
+      return missing.length ? `missing files: ${missing.join(", ")}` : null;
+    },
+  },
+  {
+    name: "docs/PROTECTED.txt lists core self-guarding files",
     run: () => {
       const list = protectedList();
-      const needed = ["docs/PROTECTED.txt", "scripts/rules-check.ts", "docs/DECISIONS.md", "AGENTS.md"];
+      const needed = [
+        "docs/PROTECTED.txt",
+        "scripts/rules-check.ts",
+        "scripts/floor-guard.mjs",
+        "docs/DECISIONS.md",
+        "AGENTS.md",
+        ".agents/hooks.json",
+        ".claude/hooks/agy-adapter.mjs",
+        ".githooks/pre-commit",
+      ];
       const missing = needed.filter((f) => !list.includes(f));
       return missing.length ? `PROTECTED.txt missing: ${missing.join(", ")}` : null;
     },

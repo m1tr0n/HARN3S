@@ -1,0 +1,5 @@
+interface:
+  display_name: "drift-report"
+  short_description: "Brownfield codebase cartography and doc-vs-code drift detector (EGM Bootstrap + OpenAI Doc-Gardening)."
+policy:
+  allow_implicit_invocation: false

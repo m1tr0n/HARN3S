@@ -5,6 +5,10 @@
   "type": "module",
   "scripts": {
     "rules:check": "node scripts/rules-check.ts",
+    "floor:check": "node scripts/floor-guard.mjs",
+    "self-search": "node scripts/harness-metrics.mjs",
+    "session:check": "node scripts/session-compact.mjs --check",
+    "session:compact": "node scripts/session-compact.mjs --force",
     "skills:link": "node scripts/link-agent-skills.mjs",
     "harness:global": "node scripts/install-global-harness.mjs"
   },

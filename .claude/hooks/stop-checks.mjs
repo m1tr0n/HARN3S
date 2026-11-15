@@ -35,8 +35,35 @@ async function main() {
     messages.push(`New untracked files left: ${leftBehind.slice(0, 5).join(", ")}${leftBehind.length > 5 ? "..." : ""}`);
   }
 
+  // Run Floor Guard to ensure no linter/type/test suppressions were added in the diff
+  let floorFailure = null;
+  try {
+    execFileSync(process.execPath, [path.join(ROOT, "scripts", "floor-guard.mjs")], {
+      cwd: ROOT,
+      stdio: "pipe",
+      timeout: 10_000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+  } catch (e) {
+    floorFailure = String(e.stderr || e.stdout || "Floor Guard failed").trim();
+    messages.push(floorFailure);
+  }
+
+  // Deterministic Two-Attempt Loop Detector (MODEL-RULES §5)
+  const failureSig = floorFailure ? `floor:${floorFailure.slice(0, 120)}` : null;
+  const repeatCount = failureSig && previous.lastFailureSig === failureSig ? (previous.repeatCount || 1) + 1 : failureSig ? 1 : 0;
+  try {
+    writeFileSync(STATE, JSON.stringify({ ...previous, lastFailureSig: failureSig, repeatCount }));
+  } catch {}
+  if (repeatCount >= 2) {
+    messages.push(
+      "LOOP DETECTOR (MODEL-RULES §5): 2 consecutive stops hit the same check failure. Stop repeating the same hypothesis, record the blocker in docs/SESSION.md, and change approach."
+    );
+  }
+
   process.stdout.write(
     JSON.stringify({
+      ...(floorFailure ? { decision: "block", reason: messages.join("\n") } : {}),
       hookSpecificOutput: {
         hookEventName: "Stop",
         additionalContext: messages.length ? messages.join("; ") : "Session clean.",

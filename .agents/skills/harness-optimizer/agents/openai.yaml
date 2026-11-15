@@ -1,0 +1,5 @@
+interface:
+  display_name: "harness-optimizer"
+  short_description: "SelfSearch trajectory miner and context budget profiler. Run after complex sessions or repeated failures."
+policy:
+  allow_implicit_invocation: false

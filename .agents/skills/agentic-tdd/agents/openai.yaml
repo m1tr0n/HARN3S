@@ -1,0 +1,5 @@
+interface:
+  display_name: "agentic-tdd"
+  short_description: "Agentic Test-Driven Development (Vertical Slice Red-Green-Refactor + Floor Guard)."
+policy:
+  allow_implicit_invocation: true

@@ -87,10 +87,17 @@ async function main() {
     }
   })();
   for (const target of protectedPaths) {
+    if (target === "docs/DECISIONS.md") continue;
     const name = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (new RegExp(`(>>?|\\btee\\b(\\s+-a)?)\\s+["']?(\\./)?${name}`).test(executable)) {
+    const redirectHit = new RegExp(`(>>?|\\btee\\b(\\s+-a)?)\\s+["']?(\\./)?${name}`).test(executable);
+    const inPlaceOrCopyHit = new RegExp(`\\b(sed\\s+-i|perl\\s+-i|cp\\b.*\\s|mv\\b.*\\s)[^;|&\\n]*["']?(\\./)?${name}\\b`).test(executable);
+    const inlineScriptWriteHit =
+      /\b(node|python3?|ruby|perl)\s+(-e|-c)\b/.test(executable) &&
+      /\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync)\b/.test(executable) &&
+      new RegExp(`["'](\\./)?${name}["']`).test(executable);
+    if (redirectHit || inPlaceOrCopyHit || inlineScriptWriteHit) {
       return deny(
-        `Refused: ${target} is protected (docs/PROTECTED.txt) and a shell redirection bypasses the DECISIONS guard. Edit it with the editor after writing a DECISIONS entry.`
+        `Refused: ${target} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard. Edit it with the file editor after writing a DECISIONS entry.`
       );
     }
   }

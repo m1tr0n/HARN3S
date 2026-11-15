@@ -5,5 +5,8 @@ docs/MODEL-RULES.md
 docs/DECISIONS.md
 docs/PROTECTED.txt
 scripts/rules-check.ts
+scripts/floor-guard.mjs
 .agents/hooks.json
 .claude/hooks/agy-adapter.mjs
+.cursor/rules/harness.mdc
+.githooks/pre-commit
