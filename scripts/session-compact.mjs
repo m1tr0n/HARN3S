@@ -61,7 +61,7 @@ const doneLines = doneMatch
   ? doneMatch[2]
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l.startsWith("- "))
+      .filter((l) => l.length > 0 && !l.startsWith("- *[RCC Compacted"))
   : [];
 
 console.log(`✓ SESSION.md size: ${sessionText.length}/${CHAR_LIMIT} chars | Done items: ${doneLines.length} | Digest: sha256:${digest}`);
@@ -79,29 +79,45 @@ if (doneLines.length <= KEEP_DONE_COUNT && sessionText.length <= CHAR_LIMIT) {
   process.exit(0);
 }
 
-const archivedItems = doneLines.slice(0, Math.max(0, doneLines.length - KEEP_DONE_COUNT));
-const keptItems = doneLines.slice(-KEEP_DONE_COUNT);
-const summaryBullet = `- *[RCC Compacted ${archivedItems.length} earlier milestone(s) → docs/archive/session-history.md | sha256:${digest}]*`;
-const newDoneBlock = [summaryBullet, ...keptItems].join("\n");
+const buildCompacted = (keepCount) => {
+  const archivedItems = doneLines.slice(0, Math.max(0, doneLines.length - keepCount));
+  const keptItems = keepCount > 0 ? doneLines.slice(-keepCount) : [];
+  const summaryBullet = `- *[RCC Compacted ${archivedItems.length} earlier milestone(s) → docs/archive/session-history.md | sha256:${digest}]*`;
+  const newDoneBlock = [summaryBullet, ...keptItems].join("\n");
+  const updated = sessionText.replace(
+    /(## ✅ Done\r?\n)([\s\S]*?)(\r?\n## 🔄 In progress)/,
+    (_m, h1, _body, h2) => `${h1}${newDoneBlock}\n${h2}`
+  );
+  return { archivedItems, newDoneBlock, updated };
+};
 
-const updatedSession = sessionText.replace(
-  /(## ✅ Done\r?\n)([\s\S]*?)(\r?\n## 🔄 In progress)/,
-  `$1${newDoneBlock}\n$3`
-);
+let keepCount = Math.min(KEEP_DONE_COUNT, Math.max(0, doneLines.length - 1));
+let compacted = buildCompacted(keepCount);
+while (compacted.updated.length > CHAR_LIMIT && keepCount > 0) {
+  keepCount--;
+  compacted = buildCompacted(keepCount);
+}
+const { archivedItems, newDoneBlock, updated: updatedSession } = compacted;
 
 if (mode === "dry-run") {
   console.log("\n--- Preview of compacted ## ✅ Done section ---");
   console.log(newDoneBlock);
-  process.exit(0);
+  process.exit(updatedSession.length > CHAR_LIMIT ? 1 : 0);
 }
 
-if (mode === "force" && archivedItems.length > 0) {
-  mkdirSync(ARCHIVE_DIR, { recursive: true });
-  const archiveFile = path.join(ARCHIVE_DIR, "session-history.md");
-  const stamp = new Date().toISOString().slice(0, 10);
-  const entry = `\n## Archived ${stamp} (sha256:${digest})\n${archivedItems.join("\n")}\n`;
-  const prev = existsSync(archiveFile) ? readFileSync(archiveFile, "utf8") : "# Archived Session Milestones\n";
-  writeFileSync(archiveFile, prev + entry, "utf8");
-  writeFileSync(SESSION_PATH, updatedSession, "utf8");
-  console.log(`✓ Compacted ${archivedItems.length} item(s) to docs/archive/session-history.md (new size: ${updatedSession.length} chars).`);
+if (mode === "force") {
+  if (archivedItems.length > 0) {
+    mkdirSync(ARCHIVE_DIR, { recursive: true });
+    const archiveFile = path.join(ARCHIVE_DIR, "session-history.md");
+    const stamp = new Date().toISOString().slice(0, 10);
+    const entry = `\n## Archived ${stamp} (sha256:${digest})\n${archivedItems.join("\n")}\n`;
+    const prev = existsSync(archiveFile) ? readFileSync(archiveFile, "utf8") : "# Archived Session Milestones\n";
+    writeFileSync(archiveFile, prev + entry, "utf8");
+    writeFileSync(SESSION_PATH, updatedSession, "utf8");
+    console.log(`✓ Compacted ${archivedItems.length} item(s) to docs/archive/session-history.md (new size: ${updatedSession.length} chars).`);
+  }
+  if (updatedSession.length > CHAR_LIMIT) {
+    console.error(`❌ docs/SESSION.md is still ${updatedSession.length} chars (> ${CHAR_LIMIT}) after compacting Done items; trim In progress/Assumptions.`);
+    process.exit(1);
+  }
 }

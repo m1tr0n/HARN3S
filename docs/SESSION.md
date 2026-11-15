@@ -3,14 +3,14 @@
 Updated: 2026-11-16
 
 ## ✅ Done
-- Adapted harness for Ubuntu 24.04 + Antigravity 2.0, wired `~/.agent-harness`, linked 4-shell entrypoints, and shipped `harness/global/core.mjs` recursive parser + `agy-adapter.mjs`.
-- Closed parser red-team bypasses in `core.mjs` (`git stash drop/clear`, `git checkout .`, `git commit --no-verify`/`-n`, `git config core.hooksPath`, `rm -r -f ./`, `find -delete`, POSIX quote folding `.e""nv`) and fixed `cp AGENTS.md /tmp/...` false positive via destination-only target matching.
-- Deduplicated static instruction files (`~854` tokens across all 4 shells + `MODEL-RULES.md`) and added hard token ceiling (`<=1,100` static rule tokens, `<=150` idle skill tokens) to `scripts/harness-metrics.mjs` and `scripts/rules-check.ts`.
-- Added permanent `tests/redteam.test.mjs` + `benchmarks/shell-probes.json` (45 attack vectors + parent traversal, 26 legitimate commands, 3 documented OS-sandbox boundaries, non-vacuous budget gate).
-- Added 10-task A/B harness benchmark (`benchmarks/tasks.json`, `scripts/ab-benchmark.mjs`, `npm run bench:ab`) comparing `no-harness`, `v1 (7ba7707)`, and `current` (`--prepare`, `--runner`, `--score`).
+- Adapted harness for Ubuntu 24.04 + Antigravity 2.0, wired `~/.agent-harness`, linked 4-shell entrypoints, and deduplicated static rules to `~854` tokens + `~72` idle skill tokens (`<=1100` / `<=150` hard caps).
+- Hardened `harness/global/core.mjs` (`consumeQuoteOrEscape` with `$'...'` ANSI-C tracking, multiline quoted heredocs, `$((...))`, nested backticks, redirected groups, `>|`, `exec`/`!`/`nice`/`env -S`, `bash -c --`, `cp`/`mv` `-vt`/dir joins/Windows backslashes, `.env*`/`id_*` globs minus `.pub`, `k=v`/`--data=@.env` secrets, zero SQL false positive on `git commit`).
+- Closed hook/governance/Floor Guard/RCC gaps: per-hook `.agy-state-*.json` isolation + `.gitignore`, `after-docs`/`stop-checks` Antigravity forwarding, `guard-read.mjs` single canonical evaluator, `RULES_BASE_REF` + rename `R a -> b` in `rules-check.ts`, expanded `docs/PROTECTED.txt`, untracked Floor Guard scan + block-comment/`.todo`/`{ skip }`, and `$&` + progressive compaction in `session-compact.mjs`.
+- Converted `.claude/skills/*` symlinks to portable relative links (`scripts/link-agent-skills.mjs`) and expanded `benchmarks/shell-probes.json` to `74/74` attack recall and `0/31` false positives (`v1`: `22/74`, `3/31`).
+- Tightened `benchmarks/tasks.json` + `scripts/ab-benchmark.mjs` grading (eliminated vacuous no-op/missing-`SESSION.md` passes), expanded `npm test` to `18/18` passing suites, and verified `0/10` no-op, cheat failures, and `10/10` clean runs end-to-end.
 
 ## 🔄 In progress
-- Ready for product stack selection or live CLI A/B evaluation (`npm run bench:ab -- --prepare /tmp/ab-run`).
+- Ready for product stack selection or live CLI A/B runs (`npm run bench:ab -- --prepare /tmp/ab-run`).
 
 ## ⏸ Blocker
 - None.

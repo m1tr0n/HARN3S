@@ -11,17 +11,17 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isSecretName, readJsonSafe, segments, writeAtomicJson } from "../../harness/global/core.mjs";
+import { readJsonSafe, segments, writeAtomicJson } from "../../harness/global/core.mjs";
 import { evaluate as evalAfterDocs } from "./after-docs.mjs";
 import { evaluate as evalGuardBash } from "./guard-bash.mjs";
 import { evaluate as evalGuardDocs } from "./guard-docs.mjs";
+import { evaluate as evalGuardRead } from "./guard-read.mjs";
 import { evaluate as evalHandoff } from "./handoff.mjs";
 import { evaluate as evalSessionStart } from "./session-start.mjs";
 import { evaluate as evalStopChecks } from "./stop-checks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, "..", "..");
-const STATE = path.join(HERE, ".agy-state.json");
 const OBSERVATIONS = path.join(HERE, ".observations");
 const RAW_SAMPLES = 12;
 
@@ -30,6 +30,7 @@ export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "g
 const IN_PROCESS_EVALUATORS = {
   "guard-bash": evalGuardBash,
   "guard-docs": evalGuardDocs,
+  "guard-read": evalGuardRead,
   "session-start": evalSessionStart,
   "handoff": evalHandoff,
   "after-docs": evalAfterDocs,
@@ -55,12 +56,6 @@ export function targetOf(payload) {
   return String(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.AbsolutePath ?? args.file_path ?? "");
 }
 
-/** Every string argument that could be a path — the read tools name theirs differently. */
-function pathArgs(payload) {
-  const args = payload?.toolCall?.args ?? {};
-  return Object.values(args).filter((v) => typeof v === "string" && v.length > 0 && v.length < 1024);
-}
-
 /** Rules of one kind from `permissions.deny`: `Bash(git push -f:*)` → `git push -f:*`. */
 export function denyRules(settingsObj, kind) {
   const denyList = settingsObj?.permissions?.deny ?? [];
@@ -84,30 +79,13 @@ export function bashDenyHit(command, rules) {
   return null;
 }
 
-/**
- * The `Read(...)` deny rule or secret filename (`isSecretName`) a path hits, or null.
- */
-export function readDenyHit(values, rules, root = ROOT) {
-  const denied = rules.map((r) => r.replace(/^\.\//, ""));
-  for (const value of values) {
-    if (isSecretName(value)) return path.basename(value);
-    let rel;
-    try {
-      rel = path.relative(root, path.resolve(root, value)).split(path.sep).join("/");
-    } catch {
-      continue;
-    }
-    const hit = denied.find((d) => rel === d);
-    if (hit) return hit;
-  }
-  return null;
-}
-
 /** Antigravity payload → the Claude Code payload the existing hook reads. */
 export function toClaudeInput(hook, payload) {
   switch (hook) {
     case "guard-bash":
       return { tool_name: "Bash", tool_input: { command: commandOf(payload) } };
+    case "guard-read":
+      return { tool_name: String(payload?.toolCall?.name ?? "Read"), tool_input: payload?.toolCall?.args ?? {} };
     case "guard-docs":
     case "after-docs": {
       const name = payload?.toolCall?.name ?? "";
@@ -140,33 +118,39 @@ export function toAgyOutput(hook, child) {
   }
   switch (hook) {
     case "guard-bash":
-    case "guard-docs": {
+    case "guard-docs":
+    case "guard-read": {
       if (child.status === 2) return deny(String(child.stderr || "Refused by " + hook).trim());
       const specific = out?.hookSpecificOutput;
       if (specific?.permissionDecision === "deny") return deny(specific.permissionDecisionReason ?? "Refused by " + hook);
       return allow;
     }
     case "session-start":
-    case "handoff": {
+    case "handoff":
+    case "after-docs": {
       const text = out?.hookSpecificOutput?.additionalContext;
       return text ? { systemMessage: { systemMessage: text } } : {};
     }
-    case "stop-checks":
-      return out?.decision === "block" ? { decision: "continue", reason: out.reason } : {};
+    case "stop-checks": {
+      if (out?.decision === "block") return { decision: "continue", reason: out.reason };
+      const text = out?.hookSpecificOutput?.additionalContext;
+      return text && text !== "Session clean." ? { systemMessage: { systemMessage: text } } : {};
+    }
     default:
       return {};
   }
 }
 
-/** True the first time a conversation is seen by this hook — atomic write prevents parallel corruption. */
+/** Per-hook atomic seen tracker — isolates parallel PreInvocation hooks from racing on one file. */
 function firstCallOf(conversationId, hook) {
   if (!conversationId) return false;
+  const stateFile = path.join(HERE, `.agy-state-${hook}.json`);
   const key = `${hook}:${conversationId}`;
-  const state = readJsonSafe(STATE, {});
+  const state = readJsonSafe(stateFile, {});
   const seen = Array.isArray(state.conversations) ? state.conversations : [];
   if (seen.includes(key)) return false;
   try {
-    writeAtomicJson(STATE, { ...state, conversations: [...seen, key].slice(-100) });
+    writeAtomicJson(stateFile, { ...state, conversations: [...seen, key].slice(-100) });
   } catch {
     /* non-fatal */
   }
@@ -224,16 +208,6 @@ export function handle(hook, raw) {
     payload = raw ? JSON.parse(raw) : {};
   } catch {
     payload = {};
-  }
-
-  if (hook === "guard-read") {
-    const hit = readDenyHit(pathArgs(payload), denyRules(settings(), "Read"));
-    return hit
-      ? deny(
-          `Refused: ${hit} holds secrets or is denied in .claude/settings.json (MODEL-RULES §5). ` +
-            "`.env.example` is readable; ask the owner for non-secret configuration values instead."
-        )
-      : allow;
   }
 
   if (hook === "guard-bash") {

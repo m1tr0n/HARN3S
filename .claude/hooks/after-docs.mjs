@@ -26,7 +26,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 // Text this repository writes. Binary is excluded by extension rather than by
 // sniffing: `.gitattributes` already lists the binary types (png, jpg, webp,
@@ -123,9 +123,6 @@ function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
 // list of failures while the checker was in fact green. A check that cannot run
 // must never render a verdict — that is INCIDENTS #49 and #62 in one line — so
 // the failure branch below now distinguishes the two.
-const TSX = path.join(ROOT, "node_modules", "tsx", "dist", "cli.mjs");
-const CHECKER = path.join(ROOT, "scripts", "rules-check.ts");
-
 function makeResult(text) {
   return {
     status: 0,
@@ -154,7 +151,7 @@ export function evaluate(parsed = {}, root = ROOT) {
     watched = watched.concat(list);
   } catch {}
 
-  if (!watched.includes(rel)) {
+  if (!watched.some((p) => p.toLowerCase() === rel.toLowerCase())) {
     const crlf = converted
       ? `Line endings in ${rel} were CRLF and were converted to LF (.gitattributes pins the repo to LF).`
       : null;

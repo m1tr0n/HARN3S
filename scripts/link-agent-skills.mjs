@@ -12,7 +12,7 @@
 // Idempotent: an existing link or directory is left alone. Run once per clone:
 //   npm run skills:link
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -59,10 +59,20 @@ for (const name of readdirSync(SOURCE)) {
 
   // 2. Link into .claude/skills/<name>
   const to = path.join(TARGET, name);
+  const linkTarget = process.platform === "win32" ? from : path.relative(TARGET, from);
   let exists = false;
   try {
-    lstatSync(to);
-    exists = true;
+    const st = lstatSync(to);
+    if (process.platform !== "win32" && st.isSymbolicLink()) {
+      const cur = readlinkSync(to);
+      if (cur !== linkTarget && path.resolve(TARGET, cur) === from) {
+        unlinkSync(to);
+      } else {
+        exists = true;
+      }
+    } else {
+      exists = true;
+    }
   } catch {
     /* not there yet */
   }
@@ -70,7 +80,7 @@ for (const name of readdirSync(SOURCE)) {
     present++;
     continue;
   }
-  symlinkSync(from, to, process.platform === "win32" ? "junction" : "dir");
+  symlinkSync(linkTarget, to, process.platform === "win32" ? "junction" : "dir");
   console.log(`linked .claude/skills/${name} -> .agents/skills/${name}`);
   linked++;
 }

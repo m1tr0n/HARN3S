@@ -51,11 +51,11 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
     return { status: 0, output: {} };
   }
 
-  if (relative === DECISIONS) return { status: 0, output: {} };
+  if (relative.toLowerCase() === DECISIONS.toLowerCase()) return { status: 0, output: {} };
 
   let blocked = false;
   try {
-    blocked = protectedPaths(root).includes(relative) && !decisionsEntryAdded(root);
+    blocked = protectedPaths(root).some((p) => p.toLowerCase() === relative.toLowerCase()) && !decisionsEntryAdded(root);
   } catch {
     return { status: 0, output: {} };
   }

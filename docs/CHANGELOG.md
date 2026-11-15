@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.2] - 2026-11-16
+### Added
+- 29 new red-team attacks & 5 legitimate edge cases in `benchmarks/shell-probes.json` (total 74 parser-enforced attacks, 31 legitimate commands) plus 5 integration tests in `tests/harness-v3.test.mjs` (Tests 10–14; total 18 passing tests).
+- Protected `scripts/harness-metrics.mjs`, `scripts/session-compact.mjs`, `harness/global/{agy,claude}-global.mjs`, and `.claude/hooks/{after-docs,handoff,session-start}.mjs` in `docs/PROTECTED.txt`.
+
+### Changed
+- Hardened `harness/global/core.mjs` with shared `consumeQuoteOrEscape` (`$'...'` ANSI-C, multiline quoted heredocs, `$((...))`, nested backticks), redirected compound groups, `>|`, wrappers (`exec`, `!`, `nice`, `env -S`, `bash -c --`), bundled git flags, `cp`/`mv` `-vt`/dir joins/Windows backslashes, `.env*`/`id_*` globs (allowing `.pub`), `--data=@.env`/`-d@.env` secrets, and zero SQL false positives on `git commit`.
+- Eliminated duplicate read guard logic by dispatching `guard-read` in-process from `.claude/hooks/agy-adapter.mjs` into `.claude/hooks/guard-read.mjs`, added `after-docs`/`stop-checks` Antigravity forwarding, isolated `.agy-state-*.json` per hook (`.gitignore`), updated `rules-check.ts` (`RULES_BASE_REF` + renames), added untracked Floor Guard scanning (`scripts/floor-guard.mjs`), fixed `$&` expansion + `<=5` item compaction (`scripts/session-compact.mjs`), made `.claude/skills/*` links relative (`scripts/link-agent-skills.mjs`), and tightened `benchmarks/tasks.json` + `scripts/ab-benchmark.mjs` grading.
+
 ## [0.3.1] - 2026-11-16
 ### Added
 - Permanent red-team & false-positive test suite in `tests/redteam.test.mjs` backed by `benchmarks/shell-probes.json` (45 parser-enforced attacks + dynamic parent-traversal check, 26 legitimate developer commands, 3 documented dynamic OS-sandbox boundaries, and non-vacuous static budget gate tests).

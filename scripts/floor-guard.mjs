@@ -8,6 +8,8 @@
 //   node scripts/floor-guard.mjs            # checks working tree + staged diff against HEAD
 //   node scripts/floor-guard.mjs --staged   # checks staged diff only (for pre-commit)
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
@@ -26,30 +28,50 @@ const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/;
 const PATTERNS = [
   {
     id: "TS_IGNORE",
-    regex: /\/\/\s*@ts-ignore\b/,
+    regex: /(?:\/\/|\/\*)\s*@ts-ignore\b/,
     message: "Added `@ts-ignore` (fix the underlying type error instead of silencing the compiler)",
   },
   {
     id: "TS_EXPECT_ERROR_BARE",
-    regex: /\/\/\s*@ts-expect-error\s*$/,
+    regex: /(?:\/\/|\/\*)\s*@ts-expect-error\s*(?:\*\/\s*)?$/,
     message: "Added bare `@ts-expect-error` without an explanation comment (`@ts-expect-error: <reason>`)",
   },
   {
     id: "ESLINT_DISABLE",
-    regex: /\/\/\s*eslint-disable(?:-next-line|-line)?\b|\/\*\s*eslint-disable\b/,
+    regex: /(?:\/\/\s*eslint-disable(?:-next-line|-line)?\b|\/\*\s*eslint-disable\b)/,
     message: "Added `eslint-disable` suppression",
   },
   {
     id: "BIOME_IGNORE",
-    regex: /\/\/\s*biome-ignore\b/,
+    regex: /(?:\/\/|\/\*)\s*biome-ignore\b/,
     message: "Added `biome-ignore` suppression",
   },
   {
     id: "TEST_SKIP_OR_ONLY",
-    regex: /\b(?:it|test|describe)\.(?:skip|only)\s*\(/,
-    message: "Added `.skip(` or `.only(` to tests (all tests must run to completion)",
+    regex: /\b(?:it|test|describe)\.(?:skip|only|todo)\s*\(|\b(?:it|test|describe)\s*\([^)]*,\s*\{\s*(?:skip|only|todo)\s*:/,
+    message: "Added `.skip(` / `.only(` / `.todo(` or `{ skip/only/todo }` to tests (all tests must run cleanly)",
   },
 ];
+
+const isCheckedCodeFile = (rel) => {
+  if (!rel || !CODE_EXT.test(rel) || IGNORED_FILES.has(rel)) return false;
+  return !rel.startsWith(".agents/") && !rel.startsWith("docs/");
+};
+
+function scanAddedLines(file, lines, violations) {
+  for (const line of lines) {
+    for (const rule of PATTERNS) {
+      if (rule.regex.test(line)) {
+        violations.push({
+          file,
+          rule: rule.id,
+          message: rule.message,
+          snippet: line.trim().slice(0, 100),
+        });
+      }
+    }
+  }
+}
 
 function getDiff() {
   const args = stagedOnly
@@ -62,6 +84,25 @@ function getDiff() {
   }
 }
 
+export function scanUntrackedFiles(root = ROOT) {
+  let out = "";
+  try {
+    out = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8" });
+  } catch {
+    return [];
+  }
+  const violations = [];
+  for (const rel of out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+    if (!isCheckedCodeFile(rel)) continue;
+    const abs = path.join(root, rel);
+    if (!existsSync(abs)) continue;
+    try {
+      scanAddedLines(rel, readFileSync(abs, "utf8").split(/\r?\n/), violations);
+    } catch {}
+  }
+  return violations;
+}
+
 export function scanDiff(diffText) {
   const violations = [];
   let currentFile = "";
@@ -71,21 +112,10 @@ export function scanDiff(diffText) {
       currentFile = rawLine.slice(6).trim();
       continue;
     }
-    if (!currentFile || !CODE_EXT.test(currentFile) || IGNORED_FILES.has(currentFile)) continue;
-    if ( currentFile.startsWith(".agents/") || currentFile.startsWith("docs/")) continue;
+    if (!isCheckedCodeFile(currentFile)) continue;
 
     if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
-      const addedLine = rawLine.slice(1);
-      for (const rule of PATTERNS) {
-        if (rule.regex.test(addedLine)) {
-          violations.push({
-            file: currentFile,
-            rule: rule.id,
-            message: rule.message,
-            snippet: addedLine.trim().slice(0, 100),
-          });
-        }
-      }
+      scanAddedLines(currentFile, [rawLine.slice(1)], violations);
     }
   }
   return violations;
@@ -93,7 +123,7 @@ export function scanDiff(diffText) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const diff = getDiff();
-  const violations = scanDiff(diff);
+  const violations = [...scanDiff(diff), ...(stagedOnly ? [] : scanUntrackedFiles(ROOT))];
 
   if (violations.length > 0) {
     console.error("❌ Floor Guard failed — reward-hacking / check suppression detected in diff:");

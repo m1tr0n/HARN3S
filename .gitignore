@@ -4,6 +4,7 @@ node_modules/
 !.env.example
 .stop-state.json
 .agy-state.json
+.agy-state-*.json
 .handoff.json
 .observations/
 dist/

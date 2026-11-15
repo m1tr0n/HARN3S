@@ -6,15 +6,17 @@
 //   4. `Floor Guard` diff scanner
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { handle as agyHandle } from "../.claude/hooks/agy-adapter.mjs";
+import { handle as agyHandle, toAgyOutput } from "../.claude/hooks/agy-adapter.mjs";
+import { evaluate as evalAfterDocs } from "../.claude/hooks/after-docs.mjs";
 import { evaluate as evalGuardDocs } from "../.claude/hooks/guard-docs.mjs";
 import { evaluate as evalGuardRead } from "../.claude/hooks/guard-read.mjs";
+import { evaluate as evalStopChecks } from "../.claude/hooks/stop-checks.mjs";
 import { isSecretName, refusalFor, segments, updateJsonState, writeAtomicJson } from "../harness/global/core.mjs";
-import { scanDiff } from "../scripts/floor-guard.mjs";
+import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
 
 test("1. Recursive shell parser extracts $(...) with nested parens, backticks, bash -c, eval, and xargs", () => {
   const extracted = segments(
@@ -187,4 +189,241 @@ test("7. Floor Guard detects reward-hacking suppressions and allows annotated @t
     ["TS_IGNORE", "ESLINT_DISABLE", "TEST_SKIP_OR_ONLY"]
   );
   assert.equal(scanDiff(cleanDiff).length, 0);
+});
+
+test("10. Floor Guard scanUntrackedFiles catches untracked block @ts-ignore, .todo(), and { skip: true }", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-floor-untracked-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "test@local"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+    mkdirSync(path.join(dir, "tests"), { recursive: true });
+    writeFileSync(path.join(dir, "src", "clean.ts"), "export const ok = 1;\n");
+    writeFileSync(path.join(dir, "src", "bad.ts"), `/${"* @"}${"ts-ignore *"}/\nexport const x: any = 1;\n`);
+    writeFileSync(
+      path.join(dir, "tests", "bad.test.ts"),
+      `it.${"todo"}('later');\ntest('x', { ${"skip"}: true }, () => {});\n`
+    );
+
+    const hits = scanUntrackedFiles(dir);
+    const rules = hits.map((h) => h.rule);
+    assert.ok(rules.includes("TS_IGNORE"), "Should detect block-comment @ts-ignore in untracked src file");
+    assert.ok(rules.includes("TEST_SKIP_OR_ONLY"), "Should detect .todo() and { skip: true } in untracked test");
+    assert.ok(!hits.some((h) => h.file === "src/clean.ts"), "Clean file must not be flagged");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("11. session-compact.mjs preserves literal $&/$1 tokens and compacts <=5 oversized Done items", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-compact-"));
+  const script = path.resolve("scripts/session-compact.mjs");
+  try {
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    const makeDoc = (doneBody) =>
+      [
+        "# Current Session",
+        "",
+        "## ✅ Done",
+        doneBody,
+        "",
+        "## 🔄 In progress",
+        "- Active task",
+        "",
+        "## ⏸ Blocker",
+        "- None",
+        "",
+        "## ❌ Problem",
+        "- None",
+        "",
+        "## Assumptions",
+        "- None",
+        "",
+        "## Next command for the owner",
+        "- `npm test`",
+        "",
+      ].join("\n");
+
+    // (a) $& / $1 / $$ literal tokens in kept Done lines must survive replacement verbatim
+    const bulletsA = [
+      ...Array.from({ length: 6 }, (_, i) => `- Older milestone ${i + 1}`),
+      "- Preserved regex pattern `s/$&/$1/$$` verbatim",
+    ].join("\n");
+    writeFileSync(path.join(dir, "docs", "SESSION.md"), makeDoc(bulletsA));
+    execFileSync(process.execPath, [script, "--force"], { cwd: dir });
+    const outA = readFileSync(path.join(dir, "docs", "SESSION.md"), "utf8");
+    assert.ok(outA.includes("`s/$&/$1/$$`"), "Must not corrupt $&/$1/$$ during replace()");
+    assert.ok(existsSync(path.join(dir, "docs", "archive", "session-history.md")), "Should write archive");
+
+    // (b) Even <=5 gigantic Done bullets (>4000 chars) shrink until <= 4000 chars
+    const bigLine = `- Huge summary entry: ${"detail ".repeat(140)}`;
+    writeFileSync(path.join(dir, "docs", "SESSION.md"), makeDoc([bigLine, bigLine, bigLine, bigLine].join("\n")));
+    execFileSync(process.execPath, [script, "--force"], { cwd: dir });
+    const outB = readFileSync(path.join(dir, "docs", "SESSION.md"), "utf8");
+    assert.ok(outB.length <= 4000, `Expected <= 4000 chars, got ${outB.length}`);
+    assert.ok(outB.includes("[RCC Compacted"), "Expected RCC compaction marker");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("12. agy-adapter.mjs ignores grep_search Query, blocks Includes glob, and forwards after-docs/stop-checks messages", () => {
+  const safeGrep = agyHandle(
+    "guard-read",
+    JSON.stringify({ toolCall: { name: "grep_search", args: { Query: ".env", SearchPath: "docs" } } })
+  );
+  assert.equal(safeGrep.decision, "allow");
+
+  const secretGlob = agyHandle(
+    "guard-read",
+    JSON.stringify({ toolCall: { name: "grep_search", args: { Query: "API", Includes: [".env*"] } } })
+  );
+  assert.equal(secretGlob.decision, "deny");
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-agy-after-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "test@local"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    writeFileSync(path.join(dir, "AGENTS.md"), "# AGENTS\n");
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\n");
+    writeFileSync(path.join(dir, "docs", "DECISIONS.md"), "# Decisions\n\n## 2026-01-01 — Init\n- Init.\n");
+    writeFileSync(
+      path.join(dir, "scripts", "rules-check.ts"),
+      `console.error("❌ protected AGENTS.md edited without DECISIONS.md"); process.exit(1);\n`
+    );
+    execFileSync("git", ["add", "-A"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+    writeFileSync(path.join(dir, "AGENTS.md"), "# AGENTS\r\n- Modified without DECISIONS.md\r\n");
+    const afterRes = evalAfterDocs({ tool_name: "Edit", tool_input: { file_path: "AGENTS.md" } }, dir);
+    const agyAfter = toAgyOutput("after-docs", afterRes);
+    assert.ok(agyAfter.systemMessage?.systemMessage?.includes("DECISIONS.md"), "Should forward after-docs warning");
+    assert.ok(!readFileSync(path.join(dir, "AGENTS.md"), "utf8").includes("\r"), "Should normalize CRLF to LF");
+
+    writeFileSync(path.join(dir, "scratch.tmp"), "leftover untracked note\n");
+    const stopRes = evalStopChecks({}, dir);
+    const agyStop = toAgyOutput("stop-checks", stopRes);
+    assert.ok(agyStop.systemMessage?.systemMessage?.includes("scratch.tmp"), "Should forward stop-checks untracked warning");
+    assert.notEqual(agyStop.decision, "deny");
+
+    writeFileSync(path.join(dir, "bad.ts"), `/${"* @"}${"ts-ignore *"}/\nexport const z = 1;\n`);
+    const stopFloor = toAgyOutput("stop-checks", evalStopChecks({}, dir));
+    assert.equal(stopFloor.decision, "continue");
+    assert.ok(stopFloor.reason?.includes("Floor Guard failed"), "Should forward Floor Guard reason on stop-checks");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("13. rules-check.ts catches committed edits via RULES_BASE_REF and git mv renames in dirty status", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-rules-ref-"));
+  try {
+    const repoRoot = path.resolve(".");
+    cpSync(repoRoot, dir, {
+      recursive: true,
+      filter: (src) => {
+        const rel = path.relative(repoRoot, src);
+        if (!rel) return true;
+        const base = path.basename(src);
+        if (rel === ".git" || rel.startsWith(`.git${path.sep}`) || rel === "node_modules" || base.startsWith(".agy-state")) {
+          return false;
+        }
+        if (rel.startsWith(`.claude${path.sep}skills${path.sep}`) && lstatSync(src).isSymbolicLink()) return false;
+        return true;
+      },
+    });
+    execFileSync(process.execPath, [path.join(dir, "scripts", "link-agent-skills.mjs")], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "test@local"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    execFileSync("git", ["add", "-A"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "--no-verify", "-m", "base"], { cwd: dir });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+
+    // Baseline passes cleanly
+    execFileSync(process.execPath, [path.join(dir, "scripts", "rules-check.ts")], { cwd: dir, stdio: "pipe" });
+
+    // Committed edit to protected file without DECISIONS.md caught when RULES_BASE_REF=baseSha
+    writeFileSync(path.join(dir, "AGENTS.md"), readFileSync(path.join(dir, "AGENTS.md"), "utf8") + "\n# minor note\n");
+    execFileSync("git", ["add", "AGENTS.md"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "--no-verify", "-m", "sneaky committed protected edit"], { cwd: dir });
+    assert.throws(() => {
+      execFileSync(process.execPath, [path.join(dir, "scripts", "rules-check.ts")], {
+        cwd: dir,
+        env: { ...process.env, RULES_BASE_REF: baseSha },
+        stdio: "pipe",
+      });
+    }, "RULES_BASE_REF must catch committed protected file edits without DECISIONS.md");
+
+    // Reset back and test git mv rename (`R  AGENTS.md -> AGENTS_RENAMED.md`)
+    execFileSync("git", ["reset", "--hard", baseSha], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["mv", "AGENTS.md", "AGENTS_RENAMED.md"], { cwd: dir });
+    assert.throws(() => {
+      execFileSync(process.execPath, [path.join(dir, "scripts", "rules-check.ts")], { cwd: dir, stdio: "pipe" });
+    }, "Must catch staged git mv rename of protected file");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("14. install-global-harness.mjs installs, checks, and uninstalls cleanly in sandbox without clobbering foreign hooks", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-global-inst-"));
+  const script = path.resolve("scripts/install-global-harness.mjs");
+  try {
+    const home = path.join(dir, "agent-harness");
+    const gemini = path.join(dir, "gemini-config");
+    const claudeDir = path.join(dir, "claude");
+    const claudeSettings = path.join(claudeDir, "settings.json");
+    mkdirSync(gemini, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    writeFileSync(
+      path.join(gemini, "hooks.json"),
+      JSON.stringify({ "foreign-group": [{ command: "echo keep-gemini" }] }, null, 2)
+    );
+    writeFileSync(
+      claudeSettings,
+      JSON.stringify(
+        { theme: "dark", hooks: { Stop: [{ hooks: [{ type: "command", command: "echo keep-claude" }] }] } },
+        null,
+        2
+      )
+    );
+
+    const env = {
+      ...process.env,
+      AGENT_HARNESS_HOME: home,
+      GEMINI_CONFIG_DIR: gemini,
+      CLAUDE_SETTINGS: claudeSettings,
+    };
+
+    execFileSync(process.execPath, [script], { env, stdio: "pipe" });
+    for (const f of ["core.mjs", "agy-global.mjs", "claude-global.mjs", "handoff.mjs", "VERSION"]) {
+      assert.ok(existsSync(path.join(home, f)), `Missing installed runtime file: ${f}`);
+    }
+    const hooksAfter = JSON.parse(readFileSync(path.join(gemini, "hooks.json"), "utf8"));
+    assert.ok(hooksAfter["foreign-group"], "Foreign Gemini hook group must be preserved");
+    assert.ok(hooksAfter["agent-harness-global"], "Global harness group must be registered");
+    const claudeAfter = JSON.parse(readFileSync(claudeSettings, "utf8"));
+    assert.equal(claudeAfter.theme, "dark");
+    assert.ok(claudeAfter.hooks.Stop.some((g) => g.hooks.some((h) => h.command === "echo keep-claude")));
+
+    execFileSync(process.execPath, [script, "--check"], { env, stdio: "pipe" });
+    execFileSync(process.execPath, [script, "--uninstall"], { env, stdio: "pipe" });
+
+    assert.ok(!existsSync(path.join(home, "core.mjs")), "Uninstall should remove core.mjs");
+    const hooksUninstalled = JSON.parse(readFileSync(path.join(gemini, "hooks.json"), "utf8"));
+    assert.ok(hooksUninstalled["foreign-group"], "Uninstall must preserve foreign Gemini group");
+    assert.ok(!hooksUninstalled["agent-harness-global"], "Uninstall must remove global harness group");
+    const claudeUninstalled = JSON.parse(readFileSync(claudeSettings, "utf8"));
+    assert.equal(claudeUninstalled.theme, "dark");
+    assert.ok(claudeUninstalled.hooks.Stop.some((g) => g.hooks.some((h) => h.command === "echo keep-claude")));
+    assert.ok(!claudeUninstalled.hooks.PreToolUse?.length, "Uninstall should clean our PreToolUse entries");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

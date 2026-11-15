@@ -24,13 +24,13 @@ function loadReadDenyRules(root) {
 }
 
 export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
-  const deniedList = loadReadDenyRules(root);
+  const deniedList = loadReadDenyRules(root).map((d) => d.toLowerCase());
   for (const val of candidates) {
     if (typeof val !== "string" || !val.trim()) continue;
     if (isSecretName(val)) return path.basename(val);
     try {
       const rel = path.relative(root, path.resolve(root, val)).split(path.sep).join("/");
-      const hit = deniedList.find((d) => rel === d);
+      const hit = deniedList.find((d) => rel.toLowerCase() === d);
       if (hit) return hit;
     } catch {}
   }
@@ -38,10 +38,28 @@ export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
 }
 
 export function evaluate(payload = {}, root = DEFAULT_ROOT) {
-  const input = payload?.tool_input ?? {};
-  const candidates = [input.file_path, input.path, input.pattern, input.glob].filter(
-    (v) => typeof v === "string" && v.length > 0 && v.length < 1024
-  );
+  const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
+  const toolName = String(payload?.tool_name ?? payload?.toolCall?.name ?? "");
+  const candidates = [];
+  for (const [k, v] of Object.entries(input)) {
+    if (k === "Query" || k === "query") continue;
+    if (
+      k.toLowerCase() === "pattern" &&
+      toolName !== "Glob" &&
+      toolName !== "find_by_name" &&
+      typeof v === "string" &&
+      !v.includes("/") &&
+      !v.includes("*")
+    ) {
+      continue;
+    }
+    if (typeof v === "string" && v.length > 0 && v.length < 1024) candidates.push(v);
+    else if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
+      }
+    }
+  }
   const hit = checkReadPaths(candidates, root);
   if (!hit) return { status: 0, output: {} };
 

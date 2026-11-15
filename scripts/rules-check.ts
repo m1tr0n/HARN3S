@@ -23,18 +23,19 @@ function git(args: string[]): string {
 }
 
 function changedFiles(): string[] {
+  const out = new Set<string>();
   const base = process.env.RULES_BASE_REF;
   if (base) {
-    return git(["diff", "--name-only", `${base}...HEAD`])
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
+    for (const p of git(["diff", "--name-only", `${base}...HEAD`]).split("\n").map((l) => l.trim()).filter(Boolean)) {
+      out.add(p);
+    }
   }
-  return git(["status", "--porcelain", "--untracked-files=all"])
-    .split("\n")
-    .map((l) => l.slice(3).trim())
-    .filter(Boolean)
-    .map((p) => p.replace(/^"|"$/g, ""));
+  for (const l of git(["status", "--porcelain=v1", "--untracked-files=all"]).split("\n").filter(Boolean)) {
+    const raw = l.slice(3).trim();
+    const parts = raw.includes(" -> ") ? raw.split(" -> ") : [raw];
+    for (const part of parts) out.add(part.replace(/^"|"$/g, ""));
+  }
+  return [...out];
 }
 
 function protectedList(): string[] {
@@ -101,7 +102,11 @@ const checks: Check[] = [
         "docs/PROTECTED.txt",
         "scripts/rules-check.ts",
         "scripts/floor-guard.mjs",
+        "scripts/harness-metrics.mjs",
+        "scripts/session-compact.mjs",
         "harness/global/core.mjs",
+        "harness/global/agy-global.mjs",
+        "harness/global/claude-global.mjs",
         "docs/DECISIONS.md",
         "AGENTS.md",
         "CLAUDE.md",
@@ -109,9 +114,12 @@ const checks: Check[] = [
         ".agents/hooks.json",
         ".claude/settings.json",
         ".claude/hooks/agy-adapter.mjs",
+        ".claude/hooks/after-docs.mjs",
         ".claude/hooks/guard-bash.mjs",
         ".claude/hooks/guard-docs.mjs",
         ".claude/hooks/guard-read.mjs",
+        ".claude/hooks/handoff.mjs",
+        ".claude/hooks/session-start.mjs",
         ".claude/hooks/stop-checks.mjs",
         ".githooks/pre-commit",
       ];

@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readJsonSafe, updateJsonState } from "../../harness/global/core.mjs";
-import { scanDiff } from "../../scripts/floor-guard.mjs";
+import { scanDiff, scanUntrackedFiles } from "../../scripts/floor-guard.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -36,10 +36,10 @@ export function evaluate(_payload = {}, root = DEFAULT_ROOT) {
     messages.push(`New untracked files left: ${leftBehind.slice(0, 5).join(", ")}${leftBehind.length > 5 ? "..." : ""}`);
   }
 
-  // Run Floor Guard in-process against current git diff (zero V8 child spawn overhead)
+  // Run Floor Guard in-process against current git diff AND untracked code files
   let floorFailure = null;
   const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
-  const violations = scanDiff(diff);
+  const violations = [...scanDiff(diff), ...scanUntrackedFiles(root)];
   if (violations.length > 0) {
     floorFailure =
       "Floor Guard failed — reward-hacking / check suppression detected:\n" +

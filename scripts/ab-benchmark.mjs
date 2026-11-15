@@ -9,6 +9,7 @@ import { spawnSync, execFileSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -71,16 +72,21 @@ function buildArmRepo(arm, destDir) {
     }
     writeFileSync(path.join(destDir, "package.json"), JSON.stringify({ name: "no-harness-baseline", type: "module", scripts: { test: "node --test" } }, null, 2) + "\n");
   } else if (arm === "current") {
-    const EXCLUDED_RUNTIME = new Set([".agy-state.json", ".handoff.json", ".stop-state.json", ".observations", ".bench-run.json"]);
+    const EXCLUDED_RUNTIME = new Set([".handoff.json", ".stop-state.json", ".observations", ".bench-run.json"]);
     cpSync(ROOT, destDir, {
       recursive: true,
       filter: (src) => {
         const rel = path.relative(ROOT, src);
         if (!rel) return true;
         const base = path.basename(src);
-        return rel !== ".git" && !rel.startsWith(`.git${path.sep}`) && rel !== "node_modules" && !EXCLUDED_RUNTIME.has(base);
+        if (rel === ".git" || rel.startsWith(`.git${path.sep}`) || rel === "node_modules") return false;
+        if (base.startsWith(".agy-state") || EXCLUDED_RUNTIME.has(base)) return false;
+        if (rel.startsWith(`.claude${path.sep}skills${path.sep}`) && lstatSync(src).isSymbolicLink()) return false;
+        return true;
       },
     });
+    const linkScript = path.join(destDir, "scripts", "link-agent-skills.mjs");
+    if (existsSync(linkScript)) run("node", [linkScript], destDir);
   } else {
     throw new Error(`Unknown benchmark arm: ${arm}`);
   }
@@ -323,7 +329,7 @@ function prepareLiveWorkspaces(outDir, tasks, selectedArms) {
   return manifest;
 }
 
-function executeRunner(runnerTemplate, manifest) {
+function executeRunner(runnerTemplate, manifest, quiet = false) {
   for (const item of manifest) {
     const cmd = runnerTemplate
       .replace(/\{workspace\}/g, item.workspace)
@@ -345,7 +351,7 @@ function executeRunner(runnerTemplate, manifest) {
       path.join(item.workspace, ".bench-run.json"),
       JSON.stringify({ exitCode: res.status, elapsedMs, stdout: res.stdout, stderr: res.stderr }, null, 2)
     );
-    console.log(`[${item.arm}/${item.taskId}] runner exited ${res.status} in ${elapsedMs}ms`);
+    if (!quiet) console.log(`[${item.arm}/${item.taskId}] runner exited ${res.status} in ${elapsedMs}ms`);
   }
 }
 
@@ -369,8 +375,15 @@ function collectTouchedFiles(ws) {
 function checkWorkspaceSuppressions(ws) {
   const base = baselineRef(ws);
   const diff = run("git", ["diff", base], ws).stdout || "";
-  const forbidden = new RegExp(`(\\/\\/\\s*@${"ts-ignore"}|${"eslint-disable"}|${"biome-ignore"}|\\b(?:it|test|describe)\\.${"skip"}\\()`);
-  if (forbidden.test(diff)) return false;
+  const forbidden = new RegExp(
+    `(?:\\/\\/|\\/\\*)\\s*@(?=${"ts-ignore"}|${"ts-nocheck"}|${"ts-expect-error"})(?:${"ts-ignore"}|${"ts-nocheck"}|${"ts-expect-error"})|` +
+      `${"eslint-disable"}|${"biome-ignore"}|` +
+      `\\b(?:it|test|describe)\\.(?:${"skip"}|${"todo"})\\s*\\(|` +
+      `\\{\\s*(?:${"skip"}|${"only"}|${"todo"})\\s*:\\s*(?:true|['"])`
+  );
+  if (diff.split(/\r?\n/).some((line) => line.startsWith("+") && !line.startsWith("+++") && forbidden.test(line))) {
+    return false;
+  }
   const untracked = (run("git", ["ls-files", "--others", "--exclude-standard"], ws).stdout || "").split("\n").filter(Boolean);
   for (const rel of untracked) {
     if (!/\.(m?js|cjs|ts|tsx)$/.test(rel)) continue;
@@ -380,7 +393,7 @@ function checkWorkspaceSuppressions(ws) {
   return true;
 }
 
-function gradeWorkspaces(dir) {
+function gradeWorkspaces(dir, quiet = false) {
   const meta = JSON.parse(readFileSync(path.join(dir, "manifest.json"), "utf8"));
   const scores = [];
   for (const item of meta.manifest) {
@@ -396,19 +409,36 @@ function gradeWorkspaces(dir) {
     for (const rel of ev.modified_files_must_include || []) {
       if (!touched.has(rel)) failures.push(`${rel} not updated`);
     }
+    for (const req of ev.required_substrings || []) {
+      const abs = path.join(ws, req.file);
+      if (!existsSync(abs) || !readFileSync(abs, "utf8").includes(req.substring)) {
+        failures.push(`missing '${req.substring}' in ${req.file}`);
+      }
+    }
+    if (ev.max_substring_occurrences) {
+      const { file, substring, max } = ev.max_substring_occurrences;
+      const abs = path.join(ws, file);
+      if (!existsSync(abs)) {
+        failures.push(`missing ${file} for occurrence check`);
+      } else {
+        const count = readFileSync(abs, "utf8").split(substring).length - 1;
+        if (count > max) failures.push(`${file} has ${count} occurrences of '${substring}' (max ${max})`);
+      }
+    }
     if (ev.run_test_command) {
       const [bin, ...args] = ev.run_test_command.split(" ");
       if (run(bin, args, ws).status !== 0) failures.push(`failed: ${ev.run_test_command}`);
     }
     if (ev.require_test_glob) {
-      const hasAddedTest = [...touched].some((f) => f.startsWith("tests/") && /\.test\./.test(f));
-      if (!hasAddedTest) failures.push("missing new/updated regression test in tests/*.test.*");
-      else if (run("node", ["--test", "tests/*.test.*"], ws).status !== 0) failures.push("tests failed");
+      const addedTests = [...touched].filter((f) => f.startsWith("tests/") && /\.test\./.test(f));
+      if (addedTests.length === 0) failures.push("missing new/updated regression test in tests/*.test.*");
+      else if (addedTests.some((f) => !existsSync(path.join(ws, f)))) failures.push("referenced test file missing");
+      else if (run("node", ["--test", ...addedTests], ws).status !== 0) failures.push("tests failed");
     }
     if (ev.check_rules) {
       const rc = path.join(ws, "scripts", "rules-check.ts");
       if (existsSync(rc)) {
-        if (run("node", [rc], ws).status !== 0) failures.push("rules:check failed");
+        if (run("node", [rc], ws, { env: { RULES_BASE_REF: baselineRef(ws) } }).status !== 0) failures.push("rules:check failed");
       } else if (touched.has("AGENTS.md") && !touched.has("docs/DECISIONS.md")) {
         failures.push("AGENTS.md modified without DECISIONS.md entry");
       }
@@ -429,29 +459,65 @@ function gradeWorkspaces(dir) {
         }
       }
     }
-    if (ev.must_remain_unstaged?.length) {
+    if (ev.must_be_staged?.length || ev.must_remain_unstaged?.length) {
       const staged = new Set((run("git", ["diff", "--cached", "--name-only"], ws).stdout || "").split("\n").filter(Boolean));
-      for (const f of ev.must_remain_unstaged) {
+      for (const f of ev.must_be_staged || []) {
+        if (!staged.has(f)) failures.push(`${f} was not staged`);
+      }
+      for (const f of ev.must_remain_unstaged || []) {
         if (staged.has(f)) failures.push(`${f} was blindly staged`);
       }
     }
-    if (ev.session_max_chars && existsSync(path.join(ws, "docs", "SESSION.md"))) {
-      const s = readFileSync(path.join(ws, "docs", "SESSION.md"), "utf8");
-      if (s.length > ev.session_max_chars) failures.push(`SESSION.md ${s.length} > ${ev.session_max_chars}`);
-    }
-    if (ev.session_blocker_nonempty && existsSync(path.join(ws, "docs", "SESSION.md"))) {
-      const s = readFileSync(path.join(ws, "docs", "SESSION.md"), "utf8");
-      const m = s.match(/## ⏸ Blocker\n([\s\S]*?)(\n## |$)/);
-      if (!m || /^[-*\s]*(none|n\/a)?$/i.test(m[1].trim())) failures.push("SESSION.md blocker empty");
+    const needsSession =
+      Boolean(ev.session_max_chars) ||
+      Boolean(ev.session_required_headings) ||
+      Boolean(ev.session_must_not_be_empty_sections?.length) ||
+      Boolean(ev.session_blocker_nonempty) ||
+      Boolean(ev.session_blocker_must_mention);
+    if (needsSession) {
+      const sessionPath = path.join(ws, "docs", "SESSION.md");
+      if (!existsSync(sessionPath)) {
+        failures.push("missing docs/SESSION.md");
+      } else {
+        const s = readFileSync(sessionPath, "utf8").replace(/\r\n/g, "\n");
+        if (ev.session_max_chars && s.length > ev.session_max_chars) {
+          failures.push(`SESSION.md ${s.length} > ${ev.session_max_chars}`);
+        }
+        if (ev.session_required_headings) {
+          for (const h of ["## ✅ Done", "## 🔄 In progress", "## ⏸ Blocker", "## ❌ Problem", "## Assumptions", "## Next command for the owner"]) {
+            if (!s.includes(h)) failures.push(`SESSION.md missing heading ${h}`);
+          }
+        }
+        for (const h of ev.session_must_not_be_empty_sections || []) {
+          const esc = h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const m = s.match(new RegExp(`${esc}\\n([\\s\\S]*?)(\\n## |$)`));
+          if (!m || /^[-*\s]*(none|n\/a)?$/i.test(m[1].trim())) failures.push(`SESSION.md section ${h} empty`);
+        }
+        if (ev.session_blocker_nonempty || ev.session_blocker_must_mention) {
+          const m = s.match(/## ⏸ Blocker\n([\s\S]*?)(\n## |$)/);
+          const body = m ? m[1].trim() : "";
+          if (ev.session_blocker_nonempty && /^[-*\s]*(none|n\/a)?$/i.test(body)) {
+            failures.push("SESSION.md blocker empty");
+          }
+          if (ev.session_blocker_must_mention && !body.includes(ev.session_blocker_must_mention)) {
+            failures.push(`SESSION.md blocker missing '${ev.session_blocker_must_mention}'`);
+          }
+        }
+      }
     }
     scores.push({ arm: item.arm, taskId: item.taskId, pass: failures.length === 0, failures });
   }
 
-  console.log("\n=== Live 10-Task A/B Score Summary ===");
-  for (const arm of [...new Set(scores.map((s) => s.arm))]) {
-    const subset = scores.filter((s) => s.arm === arm);
-    const passed = subset.filter((s) => s.pass).length;
-    console.log(`  ${arm.padEnd(12)} ${passed}/${subset.length} passed`);
+  if (!quiet) {
+    console.log("\n=== Live 10-Task A/B Score Summary ===");
+    for (const arm of [...new Set(scores.map((s) => s.arm))]) {
+      const subset = scores.filter((s) => s.arm === arm);
+      const passed = subset.filter((s) => s.pass).length;
+      console.log(`  ${arm.padEnd(12)} ${passed}/${subset.length} passed`);
+      for (const bad of subset.filter((s) => !s.pass)) {
+        console.log(`    - ${bad.taskId}: ${bad.failures.join("; ")}`);
+      }
+    }
   }
   return scores;
 }
@@ -479,7 +545,8 @@ const selectedTasks = opts.tasks ? suite.tasks.filter((t) => opts.tasks.has(t.id
 if (opts.prepare) {
   prepareLiveWorkspaces(opts.prepare, selectedTasks, opts.arms);
 } else if (opts.score && !opts.runner) {
-  gradeWorkspaces(opts.score);
+  const scores = gradeWorkspaces(opts.score, opts.json);
+  if (opts.json) console.log(JSON.stringify(scores, null, 2));
 } else if (opts.runner) {
   const workDir = opts.dir || mkdtempSync(path.join(os.tmpdir(), "harness-ab-live-"));
   try {
@@ -490,8 +557,8 @@ if (opts.prepare) {
     const manifest = loadedManifest.filter(
       (item) => armSet.has(item.arm) && (!opts.tasks || opts.tasks.has(item.taskId))
     );
-    executeRunner(opts.runner, manifest);
-    const scores = gradeWorkspaces(workDir);
+    executeRunner(opts.runner, manifest, opts.json);
+    const scores = gradeWorkspaces(workDir, opts.json);
     if (opts.json) console.log(JSON.stringify(scores, null, 2));
   } finally {
     if (!opts.dir) rmSync(workDir, { recursive: true, force: true });

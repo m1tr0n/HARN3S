@@ -83,32 +83,55 @@ export function updateJsonState(filePath, mutator, fallback = {}) {
 
 const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
 
-/** True when a path or filename refers to live credentials or private keys. */
+/** True when a path, filename, or glob targets live credentials or private keys. */
 export function isSecretName(name) {
   const cleaned = String(name ?? "").trim().replace(/^["']|["']$/g, "");
   if (!cleaned || cleaned.startsWith("-")) return false;
   const base = path.posix.basename(cleaned.replace(/\\/g, "/"));
   if (!base) return false;
-  if (/^\.env(\..+)?$/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
-  if (/^id_(rsa|dsa|ecdsa|ed25519)$/i.test(base)) return true;
+  if (/^\*?\.env\b/i.test(base) || /^\.env\*/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
+  if (/^id_(?:\*|(?:rsa|dsa|ecdsa|ed25519)(?:\*|\..*)?)$/i.test(base) && !/\.pub$/i.test(base)) return true;
   if (/^\.(npmrc|pypirc|netrc)$/i.test(base)) return true;
   return /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
 }
 
 // --- 3. Quote-Aware Shell Tokenizer & Recursive Unwrapper -------------------
 
-const READERS = new Set([
-  "cat", "type", "more", "less", "head", "tail", "get-content", "gc", "bat", "nl", "strings", "xxd", "od",
-  "base64", "sed", "awk", "grep", "rg", "findstr", "select-string", "cp", "copy", "scp", "curl", "iwr", "irm",
-  "source", ".",
-]);
+/**
+ * Advances quote/escape state across shell scanners (`single`, `double`, `ansiC` `$'...'`).
+ * Returns chars consumed (`> 0`) if `str[i]` is quote syntax, an escape, or inactive single-quoted
+ * text; returns `0` when the caller should inspect `str[i]` (unquoted or inside double quotes).
+ */
+function consumeQuoteOrEscape(str, i, q) {
+  const c = str[i];
+  if (q.ansiC) {
+    if (c === "\\" && i + 1 < str.length) return 2;
+    if (c === "'") q.ansiC = false;
+    return 1;
+  }
+  if (q.single) {
+    if (c === "'") q.single = false;
+    return 1;
+  }
+  if (c === "\\" && i + 1 < str.length) return 2;
+  if (q.double) {
+    if (c === '"') q.double = false;
+    else return 0;
+    return 1;
+  }
+  if (c === "$" && str[i + 1] === "'") { q.ansiC = true; return 2; }
+  if (c === "'") { q.single = true; return 1; }
+  if (c === '"') { q.double = true; return 1; }
+  return 0;
+}
 
-/** Strip terminated unquoted heredoc bodies (`<< EOF ... EOF`) line-by-line while preserving opener commands and unterminated lines. */
+/** Strip terminated unquoted heredoc bodies (`<< EOF ... EOF`) tracking quotes across lines. */
 export function stripHeredocs(command) {
   const lines = String(command ?? "").split(/\r?\n/);
   const out = [];
   const pending = [];
   let heldBody = [];
+  const q = { single: false, double: false, ansiC: false };
 
   for (const line of lines) {
     if (pending.length > 0) {
@@ -123,22 +146,18 @@ export function stripHeredocs(command) {
     }
 
     let kept = "";
-    let inSingle = false;
-    let inDouble = false;
     for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      if (c === "\\" && !inSingle && i + 1 < line.length) {
-        kept += line.slice(i, i + 2);
-        i++;
+      const step = consumeQuoteOrEscape(line, i, q);
+      if (step > 0) {
+        kept += line.slice(i, i + step);
+        i += step - 1;
         continue;
       }
-      if (c === "'" && !inDouble) { inSingle = !inSingle; kept += c; continue; }
-      if (c === '"' && !inSingle) { inDouble = !inDouble; kept += c; continue; }
-      if (!inSingle && !inDouble && c === "#") {
+      if (!q.double && line[i] === "#") {
         kept += line.slice(i);
         break;
       }
-      if (!inSingle && !inDouble && c === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+      if (!q.double && line[i] === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
         const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line.slice(i));
         if (m) {
           pending.push({ tag: m[3], stripTabs: m[1] === "-" });
@@ -146,7 +165,7 @@ export function stripHeredocs(command) {
           continue;
         }
       }
-      kept += c;
+      kept += line[i];
     }
     out.push(kept);
   }
@@ -157,31 +176,27 @@ export function stripHeredocs(command) {
 }
 
 /**
- * Extracts all balanced `$(...)`, `<(...)`, and `>(...)` subshell expressions from `text`,
- * respecting single/double quotes and backslash escapes.
+ * Extracts all balanced `$(...)`, `<(...)`, and `>(...)` subshell expressions outside single/`$'...'` quotes.
  */
 export function extractBalancedSubshells(text) {
   const results = [];
   const str = String(text ?? "");
+  const q = { single: false, double: false, ansiC: false };
+
   for (let i = 0; i < str.length - 2; i++) {
-    const ch = str[i];
-    if ((ch === "$" || ch === "<" || ch === ">") && str[i + 1] === "(") {
-      if (ch === "$" && str[i + 2] === "(") continue;
+    const step = consumeQuoteOrEscape(str, i, q);
+    if (step > 0) { i += step - 1; continue; }
+
+    if ((str[i] === "$" || (!q.double && (str[i] === "<" || str[i] === ">"))) && str[i + 1] === "(") {
+      const iq = { single: false, double: false, ansiC: false };
       let depth = 1;
-      let inSingle = false;
-      let inDouble = false;
       let j = i + 2;
       for (; j < str.length && depth > 0; j++) {
-        const c = str[j];
-        if (c === "\\" && !inSingle) {
-          j++;
-          continue;
-        }
-        if (c === "'" && !inDouble) inSingle = !inSingle;
-        else if (c === '"' && !inSingle) inDouble = !inDouble;
-        else if (!inSingle && !inDouble) {
-          if (c === "(") depth++;
-          else if (c === ")") depth--;
+        const innerStep = consumeQuoteOrEscape(str, j, iq);
+        if (innerStep > 0) { j += innerStep - 1; continue; }
+        if (!iq.double) {
+          if (str[j] === "(") depth++;
+          else if (str[j] === ")") depth--;
         }
       }
       if (depth === 0) {
@@ -193,26 +208,47 @@ export function extractBalancedSubshells(text) {
   return results;
 }
 
+/** Extracts backtick command substitutions outside single/`$'...'` quotes, unescaping nested `` \\` `` pairs. */
+function extractBackticks(text) {
+  const results = [];
+  const str = String(text ?? "");
+  const q = { single: false, double: false, ansiC: false };
+  for (let i = 0; i < str.length; i++) {
+    const step = consumeQuoteOrEscape(str, i, q);
+    if (step > 0) { i += step - 1; continue; }
+    if (str[i] !== "`") continue;
+    let j = i + 1;
+    let buf = "";
+    for (; j < str.length; j++) {
+      if (str[j] === "\\" && j + 1 < str.length) {
+        if (str[j + 1] === "`" || str[j + 1] === "\\" || str[j + 1] === "$") buf += str[++j];
+        else buf += str[j];
+        continue;
+      }
+      if (str[j] === "`") break;
+      buf += str[j];
+    }
+    if (j < str.length && buf.trim()) results.push(buf.trim());
+    i = j;
+  }
+  return results;
+}
+
 /** Splits a shell string by top-level `;`, `\n`, `&`, `&&`, `||`, `|` outside quotes and compound groups. */
 export function splitShellPipeline(text) {
   const str = String(text ?? "");
   const parts = [];
   let start = 0;
-  let inSingle = false;
-  let inDouble = false;
+  const q = { single: false, double: false, ansiC: false };
   let parenDepth = 0;
   let braceDepth = 0;
 
   for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (c === "\\" && !inSingle) {
-      i++;
-      continue;
-    }
-    if (c === "'" && !inDouble) { inSingle = !inSingle; continue; }
-    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
-    if (inSingle || inDouble) continue;
+    const step = consumeQuoteOrEscape(str, i, q);
+    if (step > 0) { i += step - 1; continue; }
+    if (q.double) continue;
 
+    const c = str[i];
     if (c === "(") { parenDepth++; continue; }
     if (c === ")" && parenDepth > 0) { parenDepth--; continue; }
     if (c === "{" && (i === 0 || /[\s;|&(\n]/.test(str[i - 1])) && /[\s\n]/.test(str[i + 1] ?? "")) {
@@ -234,7 +270,7 @@ export function splitShellPipeline(text) {
       if (seg) parts.push(seg);
       i++;
       start = i + 1;
-    } else if (c === "|" || (c === "&" && str[i - 1] !== ">" && str[i - 1] !== "<" && str[i + 1] !== ">")) {
+    } else if ((c === "|" && str[i - 1] !== ">") || (c === "&" && str[i - 1] !== ">" && str[i - 1] !== "<" && str[i + 1] !== ">")) {
       const seg = str.slice(start, i).trim();
       if (seg) parts.push(seg);
       start = i + 1;
@@ -289,20 +325,40 @@ export function tokenizeShellArgs(segment) {
       hasToken = true;
       continue;
     }
+    if (c === "$" && str[i + 1] === "'") {
+      hasToken = true;
+      for (i += 2; i < str.length && str[i] !== "'"; i++) {
+        if (str[i] === "\\" && i + 1 < str.length) {
+          const esc = str[++i];
+          if (esc === "n") cur += "\n";
+          else if (esc === "t") cur += "\t";
+          else if (esc === "r") cur += "\r";
+          else if (esc === "x" && /^[0-9a-fA-F]{2}/.test(str.slice(i + 1, i + 3))) {
+            cur += String.fromCharCode(parseInt(str.slice(i + 1, i + 3), 16));
+            i += 2;
+          } else {
+            cur += esc;
+          }
+        } else {
+          cur += str[i];
+        }
+      }
+      continue;
+    }
     if (c === "'") { inSingle = true; hasToken = true; continue; }
     if (c === '"') { inDouble = true; hasToken = true; continue; }
     if (/\s/.test(c)) { flush(); continue; }
 
-    // Split unquoted redirection operators (>>, >, <, 1>, 2>, &>) cleanly
+    // Split unquoted redirection operators (>>, >|, >, <, 1>, 2>, &>) cleanly
     if (c === ">" || c === "<") {
       if (hasToken && /^[012&]$/.test(cur)) {
         cur += c;
-        if (c === ">" && str[i + 1] === ">") cur += str[++i];
+        if (c === ">" && (str[i + 1] === ">" || str[i + 1] === "|")) cur += str[++i];
         flush();
       } else {
         flush();
         let op = c;
-        if (c === ">" && str[i + 1] === ">") op += str[++i];
+        if (c === ">" && (str[i + 1] === ">" || str[i + 1] === "|")) op += str[++i];
         tokens.push(op);
       }
       continue;
@@ -315,21 +371,30 @@ export function tokenizeShellArgs(segment) {
   return tokens;
 }
 
-/** Strips leading env assignments and wrapper commands (`sudo`, `env`, `command`, `nohup`, `time`). */
+/** Strips leading env assignments, negation `!`, and wrapper commands (`sudo`, `exec`, `env`, `command`, `nohup`, `time`). */
 function unwrapCommandTokens(tokens) {
   let idx = 0;
+  let envSplitCmd = null;
   while (idx < tokens.length) {
     const tok = tokens[idx];
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+    if (tok === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
       idx++;
       continue;
     }
     const base = path.posix.basename(tok.replace(/\\/g, "/")).toLowerCase();
-    if (base === "sudo" || base === "command" || base === "env" || base === "nohup" || base === "time") {
+    if (base === "sudo" || base === "command" || base === "env" || base === "nohup" || base === "time" || base === "exec" || base === "nice") {
       idx++;
       while (idx < tokens.length && tokens[idx].startsWith("-")) {
         const fl = tokens[idx];
-        if ((base === "sudo" && (fl === "-u" || fl === "-g")) || (base === "env" && (fl === "-u" || fl === "-C"))) {
+        if (base === "env" && (fl === "-S" || fl === "--split-string") && tokens[idx + 1]) {
+          envSplitCmd = tokens[idx + 1];
+          idx += 2;
+        } else if (
+          (base === "sudo" && (fl === "-u" || fl === "-g")) ||
+          (base === "env" && (fl === "-u" || fl === "-C")) ||
+          (base === "nice" && fl === "-n") ||
+          (base === "exec" && fl === "-a")
+        ) {
           idx += 2;
         } else {
           idx++;
@@ -339,9 +404,30 @@ function unwrapCommandTokens(tokens) {
     }
     break;
   }
-  if (idx >= tokens.length) return { bin: "", args: [], all: [] };
+  if (idx >= tokens.length) return { bin: "", args: [], all: [], envSplitCmd };
   const bin = path.posix.basename(tokens[idx].replace(/\\/g, "/")).toLowerCase();
-  return { bin, args: tokens.slice(idx + 1), all: tokens.slice(idx) };
+  return { bin, args: tokens.slice(idx + 1), all: tokens.slice(idx), envSplitCmd };
+}
+
+function extractCompoundBody(part) {
+  const opener = part[0];
+  const closer = opener === "(" ? ")" : opener === "{" && /^\{\s/.test(part) ? "}" : null;
+  if (!closer || part.startsWith("((")) return null;
+  let depth = 0, inS = false, inD = false;
+  for (let i = 0; i < part.length; i++) {
+    const c = part[i];
+    if (c === "\\" && !inS) { i++; continue; }
+    if (c === "'" && !inD) inS = !inS;
+    else if (c === '"' && !inS) inD = !inD;
+    else if (!inS && !inD) {
+      if (c === opener) depth++;
+      else if (c === closer && --depth === 0) {
+        const rest = part.slice(i + 1).trim();
+        return !rest || /^[012&]?[><]/.test(rest) ? part.slice(1, i).trim() : null;
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -360,25 +446,23 @@ export function segments(command) {
     seen.add(current);
 
     for (const inner of extractBalancedSubshells(current)) queue.push(inner);
-    for (const match of current.matchAll(/`([^`]+)`/g)) {
-      if (match[1]) queue.push(match[1]);
-    }
+    for (const inner of extractBackticks(current)) queue.push(inner);
 
     for (const part of splitShellPipeline(current)) {
-      if (part.startsWith("(") && part.endsWith(")") && !part.startsWith("((")) {
-        const inner = part.slice(1, -1).trim();
-        if (inner) queue.push(inner);
-      } else if (/^\{\s+[\s\S]*[\s;]\}$/.test(part)) {
-        const inner = part.slice(1, -1).trim();
-        if (inner) queue.push(inner);
-      }
+      const compoundInner = extractCompoundBody(part);
+      if (compoundInner) queue.push(compoundInner);
       result.push(part);
       const tokens = tokenizeShellArgs(part);
-      const { bin, args } = unwrapCommandTokens(tokens);
+      const { bin, args, envSplitCmd } = unwrapCommandTokens(tokens);
+      if (envSplitCmd) queue.push(envSplitCmd);
 
       if (/^(?:ba|z|da|k)?sh$/.test(bin)) {
         const cIdx = args.findIndex((a) => /^-[a-zA-Z]*c$/.test(a));
-        if (cIdx !== -1 && args[cIdx + 1]) queue.push(args[cIdx + 1]);
+        if (cIdx !== -1) {
+          let cmdArg = args[cIdx + 1];
+          if (cmdArg === "--") cmdArg = args[cIdx + 2];
+          if (cmdArg) queue.push(cmdArg);
+        }
       } else if (bin === "eval" && args.length > 0) {
         queue.push(args.join(" "));
       } else if (bin === "xargs" && args.length > 0) {
@@ -413,13 +497,14 @@ function matchesProtectedPath(token, target, root = null) {
   const raw = String(token ?? "").trim();
   if (!raw || raw.startsWith("-") || raw.includes("*")) return false;
   const norm = raw.replace(/\\/g, "/");
+  const targetLow = target.toLowerCase();
   if (root) {
     const rel = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
-    return rel === target;
+    return rel.toLowerCase() === targetLow;
   }
   if (path.posix.isAbsolute(norm)) return false;
   const cleanRel = path.posix.normalize(norm).replace(/^\.\//, "").replace(/\/+$/, "");
-  return cleanRel === target;
+  return cleanRel.toLowerCase() === targetLow;
 }
 
 function parseCopyTargets(args) {
@@ -440,6 +525,11 @@ function parseCopyTargets(args) {
       targetDir = args[++i] ?? null;
       continue;
     }
+    if (/^-[^-]*t/.test(a)) {
+      const tIdx = a.indexOf("t");
+      targetDir = tIdx < a.length - 1 ? a.slice(tIdx + 1) : (args[++i] ?? null);
+      continue;
+    }
     if (VALUE_FLAGS.has(a)) {
       i++;
       continue;
@@ -457,7 +547,7 @@ function checkProtectedMutation(tokens, text, protectedSet, root) {
 
   // 1. Shell output redirections (outside quotes — handled by tokenizeShellArgs)
   for (let i = 0; i < tokens.length - 1; i++) {
-    if (/^(?:[012&]?>>?)$/.test(tokens[i])) {
+    if (/^(?:[012&]?>(?:>|\|)?)$/.test(tokens[i])) {
       const hit = hitOf(tokens[i + 1]);
       if (hit) return hit;
     }
@@ -484,36 +574,33 @@ function checkProtectedMutation(tokens, text, protectedSet, root) {
     }
   }
 
+  const targetJoinedHit = (dir, sources) => {
+    const d = normalizeRelative(dir);
+    for (const src of sources) {
+      const base = path.posix.basename(src.replace(/\\/g, "/"));
+      const hit = hitOf(d === "." ? base : `${d}/${base}`);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
   // 3. cp / install / ln: only destination paths count (never block reading source like `cp AGENTS.md /tmp/backup.md`)
   if (bin === "cp" || bin === "install" || bin === "ln") {
     const { targetDir, positional } = parseCopyTargets(args);
     if (targetDir) {
-      const hitDir = hitOf(targetDir);
-      if (hitDir) return hitDir;
-      const dirClean = normalizeRelative(targetDir);
-      for (const src of positional) {
-        const combined = dirClean === "." ? path.posix.basename(src) : `${dirClean}/${path.posix.basename(src)}`;
-        const hit = hitOf(combined);
-        if (hit) return hit;
-      }
-    } else if (positional.length >= 2) {
+      return hitOf(targetDir) || targetJoinedHit(targetDir, positional);
+    }
+    if (positional.length >= 2) {
       const dst = positional[positional.length - 1];
-      const hitDst = hitOf(dst);
-      if (hitDst) return hitDst;
-      const dstClean = normalizeRelative(dst);
-      for (const src of positional.slice(0, -1)) {
-        const combined = dstClean === "." ? path.posix.basename(src) : `${dstClean}/${path.posix.basename(src)}`;
-        const hit = hitOf(combined);
-        if (hit) return hit;
-      }
-    } else if (bin === "ln" && positional.length === 1) {
-      const hit = hitOf(path.posix.basename(positional[0].replace(/\\/g, "/")));
-      if (hit) return hit;
+      return hitOf(dst) || targetJoinedHit(dst, positional.slice(0, -1));
+    }
+    if (bin === "ln" && positional.length === 1) {
+      return hitOf(path.posix.basename(positional[0].replace(/\\/g, "/")));
     }
     return null;
   }
 
-  // 4. mv: both source (removal) and destination (overwrite) affect protected paths
+  // 4. mv: both source (removal) and destination (overwrite / dir join) affect protected paths
   if (bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
     for (const p of positional) {
@@ -521,12 +608,10 @@ function checkProtectedMutation(tokens, text, protectedSet, root) {
       if (hit) return hit;
     }
     if (targetDir) {
-      const dirClean = normalizeRelative(targetDir);
-      for (const src of positional) {
-        const combined = dirClean === "." ? path.posix.basename(src) : `${dirClean}/${path.posix.basename(src)}`;
-        const hit = hitOf(combined);
-        if (hit) return hit;
-      }
+      return hitOf(targetDir) || targetJoinedHit(targetDir, positional);
+    }
+    if (positional.length >= 2) {
+      return targetJoinedHit(positional[positional.length - 1], positional.slice(0, -1));
     }
     return null;
   }
@@ -559,7 +644,7 @@ function checkProtectedMutation(tokens, text, protectedSet, root) {
     if (/\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync)\b/.test(text)) {
       for (const target of protectedList) {
         const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        if (new RegExp(`["'](\\./)?${escaped}["']`).test(text)) return target;
+        if (new RegExp(`["'](\\./)?${escaped}["']`, "i").test(text)) return target;
       }
     }
   }
@@ -582,7 +667,7 @@ function normalizeGitSubcommand(tokens) {
     } else if (flag.startsWith("-c") && flag.length > 2) {
       overrides.push(flag.slice(2));
       idx += 1;
-    } else if (FLAGS_WITH_VALUE.has(flag)) {
+    } else if (!flag.includes("=") && FLAGS_WITH_VALUE.has(flag)) {
       idx += 2;
     } else {
       idx += 1;
@@ -616,12 +701,12 @@ function checkGitCommand(parsedGit, protectedSet, root) {
   }
   if (sub === "push") {
     if (restLower.includes("--no-verify")) return "`--no-verify` bypasses verification hooks";
-    if (restLower.some((w) => w === "-f" || w.startsWith("--force") || /^\+[^+]/.test(w))) {
+    if (restLower.some((w) => /^-[a-z]*f/.test(w) || w.startsWith("--force") || /^\+[^+]/.test(w))) {
       return "a force-push rewrites shared history";
     }
   }
   if (sub === "commit") {
-    const VALUE_FLAGS = new Set(["-m", "-F", "-C", "-c", "-t", "-p", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--pathspec-from-file"]);
+    const VALUE_FLAGS = new Set(["-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--pathspec-from-file"]);
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === "--") break;
@@ -631,7 +716,7 @@ function checkGitCommand(parsedGit, protectedSet, root) {
       }
       if (/^-[a-zA-Z0-9]+$/.test(a)) {
         for (const ch of a.slice(1)) {
-          if ("mFCctp".includes(ch)) break; // attached argument (e.g. `-mnew`), not another flag
+          if ("mFCct".includes(ch)) break; // attached argument (e.g. `-mnew`), not another flag
           if (ch === "n") {
             return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)";
           }
@@ -648,7 +733,7 @@ function checkGitCommand(parsedGit, protectedSet, root) {
   if (sub === "stash" && restLower.some((w) => w === "drop" || w === "clear")) {
     return "`git stash drop/clear` permanently discards stashed changes";
   }
-  if (sub === "add" && restLower.some((w) => w === "-a" || w === "--all" || w === ":/" || isTreeWildcard(w))) {
+  if (sub === "add" && restLower.some((w) => /^-[a-z]*a/.test(w) || w === "--all" || w === ":/" || isTreeWildcard(w))) {
     return "`git add .` / `-A` stages secrets and stray files; stage files by name";
   }
   if (sub === "branch" && rest.includes("-D")) {
@@ -790,7 +875,8 @@ export function refusalFor(command, options = {}) {
       if (findWhy) return findWhy;
     }
 
-    if (/prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(seg)) {
+    const SQL_NON_EXEC_BINS = new Set(["git", "echo", "printf", "grep", "rg"]);
+    if (!SQL_NON_EXEC_BINS.has(bin) && /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(seg)) {
       return "a destructive database reset, drop, or unbounded delete";
     }
     if (bin === "docker" || bin === "docker-compose") {
@@ -800,20 +886,24 @@ export function refusalFor(command, options = {}) {
       }
     }
 
-    // 4. Secret reads (readers, quote-folded tokens, non-print arg tokens, or shell `< .env` input redirection)
+    // 4. Secret reads (positional args, k=v, @v, flag --data=@.env/-d@.env, or `< .env` input redirection)
     const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]);
-    if (READERS.has(bin) && args.some((a) => !a.startsWith("-") && isSecretName(a))) {
-      return SECRET_READ;
-    }
+    const isSecretArg = (tok) => {
+      if (tok.startsWith("-")) {
+        const eq = tok.indexOf("=");
+        const at = tok.indexOf("@");
+        const rhs = eq !== -1 ? tok.slice(eq + 1) : at !== -1 ? tok.slice(at + 1) : "";
+        return rhs ? isSecretName(rhs.startsWith("@") ? rhs.slice(1) : rhs) : false;
+      }
+      const eq = tok.indexOf("=");
+      const rhs = eq !== -1 ? tok.slice(eq + 1) : tok;
+      return isSecretName(rhs.startsWith("@") ? rhs.slice(1) : rhs);
+    };
     for (let i = 0; i < tokens.length - 1; i++) {
       if (tokens[i] === "<" && isSecretName(tokens[i + 1])) return SECRET_READ;
     }
-    if (bin && !SECRET_PRINT_SAFE_BINS.has(bin)) {
-      for (const a of args) {
-        if (a.startsWith("-")) continue;
-        const candidate = a.startsWith("@") ? a.slice(1) : a;
-        if (isSecretName(candidate)) return SECRET_READ;
-      }
+    if (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some(isSecretArg)) {
+      return SECRET_READ;
     }
   }
   return null;
