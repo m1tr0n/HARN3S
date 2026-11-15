@@ -1,78 +1,64 @@
-# Инструкция по развертыванию и работе с обвязкой (Ubuntu Linux / Windows)
+# Инструкция по развертыванию и работе с Universal OO-Harness v3.0 (Linux / Windows)
 
-Эта папка содержит универсальную обвязку для AI-агентов (Google Antigravity 2.0, Claude Code), адаптированную под **Ubuntu 24.04 LTS (Linux)** (а также совместимую с Windows).
-
----
-
-## 1. Что адаптировано под этот ноутбук (Ubuntu 24.04 + Antigravity 2.0)
-
-1. **Автономный рантайм Node.js v24 (`~/.config/Antigravity/bin` и `~/.local/bin`)**:
-   - Используется встроенный в Antigravity рантайм Node v24.22.0 (`/snap/antigravity/current/opt/antigravity/antigravity` через `ELECTRON_RUN_AS_NODE=1`), а также легковесные обёртки `npm` и `npx`.
-   - Благодаря нативной поддержке TypeScript в Node v24 проверка `npm run rules:check` (`node scripts/rules-check.ts`) работает мгновенно и без необходимости скачивать `node_modules` из интернета.
-2. **Поддержка инструментов Antigravity 2.0**:
-   - В `.agents/hooks.json`, `scripts/install-global-harness.mjs` и `.claude/hooks/agy-adapter.mjs` добавлены имена инструментов Antigravity 2.0 (`read_file`, `write_file`, `edit_file` с аргументом `Path`) наряду со старыми именами (`view_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`).
-3. **Linux-окружение**:
-   - Все скрипты и `.githooks/pre-commit` переведены на `LF` (закреплено в `.gitattributes`) и помечены исполняемыми (`chmod +x`).
-   - Навыки в `.claude/skills/` слинкованы через POSIX-симлинки на `.agents/skills/`.
+Эта папка содержит универсальную модульную обвязку для AI-агентов (**Google Antigravity 2.0 / Gemini CLI**, **Claude Code**, **OpenAI Codex CLI**, **Cursor**), адаптированную под **Ubuntu 24.04 LTS (Linux)** и совместимую с Windows.
 
 ---
 
-## 2. Пошаговые команды в терминале (Bash на Linux)
+## 1. Архитектура и ключевые возможности (v3.0)
 
-### Шаг 1. Проверка глобальной защиты
-Глобальный слой установлен в `~/.agent-harness`, `~/.gemini/config/hooks.json` и `~/.claude/settings.json`:
+1. **Поддержка 4 агентных сред без дублирования кода (Zero-Duplication)**:
+   - **Каноническая точка входа**: [`AGENTS.md`](AGENTS.md) ($\le 80$ строк, $<800$ токенов) + указатели [`CLAUDE.md`](CLAUDE.md), [`GEMINI.md`](GEMINI.md) и [`.cursor/rules/harness.mdc`](.cursor/rules/harness.mdc).
+   - **Единое системное ядро**: [`harness/global/core.mjs`](harness/global/core.mjs) реализует атомарную запись JSON (`writeAtomicJson` через `tmp + fsync + POSIX rename`) и рекурсивный парсер shell-команд (разворачивающий `$(...)` любой глубины вложенности, backticks, `bash -c`, `eval`, `xargs`, `find -exec` и нормализующий глобальные флаги `git -C` / `--no-pager`).
+   - **Zero-Spawn In-Process диспетчеризация**: адаптер [`.claude/hooks/agy-adapter.mjs`](.claude/hooks/agy-adapter.mjs) вызывает все 6 хуков (`guard-bash`, `guard-docs`, `session-start`, `handoff`, `after-docs`, `stop-checks`) напрямую в памяти одного процесса (`< 5 мс` вместо каскадного спавна подпроцессов).
+   - **Универсальный рубеж коммита**: [`.githooks/pre-commit`](.githooks/pre-commit) автоматически запускает `rules-check.ts` и `floor-guard.mjs --staged` даже в тех средах, где нет `PreToolUse`-хуков (Codex CLI, Cursor, ручной `git commit`).
+2. **Разделение контекстного давления и паттерн `Elephant-Goldfish`**:
+   - Правила для основного агента-кодера в [`docs/MODEL-RULES.md`](docs/MODEL-RULES.md) предельно компактны.
+   - Детальная рубрика качества кода и архитектуры вынесена в [`docs/CODING-STANDARDS.md`](docs/CODING-STANDARDS.md) и проверяется субагентом со свежим контекстом [`agents/goldfish-critic.md`](agents/goldfish-critic.md) (через навык `maker-checker`).
+   - Единый словарь домена ведётся в [`docs/GLOSSARY.md`](docs/GLOSSARY.md) (через навык `/domain-grill`).
+3. **Защита от читерства агента (`Floor Guard` и `Closed Perimeter`)**:
+   - Скрипт [`scripts/floor-guard.mjs`](scripts/floor-guard.mjs) блокирует попытки пройти проверки за счёт добавления `@ts-ignore`, пустого `@ts-expect-error`, `eslint-disable`, `biome-ignore`, `.skip(` или `.only(`.
+   - Весь исполняемый периметр (`core.mjs`, все `guard-*.mjs`, `agy-adapter.mjs`, `.claude/settings.json`, `.agents/hooks.json`, `.githooks/pre-commit`) защищён в [`docs/PROTECTED.txt`](docs/PROTECTED.txt).
+
+---
+
+## 2. Основные команды (Zero-Dependency Node.js v24)
+
+| Команда | Назначение |
+| :--- | :--- |
+| `npm test` | Запуск граничных unit- и интеграционных тестов обвязки ([`tests/harness-v3.test.mjs`](tests/harness-v3.test.mjs)) |
+| `npm run rules:check` | Детерминированная проверка `SESSION.md`, append-only `DECISIONS.md`, `PROTECTED.txt` и синхронизации скиллов |
+| `npm run floor:check` | Проверка `git diff` на отсутствие подавлений линтера/типов/тестов (`Floor Guard`) |
+| `npm run self-search` | Профайлер контекстного бюджета (`HarnessTax` / лимит 24 КБ) и майнер JSONL-транскриптов сессий |
+| `npm run session:check` | Проверка размера ($\le 4000$ символов), структуры и `sha256`-дайджеста [`docs/SESSION.md`](docs/SESSION.md) |
+| `npm run session:compact` | Архивация старых выполненных пунктов из `docs/SESSION.md` в `docs/archive/session-history.md` |
+| `npm run skills:link` | Линковка `.claude/skills/* -> .agents/skills/*`, генерация `agents/openai.yaml` для Codex и привязка `.githooks` |
+| `npm run harness:global` | Установка/обновление глобального слоя в `~/.agent-harness`, `~/.gemini/config/hooks.json` и `~/.claude/settings.json` |
+
+Проверка статуса глобального слоя:
 ```bash
 node scripts/install-global-harness.mjs --check
 ```
-*Ожидаемый вывод*:
-```text
-Antigravity hooks group wired: true
-Claude Code hooks wired: true
-scripts match this checkout: true
-/port-harness in both shells, current: true
-```
-*(Для переустановки после правок глобальных хуков: `npm run harness:global`)*
-
-### Шаг 2. Привязка Git-хуков и навыков (для новой папки проекта)
-```bash
-git init
-git config core.hooksPath .githooks
-npm run skills:link
-```
-
-### Шаг 3. Проверка работоспособности правил
-```bash
-npm run rules:check
-```
-*Ожидаемый вывод*:
-```text
-✓ SESSION.md has every required section
-✓ docs/CHANGELOG.md exists
-✓ docs/PROTECTED.txt lists itself and scripts/rules-check.ts
-✓ every file in docs/PROTECTED.txt exists in the repository
-✓ a change touching a protected file also touches docs/DECISIONS.md
-
-All rule checks passed.
-```
 
 ---
 
-## 3. Настройка редактора (Google Antigravity)
+## 3. Доступные навыки (`.agents/skills/`)
+
+- **Автоматически доступные модели (`Model-invoked`, суммарный вес в простое ~72 токена)**:
+  - `agentic-tdd` — вертикальный Red-Green-Refactor цикл с защитой `Floor Guard`.
+  - `maker-checker` — верификация кода и спецификаций через `agents/goldfish-critic.md` в чистом контексте (`Disprove-First`, `No Glazing`).
+  - `protected-doc-change` — протокол изменения защищённых файлов через `docs/DECISIONS.md`.
+- **Вызываемые вручную (`User-invoked`, `disable-model-invocation: true`, 0 токенов в простое)**:
+  - `/domain-grill` — стресс-тестирование идеи по 1 вопросу за шаг с обновлением `docs/GLOSSARY.md` и `docs/DECISIONS.md`.
+  - `/drift-report` — Brownfield-картография существующего проекта и поиск расхождений между `docs/` и кодом.
+  - `/harness-optimizer` — анализ телеметрии сессии (`npm run self-search`) и извлечение правил $\le 180$ символов.
+  - `/rcc-compaction` — сжатие `docs/SESSION.md` с сохранением криптографического дайджеста `sha256`.
+  - `/port-harness` — перенос и проверка обвязки в новом проекте или новой агентной оболочке.
+
+---
+
+## 4. Настройка редактора (Google Antigravity)
 
 В Antigravity откройте меню настроек (**Settings** / `Ctrl + ,`):
-1. **Agent -> Terminal Command Auto Execution**: выберите **Request Review** (чтобы агент запрашивал подтверждение на запуск команд).
-2. **Agent -> Non-Workspace File Access**: установите **Off** (чтобы агент не выходил за пределы папки проекта).
-3. **Agent Mode**: выберите **Planning** (короткий план перед действием).
-
----
-
-## 4. Как начать разработку нового проекта
-
-1. **Если стек проекта не на Node.js (например, Python, Go, Kotlin/Android, Rust)**:
-   - Создавайте проект на вашем основном языке прямо в этой папке.
-   - Служебный `package.json` и папка `scripts/` используются локально для хуков агента и проверки `rules:check`.
-   - Впишите реальные команды запуска тестов и линтеров в [`AGENTS.md`](AGENTS.md) и [`docs/MODEL-RULES.md`](docs/MODEL-RULES.md) (раздел `Done means run`).
-2. **Работа с защищенными файлами (`docs/PROTECTED.txt`)**:
-   - Любое изменение файлов из `docs/PROTECTED.txt` (`AGENTS.md`, `docs/MODEL-RULES.md`, `.agents/hooks.json` и др.) требует предварительной записи с датой и причиной в [`docs/DECISIONS.md`](docs/DECISIONS.md).
-3. **Сдача работы**:
-   - Агент обновляет статус в [`docs/SESSION.md`](docs/SESSION.md) (что сделано, текущие блокеры, следующая команда для вас).
+1. **Agent -> Terminal Command Auto Execution**: выберите **Request Review**.
+2. **Agent -> Non-Workspace File Access**: установите **Off**.
+3. **Agent Mode**: выберите **Planning**.

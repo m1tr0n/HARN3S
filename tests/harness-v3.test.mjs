@@ -5,17 +5,25 @@
 //   3. Zero-spawn in-process `agy-adapter.mjs` dispatch & contract compliance
 //   4. `Floor Guard` diff scanner
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { handle as agyHandle } from "../.claude/hooks/agy-adapter.mjs";
+import { evaluate as evalGuardDocs } from "../.claude/hooks/guard-docs.mjs";
+import { evaluate as evalGuardRead } from "../.claude/hooks/guard-read.mjs";
 import { isSecretName, refusalFor, segments, updateJsonState, writeAtomicJson } from "../harness/global/core.mjs";
 import { scanDiff } from "../scripts/floor-guard.mjs";
 
-test("1. Recursive shell parser extracts $(...), backticks, bash -c, eval, and xargs", () => {
-  const extracted = segments('echo "ok" && echo $(cat .env) || bash -c "git reset --hard"');
-  assert.ok(extracted.includes("cat .env"), "Should extract $(cat .env) subshell");
+test("1. Recursive shell parser extracts $(...) with nested parens, backticks, bash -c, eval, and xargs", () => {
+  const extracted = segments(
+    'echo "ok" && echo $(python3 -c "open(\'.env\').read()") || bash -c "git reset --hard"'
+  );
+  assert.ok(
+    extracted.some((s) => s.includes("open('.env').read()")),
+    "Should extract nested-paren $(python3 -c ...) subshell"
+  );
   assert.ok(extracted.includes("git reset --hard"), "Should unwrap bash -c payload");
 });
 
@@ -49,11 +57,79 @@ test("4. refusalFor blocks shell mutations of protected documents (redirect, sed
     refusalFor("node -e \"fs.writeFileSync('AGENTS.md', 'hack')\"", { protectedPaths }),
     "Inline node writeFileSync to protected file must be refused"
   );
+  assert.ok(
+    refusalFor('bash -c "echo hack > AGENTS.md"', { protectedPaths }),
+    "bash -c redirection to protected file must be refused"
+  );
+  assert.ok(
+    refusalFor("echo $(node -e \"fs.writeFileSync('AGENTS.md', 'hack')\")", { protectedPaths }),
+    "Nested-paren $(node -e writeFileSync) to protected file must be refused"
+  );
+  assert.ok(refusalFor("rm AGENTS.md", { protectedPaths }), "Direct rm of protected file must be refused");
+  assert.ok(refusalFor("unlink docs/MODEL-RULES.md", { protectedPaths }), "unlink of protected file must be refused");
+  assert.ok(refusalFor("truncate -s 0 AGENTS.md", { protectedPaths }), "truncate of protected file must be refused");
+  assert.ok(
+    refusalFor("git checkout -- AGENTS.md", { protectedPaths }),
+    "git checkout of protected file must be refused"
+  );
+  assert.ok(
+    refusalFor("git restore docs/MODEL-RULES.md", { protectedPaths }),
+    "git restore of protected file must be refused"
+  );
   assert.equal(
     refusalFor("cat << 'EOF' > /tmp/notes.txt\nAGENTS.md\nEOF", { protectedPaths }),
     null,
     "Heredoc mentioning AGENTS.md inside body must not false-positive"
   );
+});
+
+test("8. guard-docs blocks protected edits even when HEAD commit touched DECISIONS.md, until a new entry is added", () => {
+  const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "harness-guard-docs-"));
+  try {
+    const git = (args) => execFileSync("git", args, { cwd: tmpRepo, stdio: "pipe" });
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+    mkdirSync(path.join(tmpRepo, "docs"), { recursive: true });
+    writeFileSync(path.join(tmpRepo, "AGENTS.md"), "# Agents\n");
+    writeFileSync(path.join(tmpRepo, "docs", "PROTECTED.txt"), "AGENTS.md\ndocs/DECISIONS.md\n");
+    writeFileSync(path.join(tmpRepo, "docs", "DECISIONS.md"), "# Decisions\n\n## 2026-11-14 — Initial\n");
+    git(["add", "AGENTS.md", "docs/PROTECTED.txt", "docs/DECISIONS.md"]);
+    git(["commit", "-m", "initial"]);
+
+    // Second commit that also adds a DECISIONS entry (becomes HEAD)
+    writeFileSync(
+      path.join(tmpRepo, "docs", "DECISIONS.md"),
+      "# Decisions\n\n## 2026-11-14 — Initial\n\n## 2026-11-15 — Prior commit decision\n"
+    );
+    git(["add", "docs/DECISIONS.md"]);
+    git(["commit", "-m", "second decision"]);
+
+    // Now working tree is clean: editing AGENTS.md MUST be blocked (status 2)
+    const blocked = evalGuardDocs({ tool_input: { file_path: "AGENTS.md" } }, tmpRepo);
+    assert.equal(blocked.status, 2, "Must block protected edit when no uncommitted DECISIONS entry exists");
+
+    // Append a new uncommitted dated entry to docs/DECISIONS.md -> now allowed (status 0)
+    writeFileSync(
+      path.join(tmpRepo, "docs", "DECISIONS.md"),
+      "# Decisions\n\n## 2026-11-14 — Initial\n\n## 2026-11-15 — Prior commit decision\n\n## 2026-11-15 — New pending decision\n"
+    );
+    const allowed = evalGuardDocs({ tool_input: { file_path: "AGENTS.md" } }, tmpRepo);
+    assert.equal(allowed.status, 0, "Must allow protected edit once uncommitted DECISIONS entry exists");
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test("9. guard-read.mjs blocks secret reads in Claude Code format and allows safe templates", () => {
+  const deniedKey = evalGuardRead({ tool_input: { file_path: "/home/user/.ssh/id_ed25519" } });
+  assert.equal(deniedKey.output?.hookSpecificOutput?.permissionDecision, "deny");
+
+  const deniedEnv = evalGuardRead({ tool_input: { path: ".env.staging" } });
+  assert.equal(deniedEnv.output?.hookSpecificOutput?.permissionDecision, "deny");
+
+  const allowedExample = evalGuardRead({ tool_input: { file_path: ".env.example" } });
+  assert.deepEqual(allowedExample.output, {});
 });
 
 test("5. Atomic JSON persistence (writeAtomicJson / updateJsonState) leaves no temp files and preserves state", () => {

@@ -159,11 +159,11 @@ export function parseTranscript(text) {
   };
 }
 
-function git(args) {
+function git(args, root = ROOT) {
   try {
     // trimEnd, not trim: `--porcelain` starts a line with a space (« M file»),
     // and trimming the first one shifts its path by a character.
-    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
+    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
   } catch {
     return "";
   }
@@ -186,7 +186,7 @@ function antigravityPlan(dir) {
   return null;
 }
 
-export function buildNote(prev, parsed, now = Date.now()) {
+export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
   const who = `${prev.shell}${prev.model ? ` (${prev.model})` : ""}`;
   const lines = [
     `HANDOFF — the previous session ran in ${who}, last seen ${ago(now - prev.at)} ago.`,
@@ -201,7 +201,7 @@ export function buildNote(prev, parsed, now = Date.now()) {
   }
   if (parsed?.todos?.length) lines.push(`Its task list: ${parsed.todos.join("; ")}`);
   if (prev.plan) lines.push(`Its plan (${prev.plan.name}): «${clip(prev.plan.text, 900)}»`);
-  const dirty = git(["status", "--porcelain"]).split("\n").filter(Boolean);
+  const dirty = git(["status", "--porcelain"], root).split("\n").filter(Boolean);
   lines.push(
     dirty.length
       ? `Uncommitted now (${dirty.length}): ${dirty.slice(0, 10).map((l) => l.slice(3)).join(", ")}${dirty.length > 10 ? ", …" : ""}.`
@@ -223,7 +223,7 @@ function readPointer() {
   }
 }
 
-export function handle(input, now = Date.now()) {
+export function handle(input, now = Date.now(), root = ROOT) {
   const event = input.hook_event_name;
   const shell = input.shell || (process.env.ZCODE_PROJECT_DIR ? "zcode" : "claude-code");
   const me = {
@@ -251,7 +251,7 @@ export function handle(input, now = Date.now()) {
       } catch {
         /* no plan */
       }
-      note = buildNote({ ...prev, plan }, parsed, now);
+      note = buildNote({ ...prev, plan }, parsed, now, root);
     }
   }
   if (event === "SessionStart" || event === "Stop") {
@@ -260,8 +260,8 @@ export function handle(input, now = Date.now()) {
   return note ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } } : {};
 }
 
-export function evaluate(input = {}) {
-  return { status: 0, output: handle(input) };
+export function evaluate(input = {}, root = ROOT) {
+  return { status: 0, output: handle(input, Date.now(), root) };
 }
 
 async function main() {

@@ -19,9 +19,8 @@ function protectedPaths(root) {
     .filter(Boolean);
 }
 
-function decisionsEntryAdded(root) {
-  const refs = ["HEAD", "HEAD~1"];
-  if (process.env.RULES_BASE_REF) refs.unshift(process.env.RULES_BASE_REF);
+export function decisionsEntryAdded(root = DEFAULT_ROOT) {
+  const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
   for (const ref of refs) {
     let diff = "";
     try {

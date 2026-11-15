@@ -1,6 +1,8 @@
 # Files protected from accidental or silent modification by agents.
 # Changes to these files require an entry in docs/DECISIONS.md.
 AGENTS.md
+CLAUDE.md
+GEMINI.md
 docs/MODEL-RULES.md
 docs/DECISIONS.md
 docs/PROTECTED.txt
@@ -12,6 +14,7 @@ harness/global/core.mjs
 .claude/hooks/agy-adapter.mjs
 .claude/hooks/guard-bash.mjs
 .claude/hooks/guard-docs.mjs
+.claude/hooks/guard-read.mjs
 .claude/hooks/stop-checks.mjs
 .cursor/rules/harness.mdc
 .githooks/pre-commit

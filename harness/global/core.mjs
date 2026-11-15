@@ -123,6 +123,44 @@ export function stripHeredocs(command) {
 }
 
 /**
+ * Extracts all balanced `$(...)`, `<(...)`, and `>(...)` subshell expressions from `text`,
+ * correctly handling nested parentheses such as `$(node -e "fs.writeFileSync('AGENTS.md', 'x')")`.
+ */
+export function extractBalancedSubshells(text) {
+  const results = [];
+  const str = String(text ?? "");
+  for (let i = 0; i < str.length - 2; i++) {
+    const ch = str[i];
+    if ((ch === "$" || ch === "<" || ch === ">") && str[i + 1] === "(") {
+      // Skip arithmetic expansion $(( ... )) opener
+      if (ch === "$" && str[i + 2] === "(") continue;
+      let depth = 1;
+      let inSingle = false;
+      let inDouble = false;
+      let j = i + 2;
+      for (; j < str.length && depth > 0; j++) {
+        const c = str[j];
+        if (c === "\\" && !inSingle) {
+          j++;
+          continue;
+        }
+        if (c === "'" && !inDouble) inSingle = !inSingle;
+        else if (c === '"' && !inSingle) inDouble = !inDouble;
+        else if (!inSingle && !inDouble) {
+          if (c === "(") depth++;
+          else if (c === ")") depth--;
+        }
+      }
+      if (depth === 0) {
+        const inner = str.slice(i + 2, j - 1).trim();
+        if (inner) results.push(inner);
+      }
+    }
+  }
+  return results;
+}
+
+/**
  * Recursively extracts all executable command segments, including nested `$(...)` subshells,
  * backticks `` `...` ``, process substitutions `<(...)`, and dynamic evaluators (`bash -c`, `sh -c`, `eval`, `xargs`, `find -exec`).
  */
@@ -137,9 +175,9 @@ export function segments(command) {
     if (!current || seen.has(current)) continue;
     seen.add(current);
 
-    // 1. Extract $(...) and <(...) / >(...) subshells
-    for (const match of current.matchAll(/(?:\$|<|>)\(([^()]+)\)/g)) {
-      if (match[1]) queue.push(match[1]);
+    // 1. Extract balanced $(...) and <(...) / >(...) subshells (supports nested parens)
+    for (const inner of extractBalancedSubshells(current)) {
+      queue.push(inner);
     }
     // 2. Extract `...` backtick subshells
     for (const match of current.matchAll(/`([^`]+)`/g)) {
@@ -202,23 +240,34 @@ function normalizeGitSubcommand(words) {
 export function refusalFor(command, options = {}) {
   const executable = stripHeredocs(command);
   const protectedPaths = options.protectedPaths ?? [];
+  const allSegments = segments(command);
+  const candidateTexts = [executable, ...allSegments];
 
-  // Check protected paths against shell redirection, in-place mutation, or inline script writes
+  // Check protected paths against shell redirection, in-place mutation, deletion, git checkout/restore,
+  // or inline script writes across both the outer command and all recursively unwrapped subshells.
   for (const target of protectedPaths) {
     if (target === "docs/DECISIONS.md") continue;
     const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const redirectHit = new RegExp(`(>>?|\\btee\\b(\\s+-a)?|\\bdd\\b[^;|&\\n]*\\bof=)\\s*["']?(\\./)?${escaped}(\\b|$)`).test(executable);
-    const inPlaceOrCopyHit = new RegExp(`\\b(sed\\s+-i|perl\\s+-i|cp\\b.*\\s|mv\\b.*\\s|install\\b.*\\s)[^;|&\\n]*["']?(\\./)?${escaped}(\\b|$)`).test(executable);
-    const inlineScriptWriteHit =
-      /\b(node|python3?|ruby|perl|bun|deno)\s+(-e|-c|eval)\b/.test(executable) &&
-      /\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync)\b/.test(executable) &&
-      new RegExp(`["'](\\./)?${escaped}["']`).test(executable);
-    if (redirectHit || inPlaceOrCopyHit || inlineScriptWriteHit) {
-      return `${target} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`;
+    const redirectRe = new RegExp(`(>>?|\\btee\\b(\\s+-a)?|\\bdd\\b[^;|&\\n]*\\bof=)\\s*["']?(\\./)?${escaped}(\\b|$)`);
+    const inPlaceRe = new RegExp(
+      `\\b(sed\\s+-i|perl\\s+-i|cp\\b.*\\s|mv\\b.*\\s|install\\b.*\\s|rm\\b|unlink\\b|shred\\b|truncate\\b|git\\s+(?:[^;|&\\n]*\\s)?(?:checkout|restore)\\b)[^;|&\\n]*["']?(\\./)?${escaped}(\\b|$)`
+    );
+    const scriptNameRe = new RegExp(`["'](\\./)?${escaped}["']`);
+
+    for (const text of candidateTexts) {
+      const redirectHit = redirectRe.test(text);
+      const inPlaceOrCopyHit = inPlaceRe.test(text);
+      const inlineScriptWriteHit =
+        /\b(node|python3?|ruby|perl|bun|deno)\s+(-e|-c|eval)\b/.test(text) &&
+        /\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync)\b/.test(text) &&
+        scriptNameRe.test(text);
+      if (redirectHit || inPlaceOrCopyHit || inlineScriptWriteHit) {
+        return `${target} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`;
+      }
     }
   }
 
-  for (const seg of segments(command)) {
+  for (const seg of allSegments) {
     const s = seg.toLowerCase();
     const rawWords = seg.split(" ");
     const words = s.split(" ");

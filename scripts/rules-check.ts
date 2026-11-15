@@ -1,9 +1,10 @@
 // Mechanical checks for the agent harness.
-// Verifies SESSION.md structure, DECISIONS.md append-only log, and PROTECTED.txt policy.
+// Verifies SESSION.md structure, DECISIONS.md append-only log, PROTECTED.txt policy,
+// 4-shell entry points, and skill synchronization.
 //
-//   npx tsx scripts/rules-check.ts
+//   node scripts/rules-check.ts
 import { execFileSync } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, lstatSync } from "node:fs";
 import path from "node:path";
 
 type Check = { name: string; run: () => string | null };
@@ -95,11 +96,14 @@ const checks: Check[] = [
         "harness/global/core.mjs",
         "docs/DECISIONS.md",
         "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
         ".agents/hooks.json",
         ".claude/settings.json",
         ".claude/hooks/agy-adapter.mjs",
         ".claude/hooks/guard-bash.mjs",
         ".claude/hooks/guard-docs.mjs",
+        ".claude/hooks/guard-read.mjs",
         ".claude/hooks/stop-checks.mjs",
         ".githooks/pre-commit",
       ];
@@ -116,17 +120,69 @@ const checks: Check[] = [
     },
   },
   {
-    name: "a change touching a protected file also touches docs/DECISIONS.md",
+    name: "4-shell entry points (AGENTS.md, CLAUDE.md, GEMINI.md, .cursor/rules/harness.mdc) exist and link to AGENTS.md",
+    run: () => {
+      for (const f of ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursor/rules/harness.mdc"]) {
+        if (!exists(f)) return `missing entry-point file: ${f}`;
+      }
+      if (!read("CLAUDE.md").includes("AGENTS.md")) return "CLAUDE.md must reference AGENTS.md";
+      if (!read("GEMINI.md").includes("AGENTS.md")) return "GEMINI.md must reference AGENTS.md";
+      return null;
+    },
+  },
+  {
+    name: "every skill in .agents/skills/* is linked in .claude/skills/* and has agents/openai.yaml",
+    run: () => {
+      if (!exists(".agents/skills")) return "missing .agents/skills directory";
+      const missing: string[] = [];
+      for (const name of readdirSync(path.join(ROOT, ".agents/skills"))) {
+        const skillDir = path.join(ROOT, ".agents/skills", name);
+        if (!existsSync(path.join(skillDir, "SKILL.md"))) continue;
+        if (!exists(`.agents/skills/${name}/agents/openai.yaml`)) {
+          missing.push(`.agents/skills/${name}/agents/openai.yaml`);
+        }
+        try {
+          lstatSync(path.join(ROOT, ".claude/skills", name));
+        } catch {
+          missing.push(`.claude/skills/${name} symlink`);
+        }
+      }
+      return missing.length ? `unsynced skill artifacts: ${missing.join(", ")} (run npm run skills:link)` : null;
+    },
+  },
+  {
+    name: "docs/DECISIONS.md is strictly append-only against HEAD",
+    run: () => {
+      if (!exists("docs/DECISIONS.md")) return "missing docs/DECISIONS.md";
+      const baseRef = process.env.RULES_BASE_REF || "HEAD";
+      const committed = git(["show", `${baseRef}:docs/DECISIONS.md`]);
+      if (!committed) return null; // fresh repo or untracked
+      const current = read("docs/DECISIONS.md");
+      const headingRe = /^## \d{4}-\d{2}-\d{2}\s+—\s+.+$/gm;
+      const committedHeadings = committed.match(headingRe) ?? [];
+      const removed = committedHeadings.filter((h) => !current.includes(h));
+      return removed.length ? `committed decision heading(s) removed or altered: ${removed.join("; ")}` : null;
+    },
+  },
+  {
+    name: "a change touching a protected file also adds a dated entry in docs/DECISIONS.md",
     run: () => {
       const changed = changedFiles();
       if (!changed.length) return null;
-      const protectedFiles = protectedList();
+      const protectedFiles = protectedList().filter((f) => f !== "docs/DECISIONS.md");
       const touchedProtected = changed.filter((f) => protectedFiles.includes(f));
       if (!touchedProtected.length) return null;
 
-      const decisionsTouched = changed.includes("docs/DECISIONS.md");
-      if (!decisionsTouched) {
+      if (!changed.includes("docs/DECISIONS.md")) {
         return `protected file modified (${touchedProtected.join(", ")}) without an entry in docs/DECISIONS.md`;
+      }
+      const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
+      const hasDatedAddition = refs.some((ref) => {
+        const diff = git(["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"]);
+        return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+      });
+      if (!hasDatedAddition) {
+        return `protected file modified (${touchedProtected.join(", ")}), but docs/DECISIONS.md has no newly added '## YYYY-MM-DD — ...' heading`;
       }
       return null;
     },

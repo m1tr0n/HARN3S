@@ -76,11 +76,11 @@ const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
  * it is genuinely simpler; a hook that blocked here would be enforcing a
  * heuristic against a rule that explicitly has an exception.
  */
-function wholeFileRewriteNote(toolName, rel, absolute) {
+function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
   if (toolName !== "Write") return null;
   const git = (args) => {
     try {
-      return execFileSync("git", args, { cwd: ROOT, stdio: "pipe", timeout: 10_000 })
+      return execFileSync("git", args, { cwd: root, stdio: "pipe", timeout: 10_000 })
         .toString()
         .trim();
     } catch {
@@ -101,14 +101,14 @@ function wholeFileRewriteNote(toolName, rel, absolute) {
   // A modification shows up as one added and one deleted line, so half the sum
   // approximates the lines that actually differ.
   const changed = Math.round((Number(added) + Number(deleted)) / 2);
-  if (total < 40) return null; // §4: a short file may be rewritten whole
+  if (total < 40) return null; // §2: a short file may be rewritten whole
   const share = changed / total;
   if (share >= 0.3) return null;
   return (
     `You used Write on ${rel}, but only about ${changed} of its ${total} lines ` +
-    `(${Math.round(share * 100)}%) differ from HEAD. MODEL-RULES §4: under ~30%, edit in ` +
+    `(${Math.round(share * 100)}%) differ from HEAD. MODEL-RULES §2: under ~30%, edit in ` +
     `place — a whole-file rewrite bills output tokens for every line that did not change. ` +
-    `If the rewrite was genuinely simpler, §4 allows it; say so in one line.`
+    `If the rewrite was genuinely simpler, §2 allows it; say so in one line.`
   );
 }
 
@@ -142,7 +142,7 @@ export function evaluate(parsed = {}, root = ROOT) {
   const rel = path.relative(root, absolute).split(path.sep).join("/");
 
   const converted = normaliseLineEndings(absolute);
-  const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute);
+  const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute, root);
   const withNote = (text) => [rewriteNote, text].filter(Boolean).join("\n\n");
 
   let watched = ["docs/SESSION.md"];
