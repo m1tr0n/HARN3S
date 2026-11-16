@@ -6,10 +6,18 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { SECRET_READ, extractReadCandidates, isSecretName, reasonFor } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, SECRET_READ, extractReadCandidates, isSecretName, reasonFor } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
+
+const denyOutput = (reason) => ({
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse",
+    permissionDecision: "deny",
+    permissionDecisionReason: reason,
+  },
+});
 
 function loadReadDenyRules(root) {
   try {
@@ -27,9 +35,10 @@ export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
   const deniedList = loadReadDenyRules(root).map((d) => d.toLowerCase());
   for (const val of candidates) {
     if (typeof val !== "string" || !val.trim()) continue;
-    if (isSecretName(val)) return path.basename(val);
+    const norm = val.replace(/\\/g, "/");
+    if (isSecretName(norm)) return path.posix.basename(norm);
     try {
-      const rel = path.relative(root, path.resolve(root, val)).split(path.sep).join("/");
+      const rel = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
       const hit = deniedList.find((d) => rel.toLowerCase() === d);
       if (hit) return hit;
     } catch {}
@@ -46,30 +55,36 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT) {
 
   return {
     status: 0,
-    output: {
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: `${reasonFor(`${hit} — ${SECRET_READ}`)}`,
-      },
-    },
+    output: denyOutput(`${reasonFor(`${hit} — ${SECRET_READ}`)}`),
   };
+}
+
+function failClosed() {
+  process.stdout.write(JSON.stringify(denyOutput(FAIL_CLOSED_REASON)));
+  process.stderr.write(FAIL_CLOSED_REASON);
+  process.exitCode = 2;
 }
 
 async function main() {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  let payload = {};
   try {
-    payload = raw ? JSON.parse(raw) : {};
+    if (!raw.trim()) {
+      failClosed();
+      return;
+    }
+    const payload = JSON.parse(raw);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      failClosed();
+      return;
+    }
+    const { output } = evaluate(payload);
+    process.stdout.write(JSON.stringify(output));
   } catch {
-    process.stdout.write("{}");
-    return;
+    failClosed();
   }
-  const { output } = evaluate(payload);
-  process.stdout.write(JSON.stringify(output));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => process.stdout.write("{}"));
+  main().catch(failClosed);
 }

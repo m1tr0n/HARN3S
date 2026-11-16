@@ -18,12 +18,26 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SECRET_READ, extractReadCandidates, firstCall, gitLine, handoff, isSecretName, reasonFor, refusalFor } from "./core.mjs";
+import {
+  FAIL_CLOSED_REASON,
+  SECRET_READ,
+  extractReadCandidates,
+  firstCall,
+  gitLine,
+  handoff,
+  isSecretName,
+  loadProtectedPaths,
+  reasonFor,
+  refusalFor,
+  sandboxRequirementFor,
+} from "./core.mjs";
 
 export { isSecretName, refusalFor } from "./core.mjs";
 
 const allow = { decision: "allow" };
 const deny = (why) => ({ decision: "deny", reason: reasonFor(why) });
+const denyRaw = (reason) => ({ decision: "deny", reason });
+const PRE_TOOL = new Set(["guard-command", "guard-read"]);
 
 const workspaceOf = (payload) => {
   const p = payload?.workspacePaths?.[0];
@@ -45,13 +59,23 @@ const handoffInput = (event, payload) => ({
 });
 
 export function handle(hook, payload) {
+  if (PRE_TOOL.has(hook) && (!payload || typeof payload !== "object" || Array.isArray(payload))) {
+    return denyRaw(FAIL_CLOSED_REASON);
+  }
   const ws = workspaceOf(payload);
   const standAside = projectHarness(ws);
   switch (hook) {
     case "guard-command": {
       if (standAside) return allow;
-      const why = refusalFor(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? "");
-      return why ? deny(why) : allow;
+      const command = String(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? "");
+      const protectedPaths = ws ? loadProtectedPaths(ws) : [];
+      const why = refusalFor(command, { protectedPaths, root: ws });
+      if (why) return deny(why);
+      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && ws && existsSync(path.join(ws, "scripts", "sandbox-run.mjs"))) {
+        const req = sandboxRequirementFor(command, { root: ws, protectedPaths });
+        if (req) return denyRaw(`Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`);
+      }
+      return allow;
     }
     case "guard-read": {
       if (standAside) return allow;
@@ -72,22 +96,31 @@ export function handle(hook, payload) {
   }
 }
 
-const PRE_TOOL = new Set(["guard-command", "guard-read"]);
-
 async function main() {
   const hook = process.argv[2] ?? "";
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
   let answer;
   try {
-    answer = handle(hook, raw ? JSON.parse(raw) : {});
+    if (PRE_TOOL.has(hook)) {
+      if (!raw.trim()) {
+        answer = denyRaw(FAIL_CLOSED_REASON);
+      } else {
+        const parsed = JSON.parse(raw);
+        answer = handle(hook, parsed);
+      }
+    } else {
+      answer = handle(hook, raw.trim() ? JSON.parse(raw) : {});
+    }
   } catch {
-    answer = {};
+    answer = PRE_TOOL.has(hook) ? denyRaw(FAIL_CLOSED_REASON) : {};
   }
-  if (PRE_TOOL.has(hook) && !answer?.decision) answer = allow;
+  if (PRE_TOOL.has(hook) && !answer?.decision) answer = denyRaw(FAIL_CLOSED_REASON);
   process.stdout.write(JSON.stringify(answer));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => process.stdout.write(PRE_TOOL.has(process.argv[2] ?? "") ? JSON.stringify(allow) : "{}"));
+  main().catch(() =>
+    process.stdout.write(PRE_TOOL.has(process.argv[2] ?? "") ? JSON.stringify(denyRaw(FAIL_CLOSED_REASON)) : "{}")
+  );
 }

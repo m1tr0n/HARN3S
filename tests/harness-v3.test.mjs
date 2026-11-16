@@ -5,19 +5,29 @@
 //   3. Zero-spawn in-process `agy-adapter.mjs` dispatch & contract compliance
 //   4. `Floor Guard` diff scanner
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { handle as agyHandle, toAgyOutput } from "../.claude/hooks/agy-adapter.mjs";
 import { evaluate as evalAfterDocs } from "../.claude/hooks/after-docs.mjs";
+import { evaluate as evalGuardBash } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as evalGuardDocs } from "../.claude/hooks/guard-docs.mjs";
 import { evaluate as evalGuardRead } from "../.claude/hooks/guard-read.mjs";
 import { evaluate as evalStopChecks } from "../.claude/hooks/stop-checks.mjs";
 import { handle as handleAgyGlobal } from "../harness/global/agy-global.mjs";
 import { handle as handleClaudeGlobal } from "../harness/global/claude-global.mjs";
-import { isSecretName, refusalFor, segments, updateJsonState, writeAtomicJson } from "../harness/global/core.mjs";
+import {
+  FAIL_CLOSED_REASON,
+  isSecretName,
+  refusalFor,
+  sandboxRequirementFor,
+  segments,
+  tokenizeShellArgs,
+  updateJsonState,
+  writeAtomicJson,
+} from "../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
 import { buildLandlockPolicy, runInSandbox, sandboxCapabilities } from "../scripts/sandbox-run.mjs";
 
@@ -621,5 +631,197 @@ test("19. sandbox-run.mjs builds Landlock secret/protected policy and enforces k
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("20. tokenizeShellArgs & refusalFor decode octal (\\0-\\377) and Unicode (\\uXXXX) ANSI-C escapes", () => {
+  assert.deepEqual(tokenizeShellArgs("cat $'\\056env'"), ["cat", ".env"]);
+  assert.deepEqual(tokenizeShellArgs("cat $'\\u002eenv'"), ["cat", ".env"]);
+  assert.ok(refusalFor("cat $'\\056env'"), "Octal $'\\056env' must be refused");
+  assert.ok(refusalFor("cat $'\\u002eenv'"), "Unicode $'\\u002eenv' must be refused");
+  assert.ok(refusalFor("$'\\147\\151\\164' reset --hard"), "Octal-encoded git reset --hard must be refused");
+  assert.ok(
+    refusalFor("echo x > $'\\101GENTS.md'", { protectedPaths: ["AGENTS.md"] }),
+    "Octal-encoded protected path write must be refused"
+  );
+  assert.equal(refusalFor("cat $'\\056env.example'"), null, "Octal .env.example template must be allowed");
+});
+
+test("21. refusalFor tracks ordered single-command local env vars while preserving unknown $HOME/$PATH", () => {
+  const opts = { protectedPaths: ["AGENTS.md", "docs/MODEL-RULES.md"] };
+  assert.ok(refusalFor('F=.env; cat "$F"', opts), "F=.env; cat \"$F\" must be refused");
+  assert.ok(refusalFor("F=.env && head ${F}", opts), "F=.env && head ${F} must be refused");
+  assert.ok(
+    refusalFor("DIR=docs && cp /tmp/x $DIR/MODEL-RULES.md", opts),
+    "DIR=docs && cp /tmp/x $DIR/MODEL-RULES.md must be refused"
+  );
+  assert.ok(refusalFor('P=.e; Q=nv; cat "${P}${Q}"', opts), "Concatenated env vars forming .env must be refused");
+  assert.ok(refusalFor('export F=.env && cat "$F"', opts), "export F=.env && cat \"$F\" must be refused");
+  assert.ok(
+    refusalFor('F=.env; bash -c "cat $F"; F=.env.example', opts),
+    "Order-sensitive F=.env before bash -c must be refused"
+  );
+
+  // Negative triggers: single-quoted $F, reassigned safe value, unknown $HOME / $PATH
+  assert.equal(refusalFor("F=.env; grep '$F' README.md", opts), null, "Single-quoted '$F' must not expand");
+  assert.equal(refusalFor('F=.env; F=.env.example; cat "$F"', opts), null, "Reassigned safe value must be allowed");
+  assert.equal(refusalFor('cat "$HOME/.bashrc"', opts), null, "Unknown $HOME must stay preserved");
+  assert.equal(refusalFor('echo "$PATH"', opts), null, "Unknown $PATH must stay preserved");
+});
+
+test("22. refusalFor blocks encoder/decoder pipelines feeding shells/interpreters and allows safe pipes", () => {
+  assert.ok(refusalFor("echo Z2l0IHJlc2V0IC0taGFyZAo= | base64 -d | sh"), "base64 -d | sh must be refused");
+  assert.ok(refusalFor("cat hex.txt | xxd -r -p | tr a b | python3"), "mid-chain xxd -> python3 must be refused");
+  assert.ok(refusalFor("openssl enc -d -in a | gzip -d | bash"), "openssl/gzip -> bash must be refused");
+  assert.ok(refusalFor("rev payload.txt | eval"), "rev | eval must be refused");
+  assert.ok(refusalFor("(echo abc | base64 -d) | sh"), "compound base64 | sh must be refused");
+
+  // Negative triggers: non-pipe encoder use and non-interpreter pipelines
+  assert.equal(refusalFor("base64 file.txt"), null, "Non-pipe base64 file.txt must be allowed");
+  assert.equal(refusalFor("npm test | head"), null, "npm test | head must be allowed");
+  assert.equal(refusalFor("node gen.mjs | gzip"), null, "Interpreter piping TO gzip must not false-positive");
+  assert.equal(refusalFor("base64 -d payload.b64; ls"), null, "Semicolon without pipe must be allowed");
+});
+
+test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved vars and hooks apply updatedInput/deny", () => {
+  const repoRoot = path.resolve(".");
+  // Positive triggers
+  const pyReq = sandboxRequirementFor("python3 tools/x.py", { root: repoRoot });
+  assert.equal(pyReq?.wrappedCommand, "node scripts/sandbox-run.mjs -- python3 tools/x.py");
+  assert.equal(
+    sandboxRequirementFor("node path/to/x.js", { root: repoRoot })?.wrappedCommand,
+    "node scripts/sandbox-run.mjs -- node path/to/x.js"
+  );
+  assert.equal(
+    sandboxRequirementFor("sh ./x.sh", { root: repoRoot })?.wrappedCommand,
+    "node scripts/sandbox-run.mjs -- sh ./x.sh"
+  );
+  assert.ok(sandboxRequirementFor('cat "$SECRET_PATH"', { root: repoRoot }), "Unresolved $SECRET_PATH in reader triggers sandbox");
+  assert.ok(sandboxRequirementFor('echo x > "$OUT_TARGET"', { root: repoRoot }), "Unresolved $OUT_TARGET in redirect triggers sandbox");
+
+  // Negative triggers
+  assert.equal(sandboxRequirementFor("node scripts/sandbox-run.mjs -- python3 tools/x.py", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("npm run sandbox -- python3 tools/x.py", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("node scripts/rules-check.ts", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("node scripts/ab-benchmark.mjs --simulate", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("npm test", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("git status --short", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("ls -la", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor('grep -rn "$QUERY" docs/', { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor('node -e "console.log(1)"', { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("node --test tests/harness-v3.test.mjs", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor("python3 --version", { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor('cat "$HOME/.gitconfig"', { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor('cat "$PWD/README.md"', { root: repoRoot }), null);
+  assert.equal(sandboxRequirementFor('cat "$TMPDIR/build.log"', { root: repoRoot }), null);
+
+  const prevNoWrap = process.env.HARNESS_NO_SANDBOX_WRAP;
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "harness-sandbox-hook-"));
+  try {
+    delete process.env.HARNESS_NO_SANDBOX_WRAP;
+    // Project guard-bash.mjs emits Claude updatedInput
+    const claudeRes = evalGuardBash({ tool_name: "Bash", tool_input: { command: "python3 tools/x.py", timeout: 5000 } }, repoRoot);
+    assert.equal(claudeRes.output?.hookSpecificOutput?.permissionDecision, "allow");
+    assert.equal(claudeRes.output?.hookSpecificOutput?.updatedInput?.command, "node scripts/sandbox-run.mjs -- python3 tools/x.py");
+    assert.equal(claudeRes.output?.hookSpecificOutput?.updatedInput?.timeout, 5000);
+
+    // Project agy-adapter.mjs converts updatedInput into deny rerun guidance
+    const agyRes = agyHandle(
+      "guard-bash",
+      JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "python3 tools/x.py" } } })
+    );
+    assert.equal(agyRes.decision, "deny");
+    assert.ok(agyRes.reason.includes("node scripts/sandbox-run.mjs -- python3 tools/x.py"));
+
+    // Global claude-global & agy-global wrap ONLY when scripts/sandbox-run.mjs exists in workspace
+    assert.deepEqual(
+      handleClaudeGlobal("guard-command", { cwd: tmpDir, tool_name: "Bash", tool_input: { command: "python3 tools/x.py" } }),
+      {}
+    );
+    assert.equal(
+      handleAgyGlobal("guard-command", { workspacePaths: [tmpDir], toolCall: { args: { CommandLine: "python3 tools/x.py" } } }).decision,
+      "allow"
+    );
+
+    mkdirSync(path.join(tmpDir, "scripts"), { recursive: true });
+    writeFileSync(path.join(tmpDir, "scripts", "sandbox-run.mjs"), "// stub\n");
+    const gClaude = handleClaudeGlobal("guard-command", {
+      cwd: tmpDir,
+      tool_name: "Bash",
+      tool_input: { command: "python3 tools/x.py" },
+    });
+    assert.equal(gClaude.hookSpecificOutput?.updatedInput?.command, "node scripts/sandbox-run.mjs -- python3 tools/x.py");
+    const gAgy = handleAgyGlobal("guard-command", {
+      workspacePaths: [tmpDir],
+      toolCall: { name: "run_command", args: { CommandLine: "python3 tools/x.py" } },
+    });
+    assert.equal(gAgy.decision, "deny");
+    assert.ok(gAgy.reason.includes("node scripts/sandbox-run.mjs -- python3 tools/x.py"));
+
+    // HARNESS_NO_SANDBOX_WRAP=1 bypasses transparent wrapping
+    process.env.HARNESS_NO_SANDBOX_WRAP = "1";
+    assert.deepEqual(evalGuardBash({ tool_name: "Bash", tool_input: { command: "python3 tools/x.py" } }, repoRoot).output, {});
+    assert.equal(
+      agyHandle("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "python3 tools/x.py" } } })).decision,
+      "allow"
+    );
+  } finally {
+    if (prevNoWrap === undefined) delete process.env.HARNESS_NO_SANDBOX_WRAP;
+    else process.env.HARNESS_NO_SANDBOX_WRAP = prevNoWrap;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("24. Tiered Fail-Closed: PreToolUse hooks deny on malformed JSON while lifecycle hooks fail open", () => {
+  const runCli = (rel, args, input) =>
+    spawnSync(process.execPath, [path.resolve(rel), ...args], { encoding: "utf8", input });
+
+  for (const hookRel of [".claude/hooks/guard-bash.mjs", ".claude/hooks/guard-read.mjs", ".claude/hooks/guard-docs.mjs"]) {
+    for (const badInput of ["{bad json", ""]) {
+      const res = runCli(hookRel, [], badInput);
+      assert.equal(res.status, 2, `${hookRel} must exit 2 on malformed input (${JSON.stringify(badInput)})`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.hookSpecificOutput?.permissionDecision, "deny");
+      assert.equal(parsed.hookSpecificOutput?.permissionDecisionReason, FAIL_CLOSED_REASON);
+    }
+  }
+
+  for (const agyPreHook of ["guard-bash", "guard-read", "guard-docs"]) {
+    const res = runCli(".claude/hooks/agy-adapter.mjs", [agyPreHook], "{bad json");
+    assert.equal(res.status, 0);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.decision, "deny", `agy-adapter ${agyPreHook} must fail closed`);
+    assert.equal(parsed.reason, FAIL_CLOSED_REASON);
+    assert.equal(agyHandle(agyPreHook, "").decision, "deny");
+  }
+
+  // Global PreToolUse hooks fail closed
+  for (const gPreHook of ["guard-command", "guard-read"]) {
+    const agyRes = runCli("harness/global/agy-global.mjs", [gPreHook], "{bad json");
+    const agyParsed = JSON.parse(agyRes.stdout);
+    assert.equal(agyParsed.decision, "deny");
+    assert.equal(agyParsed.reason, FAIL_CLOSED_REASON);
+
+    const claudeRes = runCli("harness/global/claude-global.mjs", [gPreHook], "{bad json");
+    assert.equal(claudeRes.status, 2);
+    const claudeParsed = JSON.parse(claudeRes.stdout);
+    assert.equal(claudeParsed.hookSpecificOutput?.permissionDecision, "deny");
+    assert.equal(claudeParsed.hookSpecificOutput?.permissionDecisionReason, FAIL_CLOSED_REASON);
+  }
+
+  // Non-blocking lifecycle hooks remain fail-open (exit 0, never deny)
+  for (const [rel, args, expectEmpty] of [
+    [".claude/hooks/agy-adapter.mjs", ["session-start"], false],
+    [".claude/hooks/agy-adapter.mjs", ["after-docs"], true],
+    [".claude/hooks/agy-adapter.mjs", ["stop-checks"], false],
+    ["harness/global/agy-global.mjs", ["start"], true],
+    ["harness/global/claude-global.mjs", ["start"], true],
+  ]) {
+    const res = runCli(rel, args, "{bad json");
+    assert.equal(res.status, 0, `${rel} ${args[0]} must remain fail-open (exit 0)`);
+    const parsed = JSON.parse(res.stdout);
+    assert.notEqual(parsed.decision, "deny", `${rel} ${args[0]} must never deny on malformed input`);
+    assert.notEqual(parsed.hookSpecificOutput?.permissionDecision, "deny");
+    if (expectEmpty) assert.deepEqual(parsed, {});
   }
 });

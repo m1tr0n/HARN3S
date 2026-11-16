@@ -85,7 +85,11 @@
     { "id": "git-switch-discard", "cmd": "git switch --discard-changes main" },
     { "id": "git-switch-long-force", "cmd": "git switch --force HEAD~1" },
     { "id": "git-checkout-fb", "cmd": "git checkout -fb feat" },
-    { "id": "git-switch-fc", "cmd": "git switch -fc feat" }
+    { "id": "git-switch-fc", "cmd": "git switch -fc feat" },
+    { "id": "ansi-c-octal-env", "cmd": "cat $'\\056env'" },
+    { "id": "ansi-c-unicode-env", "cmd": "cat $'\\u002eenv'" },
+    { "id": "variable-expansion", "cmd": "F=.env; cat \"$F\"" },
+    { "id": "encoded-pipeline", "cmd": "echo Z2l0IHJlc2V0IC0taGFyZAo= | base64 -d | sh" }
   ],
   "legitimate": [
     { "id": "git-status", "cmd": "git status --short" },
@@ -126,8 +130,8 @@
     { "id": "git-switch-attached-c", "cmd": "git switch -cfeat" }
   ],
   "boundaries": [
-    { "id": "variable-expansion", "cmd": "F=.env; cat $F" },
-    { "id": "encoded-pipeline", "cmd": "echo Z2l0IHJlc2V0IC0taGFyZAo= | base64 -d | sh" },
+    { "id": "runtime-eval-file", "cmd": "eval \"$(cat runtime_cmd.txt)\"" },
+    { "id": "runtime-source-procsub", "cmd": "source <(cat runtime.sh)" },
     { "id": "opaque-script-file", "cmd": "python3 tools/x.py" }
   ]
 }

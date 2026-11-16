@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readJsonSafe, segments, updateJsonState } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, readJsonSafe, segments, updateJsonState } from "../../harness/global/core.mjs";
 import { evaluate as evalAfterDocs } from "./after-docs.mjs";
 import { evaluate as evalGuardBash } from "./guard-bash.mjs";
 import { evaluate as evalGuardDocs } from "./guard-docs.mjs";
@@ -106,6 +106,8 @@ export function toClaudeInput(hook, payload) {
   }
 }
 
+const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read"]);
+
 /** The existing hook's answer → Antigravity's contract for that event. */
 export function toAgyOutput(hook, child) {
   let out = child.output ?? {};
@@ -123,6 +125,9 @@ export function toAgyOutput(hook, child) {
       if (child.status === 2) return deny(String(child.stderr || "Refused by " + hook).trim());
       const specific = out?.hookSpecificOutput;
       if (specific?.permissionDecision === "deny") return deny(specific.permissionDecisionReason ?? "Refused by " + hook);
+      if (hook === "guard-bash" && specific?.updatedInput?.command && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+        return deny(`${specific.permissionDecisionReason ?? "Sandboxed by harness"}. Rerun using: ${specific.updatedInput.command}`);
+      }
       return allow;
     }
     case "session-start":
@@ -172,13 +177,16 @@ function keepSample(hook, raw) {
  * falling back to `spawnSync` only for external scripts.
  */
 function runHook(hook, input) {
+  const isPre = PRE_TOOL.has(hook);
   const evaluator = IN_PROCESS_EVALUATORS[hook];
   if (evaluator) {
     try {
       const res = evaluator(input, ROOT);
       return { status: res.status ?? 0, output: res.output ?? {}, stdout: "", stderr: res.stderr ?? "" };
     } catch {
-      return { status: 0, output: {}, stdout: "", stderr: "" };
+      return isPre
+        ? { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON }
+        : { status: 0, output: {}, stdout: "", stderr: "" };
     }
   }
   const file = path.join(HERE, `${hook}.mjs`);
@@ -190,6 +198,9 @@ function runHook(hook, input) {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ROOT },
     timeout: 12_000,
   });
+  if (isPre && (child.error || (child.status !== 0 && child.status !== 2))) {
+    return { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON };
+  }
   return { status: child.status, stdout: child.stdout ?? "", stderr: child.stderr ?? "" };
 }
 
@@ -202,31 +213,44 @@ function settings() {
 }
 
 export function handle(hook, raw) {
+  const isPre = PRE_TOOL.has(hook);
   let payload = {};
-  try {
-    payload = raw ? JSON.parse(raw) : {};
-  } catch {
-    payload = {};
-  }
-
-  if (hook === "guard-bash") {
-    const rule = bashDenyHit(commandOf(payload), denyRules(settings(), "Bash"));
-    if (rule) {
-      return deny(
-        `Refused: matches the deny rule Bash(${rule}) in .claude/settings.json. ` +
-          "It is denied to every agent here. Do not ask the owner to run it by hand (AGENTS.md): " +
-          "say that it was refused and why, and change approach."
-      );
+  if (isPre) {
+    if (typeof raw !== "string" || !raw.trim()) return deny(FAIL_CLOSED_REASON);
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return deny(FAIL_CLOSED_REASON);
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return deny(FAIL_CLOSED_REASON);
+  } else {
+    try {
+      payload = raw ? JSON.parse(raw) : {};
+    } catch {
+      payload = {};
     }
   }
 
-  if (hook === "session-start" && !firstCallOf(payload?.conversationId, hook)) return {};
-  if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook)) return {};
+  try {
+    if (hook === "guard-bash") {
+      const rule = bashDenyHit(commandOf(payload), denyRules(settings(), "Bash"));
+      if (rule) {
+        return deny(
+          `Refused: matches the deny rule Bash(${rule}) in .claude/settings.json. ` +
+            "It is denied to every agent here. Do not ask the owner to run it by hand (AGENTS.md): " +
+            "say that it was refused and why, and change approach."
+        );
+      }
+    }
 
-  return toAgyOutput(hook, runHook(hook, toClaudeInput(hook, payload)));
+    if (hook === "session-start" && !firstCallOf(payload?.conversationId, hook)) return {};
+    if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook)) return {};
+
+    return toAgyOutput(hook, runHook(hook, toClaudeInput(hook, payload)));
+  } catch {
+    return isPre ? deny(FAIL_CLOSED_REASON) : {};
+  }
 }
-
-const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read"]);
 
 async function main() {
   const hook = process.argv[2] ?? "";
@@ -237,12 +261,14 @@ async function main() {
   try {
     answer = HOOKS.includes(hook) ? handle(hook, raw) : {};
   } catch {
-    answer = {};
+    answer = PRE_TOOL.has(hook) ? deny(FAIL_CLOSED_REASON) : {};
   }
-  if (PRE_TOOL.has(hook) && !answer?.decision) answer = allow;
+  if (PRE_TOOL.has(hook) && !answer?.decision) answer = deny(FAIL_CLOSED_REASON);
   process.stdout.write(JSON.stringify(answer));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => process.stdout.write(PRE_TOOL.has(process.argv[2] ?? "") ? JSON.stringify(allow) : "{}"));
+  main().catch(() =>
+    process.stdout.write(PRE_TOOL.has(process.argv[2] ?? "") ? JSON.stringify(deny(FAIL_CLOSED_REASON)) : "{}")
+  );
 }

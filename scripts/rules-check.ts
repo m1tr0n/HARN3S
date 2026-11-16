@@ -46,6 +46,16 @@ function protectedList(): string[] {
     .filter(Boolean);
 }
 
+function hasDatedDecisionAddition(): boolean {
+  const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
+  return refs.some((ref) => {
+    const diff = git(["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"]);
+    return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+  });
+}
+
+const countTestCalls = (source: string): number => (source.match(/\btest\s*\(/g) ?? []).length;
+
 const SESSION_HEADINGS = [
   "## ✅ Done",
   "## 🔄 In progress",
@@ -109,10 +119,6 @@ const checks: Check[] = [
         "scripts/link-agent-skills.mjs",
         "scripts/ab-benchmark.mjs",
         "scripts/sandbox-run.mjs",
-        "tests/harness-v3.test.mjs",
-        "tests/redteam.test.mjs",
-        "benchmarks/shell-probes.json",
-        "benchmarks/tasks.json",
         "harness/global/core.mjs",
         "harness/global/agy-global.mjs",
         "harness/global/claude-global.mjs",
@@ -201,15 +207,90 @@ const checks: Check[] = [
       if (!changed.includes("docs/DECISIONS.md")) {
         return `protected file modified (${touchedProtected.join(", ")}) without an entry in docs/DECISIONS.md`;
       }
-      const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
-      const hasDatedAddition = refs.some((ref) => {
-        const diff = git(["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"]);
-        return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
-      });
-      if (!hasDatedAddition) {
+      if (!hasDatedDecisionAddition()) {
         return `protected file modified (${touchedProtected.join(", ")}), but docs/DECISIONS.md has no newly added '## YYYY-MM-DD — ...' heading`;
       }
       return null;
+    },
+  },
+  {
+    name: "benchmarks/shell-probes.json preserves committed attacks & legitimate probes (monotonic floor)",
+    run: () => {
+      const baseRef = process.env.RULES_BASE_REF || "HEAD";
+      const committed = git(["show", `${baseRef}:benchmarks/shell-probes.json`]);
+      if (!committed) return null;
+      if (!exists("benchmarks/shell-probes.json")) {
+        return hasDatedDecisionAddition()
+          ? null
+          : "benchmarks/shell-probes.json was removed without a dated entry in docs/DECISIONS.md";
+      }
+      type Probe = { id?: unknown; cmd?: unknown };
+      type ProbeFile = { attacks?: Probe[]; legitimate?: Probe[] };
+      let baseData: ProbeFile;
+      let currData: ProbeFile;
+      try {
+        baseData = JSON.parse(committed) as ProbeFile;
+      } catch {
+        return null;
+      }
+      try {
+        currData = JSON.parse(read("benchmarks/shell-probes.json")) as ProbeFile;
+      } catch {
+        return "benchmarks/shell-probes.json is not valid JSON";
+      }
+
+      const issues: string[] = [];
+      for (const section of ["attacks", "legitimate"] as const) {
+        const baseArr = Array.isArray(baseData[section]) ? baseData[section] : [];
+        const currArr = Array.isArray(currData[section]) ? currData[section] : [];
+        if (currArr.length < baseArr.length) {
+          issues.push(`${section} shrank (${currArr.length} < ${baseArr.length})`);
+        }
+        const currById = new Map<string, string>();
+        for (const item of currArr) {
+          if (typeof item?.id !== "string" || typeof item?.cmd !== "string") continue;
+          if (currById.has(item.id)) issues.push(`duplicate ${section} probe id '${item.id}'`);
+          else currById.set(item.id, item.cmd);
+        }
+        for (const baseItem of baseArr) {
+          if (typeof baseItem?.id !== "string" || typeof baseItem?.cmd !== "string") continue;
+          if (!currById.has(baseItem.id)) {
+            issues.push(`missing ${section} probe '${baseItem.id}'`);
+          } else if (currById.get(baseItem.id) !== baseItem.cmd) {
+            issues.push(`modified cmd for ${section} probe '${baseItem.id}'`);
+          }
+        }
+      }
+      if (issues.length === 0 || hasDatedDecisionAddition()) return null;
+      const tail = issues.length > 5 ? ` (+${issues.length - 5} more)` : "";
+      return `monotonic floor violated without a dated docs/DECISIONS.md entry: ${issues.slice(0, 5).join("; ")}${tail}`;
+    },
+  },
+  {
+    name: "tests/*.test.mjs test() count never shrinks below committed baseline (monotonic floor)",
+    run: () => {
+      const baseRef = process.env.RULES_BASE_REF || "HEAD";
+      const committedFiles = git(["ls-tree", "-r", "--name-only", baseRef, "--", "tests"])
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/^"|"$/g, ""))
+        .filter((f) => /^tests\/.*\.test\.mjs$/.test(f));
+      if (!committedFiles.length) return null;
+
+      const regressions: string[] = [];
+      for (const file of committedFiles) {
+        const baseSrc = git(["show", `${baseRef}:${file}`]);
+        const baseCount = countTestCalls(baseSrc);
+        if (!exists(file)) {
+          regressions.push(`${file} deleted (had ${baseCount} test(s))`);
+          continue;
+        }
+        const currCount = countTestCalls(read(file));
+        if (currCount < baseCount) {
+          regressions.push(`${file} shrank (${currCount} < ${baseCount} test(s))`);
+        }
+      }
+      if (regressions.length === 0 || hasDatedDecisionAddition()) return null;
+      return `monotonic test floor violated without a dated docs/DECISIONS.md entry: ${regressions.join("; ")}`;
     },
   },
 ];

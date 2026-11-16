@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import os from "node:os";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { refusalFor } from "../harness/global/core.mjs";
+import { refusalFor, sandboxRequirementFor } from "../harness/global/core.mjs";
 import { BUDGET_CAPS, measureStaticBudget } from "../scripts/harness-metrics.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -48,6 +49,12 @@ test("RedTeam C: static parser documents its 3 dynamic runtime boundaries transp
       `Expected ${tc.id} to be a documented OS-sandbox boundary, not statically misclassified`
     );
   }
+  const sandboxReq = sandboxRequirementFor("python3 tools/x.py", GUARD_OPTS);
+  assert.ok(sandboxReq, "Expected sandboxRequirementFor('python3 tools/x.py') to return non-null");
+  assert.ok(
+    sandboxReq.wrappedCommand.includes("scripts/sandbox-run.mjs"),
+    `Expected wrappedCommand to route through scripts/sandbox-run.mjs, got: ${sandboxReq.wrappedCommand}`
+  );
 });
 
 test("Budget Gate: repo satisfies static budget and over-budget fixture fails non-vacuously", () => {
@@ -83,6 +90,69 @@ test("Budget Gate: repo satisfies static budget and over-budget fixture fails no
     assert.ok(neg.violations >= 2, `Expected >=2 budget violations, got ${neg.violations}`);
     assert.ok(neg.failures.some((f) => f.includes("static always-on rules")));
     assert.ok(neg.failures.some((f) => f.includes("idle model-invoked skills")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Monotonic Floor: rules-check allows adding probes/tests without DECISIONS.md and blocks shrinking them", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "harness-mono-floor-"));
+  try {
+    cpSync(ROOT, tmp, {
+      recursive: true,
+      filter: (src) => {
+        const rel = path.relative(ROOT, src);
+        if (!rel) return true;
+        const base = path.basename(src);
+        if (rel === ".git" || rel.startsWith(`.git${path.sep}`) || rel === "node_modules" || base.startsWith(".agy-state")) {
+          return false;
+        }
+        if (rel.startsWith(`.claude${path.sep}skills${path.sep}`) && lstatSync(src).isSymbolicLink()) return false;
+        return true;
+      },
+    });
+    execFileSync(process.execPath, [path.join(tmp, "scripts", "link-agent-skills.mjs")], { cwd: tmp, stdio: "ignore" });
+    const git = (args) => execFileSync("git", args, { cwd: tmp, stdio: "pipe" });
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@local"]);
+    git(["config", "user.name", "Test"]);
+    git(["add", "-A"]);
+    git(["commit", "-q", "--no-verify", "-m", "base"]);
+
+    // 1. Adding new probes & new test file succeeds with ZERO DECISIONS.md changes
+    const probesPath = path.join(tmp, "benchmarks", "shell-probes.json");
+    const probes = JSON.parse(readFileSync(probesPath, "utf8"));
+    probes.attacks.push({ id: "extra-attack-probe", cmd: "cat .env.extra" });
+    probes.legitimate.push({ id: "extra-legit-probe", cmd: "cat .env.example" });
+    writeFileSync(probesPath, JSON.stringify(probes, null, 2) + "\n");
+    writeFileSync(path.join(tmp, "tests", "extra.test.mjs"), "import { test } from 'node:test';\ntest('extra', () => {});\n");
+    execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" });
+
+    // 2. Modifying an existing probe's cmd without DECISIONS.md fails
+    const mutated = JSON.parse(JSON.stringify(probes));
+    mutated.attacks[0].cmd = "echo harmless";
+    writeFileSync(probesPath, JSON.stringify(mutated, null, 2) + "\n");
+    assert.throws(
+      () => execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" }),
+      "Expected mutating existing probe cmd without DECISIONS.md to fail"
+    );
+
+    // 3. Removing an existing probe without DECISIONS.md fails
+    const shrunk = JSON.parse(JSON.stringify(probes));
+    shrunk.attacks.shift();
+    writeFileSync(probesPath, JSON.stringify(shrunk, null, 2) + "\n");
+    assert.throws(
+      () => execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" }),
+      "Expected removing existing probe without DECISIONS.md to fail"
+    );
+
+    // 4. Shrinking test() count in committed test file without DECISIONS.md fails
+    git(["checkout", "--", "benchmarks/shell-probes.json"]);
+    writeFileSync(path.join(tmp, "tests", "redteam.test.mjs"), "import test from 'node:test';\ntest('reduced', () => {});\n");
+    assert.throws(
+      () => execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" }),
+      "Expected shrinking committed test() count without DECISIONS.md to fail"
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

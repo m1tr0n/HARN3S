@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.5] - 2026-11-16
+### Added
+- Selective OS-sandbox routing (`sandboxRequirementFor`) in `harness/global/core.mjs` for unverified external scripts and unresolved runtime `$VAR` references, wired via `updatedInput` auto-wrapping in `.claude/hooks/guard-bash.mjs` and `harness/global/claude-global.mjs` and via `deny` rerun guidance in `.claude/hooks/agy-adapter.mjs` and `harness/global/agy-global.mjs` (`HARNESS_NO_SANDBOX_WRAP=1` opt-out).
+- Cross-platform `userspace-confinement` fallback in `scripts/sandbox-run.mjs` (`--strict-kernel`, `HARNESS_FORCE_USERSPACE_SANDBOX=1`, `scanScriptFiles`, `withProtectedReadOnlyLock` `chmod 0o444` + SHA-256 verification, and `scrubSandboxEnv`).
+- Monotonic Floor governance checks in `scripts/rules-check.ts` enforcing non-shrinking `benchmarks/shell-probes.json` probes and `tests/*.test.mjs` `test(` counts against `RULES_BASE_REF || HEAD`, freeing test and probe additions from `docs/DECISIONS.md` ceremony.
+- Seeded grammar-based metamorphic fuzzer in `tests/fuzzer.test.mjs` (`mulberry32(0x5F3759DF)`, 1,060 cases: 640 attacks + 420 legitimate commands), Windows parity & userspace sandbox suite in `tests/windows-parity.test.mjs` (5 tests), tests 20–24 in `tests/harness-v3.test.mjs`, and two-phase hook-guided `--simulate` trajectory grading in `scripts/ab-benchmark.mjs`.
+
+### Changed
+- Hardened `harness/global/core.mjs` (consolidated to 942 lines) with ANSI-C octal (`\0`–`\377`) and Unicode (`\uXXXX`) decoding in `tokenizeShellArgs`, unconditional encoder/decoder-to-shell/interpreter pipeline refusal, ordered single-command local `envMap` substitution (`F=.env; cat "$F"`), backslash candidate extraction, and compound-wrapper extraction fixes.
+- Implemented Tiered Fail-Closed enforcement across PreToolUse hooks (`guard-bash.mjs`, `guard-read.mjs`, `guard-docs.mjs`, `agy-adapter.mjs`, `agy-global.mjs`, `claude-global.mjs`), denying (`exit 2` / `decision: "deny"`) on malformed JSON or guard exceptions while keeping lifecycle hooks fail-open `{}`.
+- Updated `benchmarks/shell-probes.json` (90 attacks, 36 legitimate, 3 genuine runtime boundaries) and `tests/redteam.test.mjs` (5 tests), and removed `tests/harness-v3.test.mjs`, `tests/redteam.test.mjs`, `benchmarks/shell-probes.json`, and `benchmarks/tasks.json` from `docs/PROTECTED.txt`.
+
 ## [0.3.4] - 2026-11-16
 ### Added
 - Unprivileged Linux Landlock OS sandbox execution wrapper (`scripts/sandbox-run.mjs` / `npm run sandbox`) with `--no-net` TCP restriction (ABI >= 4), kernel-level `.env*` secret exclusion, and read-only `PROTECTED.txt` / `.git/hooks` enforcement.

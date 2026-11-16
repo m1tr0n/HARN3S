@@ -5,7 +5,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadProtectedPaths } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, loadProtectedPaths } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -39,9 +39,10 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
 
   let relative;
   try {
-    relative = path.relative(root, path.resolve(root, target)).split(path.sep).join("/");
+    const normTarget = String(target).replace(/\\/g, "/");
+    relative = path.relative(root, path.resolve(root, normTarget)).split(path.sep).join("/");
   } catch {
-    return { status: 0, output: {} };
+    return { status: 2, output: {}, stderr: FAIL_CLOSED_REASON };
   }
 
   if (relative.toLowerCase() === DECISIONS.toLowerCase()) return { status: 0, output: {} };
@@ -50,7 +51,7 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
   try {
     blocked = loadProtectedPaths(root).some((p) => p.toLowerCase() === relative.toLowerCase()) && !decisionsEntryAdded(root);
   } catch {
-    return { status: 0, output: {} };
+    return { status: 2, output: {}, stderr: FAIL_CLOSED_REASON };
   }
 
   if (!blocked) return { status: 0, output: {} };
@@ -71,23 +72,41 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
   return { status: 2, output: {}, stderr: reason };
 }
 
+function failClosed() {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: FAIL_CLOSED_REASON,
+    },
+  }));
+  process.stderr.write(FAIL_CLOSED_REASON);
+  process.exitCode = 2;
+}
+
 async function main() {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  let payload = {};
   try {
-    payload = raw ? JSON.parse(raw) : {};
+    if (!raw.trim()) {
+      failClosed();
+      return;
+    }
+    const payload = JSON.parse(raw);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      failClosed();
+      return;
+    }
+    const res = evaluate(payload);
+    if (res.status === 2) {
+      process.stderr.write(res.stderr ?? "Blocked by guard-docs");
+      process.exitCode = 2;
+    }
   } catch {
-    process.exit(0);
+    failClosed();
   }
-  const res = evaluate(payload);
-  if (res.status === 2) {
-    process.stderr.write(res.stderr ?? "Blocked by guard-docs");
-    process.exit(2);
-  }
-  process.exit(0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => process.exit(0));
+  main().catch(failClosed);
 }

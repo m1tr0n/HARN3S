@@ -19,11 +19,24 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SECRET_READ, extractReadCandidates, gitLine, handoff, isSecretName, reasonFor, refusalFor } from "./core.mjs";
+import {
+  FAIL_CLOSED_REASON,
+  SECRET_READ,
+  extractReadCandidates,
+  gitLine,
+  handoff,
+  isSecretName,
+  loadProtectedPaths,
+  reasonFor,
+  refusalFor,
+  sandboxRequirementFor,
+} from "./core.mjs";
 
-const deny = (why) => ({
-  hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reasonFor(why) },
+const denyRaw = (reason) => ({
+  hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
 });
+const deny = (why) => denyRaw(reasonFor(why));
+const PRE_TOOL = new Set(["guard-command", "guard-read"]);
 
 function workspaceOf(input) {
   const p = process.env.CLAUDE_PROJECT_DIR || input?.cwd;
@@ -50,12 +63,31 @@ const handoffInput = (event, input) => ({
 });
 
 export function handle(hook, input) {
+  if (PRE_TOOL.has(hook) && (!input || typeof input !== "object" || Array.isArray(input))) {
+    return denyRaw(FAIL_CLOSED_REASON);
+  }
   const ws = workspaceOf(input);
   if (projectHarness(ws)) return {};
   switch (hook) {
     case "guard-command": {
-      const why = refusalFor(input?.tool_input?.command ?? "");
-      return why ? deny(why) : {};
+      const command = String(input?.tool_input?.command ?? "");
+      const protectedPaths = ws ? loadProtectedPaths(ws) : [];
+      const why = refusalFor(command, { protectedPaths, root: ws });
+      if (why) return deny(why);
+      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && ws && existsSync(path.join(ws, "scripts", "sandbox-run.mjs"))) {
+        const req = sandboxRequirementFor(command, { root: ws, protectedPaths });
+        if (req) {
+          return {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
+              updatedInput: { ...(input?.tool_input ?? {}), command: req.wrappedCommand },
+            },
+          };
+        }
+      }
+      return {};
     }
     case "guard-read": {
       const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);
@@ -75,18 +107,40 @@ export function handle(hook, input) {
   }
 }
 
+function failClosed() {
+  process.stdout.write(JSON.stringify(denyRaw(FAIL_CLOSED_REASON)));
+  process.exitCode = 2;
+}
+
 async function main() {
+  const hook = process.argv[2] ?? "";
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  let answer;
   try {
-    answer = handle(process.argv[2] ?? "", raw ? JSON.parse(raw) : {});
+    if (PRE_TOOL.has(hook)) {
+      if (!raw.trim()) {
+        failClosed();
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        failClosed();
+        return;
+      }
+      process.stdout.write(JSON.stringify(handle(hook, parsed)));
+    } else {
+      const parsed = raw.trim() ? JSON.parse(raw) : {};
+      process.stdout.write(JSON.stringify(handle(hook, parsed)));
+    }
   } catch {
-    answer = {};
+    if (PRE_TOOL.has(hook)) failClosed();
+    else process.stdout.write("{}");
   }
-  process.stdout.write(JSON.stringify(answer));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => process.stdout.write("{}"));
+  main().catch(() => {
+    if (PRE_TOOL.has(process.argv[2] ?? "")) failClosed();
+    else process.stdout.write("{}");
+  });
 }
