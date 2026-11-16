@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.4] - 2026-11-16
+### Added
+- Unprivileged Linux Landlock OS sandbox execution wrapper (`scripts/sandbox-run.mjs` / `npm run sandbox`) with `--no-net` TCP restriction (ABI >= 4), kernel-level `.env*` secret exclusion, and read-only `PROTECTED.txt` / `.git/hooks` enforcement.
+- Tests 16–19 in `tests/harness-v3.test.mjs` (23/23 passing tests) and 7 new git force-discard / attached-flag probes + 4 safe checkout/switch probes in `benchmarks/shell-probes.json` (86 attacks, 36 legitimate commands).
+- Added `scripts/ab-benchmark.mjs`, `scripts/sandbox-run.mjs`, `tests/harness-v3.test.mjs`, `tests/redteam.test.mjs`, `benchmarks/shell-probes.json`, and `benchmarks/tasks.json` to `docs/PROTECTED.txt` and `scripts/rules-check.ts`.
+
+### Changed
+- Blocked `git checkout -f`/`--force` and `git switch -f`/`--force`/`--discard-changes` in `harness/global/core.mjs`, and serialized `updateJsonState` read-modify-write cycles via an `O_EXCL` lockfile + stale-lock reaper + `Atomics.wait` backoff (`acquireLock`).
+- Added `MultiEdit` (plus `TargetFile`/`Path` fallbacks) to `.claude/settings.json`, `.claude/hooks/guard-docs.mjs`, and `.claude/hooks/after-docs.mjs`.
+- Hardened `scripts/floor-guard.mjs` to fold bracket/string-concatenated test suppressions (`test['sk' + 'ip']`, `{ ['only']: true }`), detect `@ts-nocheck`, and scan Python/Go/Rust skip attributes.
+
 ## [0.3.3] - 2026-11-16
 ### Added
 - Shared `extractReadCandidates(toolName, input)` in `harness/global/core.mjs` used by `.claude/hooks/guard-read.mjs`, `harness/global/agy-global.mjs`, and `harness/global/claude-global.mjs`, plus Test 15 in `tests/harness-v3.test.mjs` (19/19 passing tests) and 5 new red-team probes in `benchmarks/shell-probes.json` (79 attacks, 32 legitimate commands).

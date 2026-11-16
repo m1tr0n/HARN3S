@@ -3,21 +3,13 @@
 // unless a dated entry (`## YYYY-MM-DD — ...`) exists in docs/DECISIONS.md.
 // Exports `evaluate(payload, root)` for zero-spawn in-process execution.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadProtectedPaths } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 const DECISIONS = "docs/DECISIONS.md";
-
-function protectedPaths(root) {
-  const listing = readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8");
-  return listing
-    .split(/\r?\n/)
-    .map((line) => line.replace(/#.*/, "").trim())
-    .filter(Boolean);
-}
 
 export function decisionsEntryAdded(root = DEFAULT_ROOT) {
   const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
@@ -41,7 +33,8 @@ export function decisionsEntryAdded(root = DEFAULT_ROOT) {
  * Returns `{ status: 0 | 2, output: object, stderr?: string }`.
  */
 export function evaluate(payload, root = DEFAULT_ROOT) {
-  const target = payload?.tool_input?.file_path;
+  const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
+  const target = input.file_path ?? input.TargetFile ?? input.Path ?? input.path;
   if (!target) return { status: 0, output: {} };
 
   let relative;
@@ -55,7 +48,7 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
 
   let blocked = false;
   try {
-    blocked = protectedPaths(root).some((p) => p.toLowerCase() === relative.toLowerCase()) && !decisionsEntryAdded(root);
+    blocked = loadProtectedPaths(root).some((p) => p.toLowerCase() === relative.toLowerCase()) && !decisionsEntryAdded(root);
   } catch {
     return { status: 0, output: {} };
   }

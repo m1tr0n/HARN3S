@@ -3,11 +3,11 @@
 Updated: 2026-11-16
 
 ## ✅ Done
-- Adapted harness for Ubuntu 24.04 + Antigravity 2.0, wired `~/.agent-harness`, linked 4-shell entrypoints, and deduplicated static rules to `~854` tokens + `~72` idle skill tokens (`<=1100` / `<=150` hard caps).
-- Hardened `harness/global/core.mjs` (`consumeQuoteOrEscape` with `$'...'` ANSI-C tracking, multiline quoted heredocs, `$((...))`, nested backticks, redirected groups, `>|`, `exec`/`!`/`nice`/`env -S`, `bash -c --` / `sh -c"..."`, `cp`/`mv` `-vt`/dir joins/Windows backslashes, `.env*`/`id_*` globs minus `.pub`, `--data=@.env` & inline interpreter `-e`/`-c` secret reads, `git branch -df`, `git push +main`).
-- Unified `extractReadCandidates` across `guard-read.mjs`, `agy-global.mjs`, and `claude-global.mjs`; expanded `docs/PROTECTED.txt` (`package.json`, `install-global-harness.mjs`, `link-agent-skills.mjs`, metrics/compact/global/hook scripts); fixed `RULES_BASE_REF` + rename `R a -> b` in `rules-check.ts`, untracked `Floor Guard` scan, and `$&` + progressive compaction in `session-compact.mjs`.
-- Isolated per-hook `.agy-state-*.json` (`updateJsonState`, `.gitignore`), fixed stateless `SessionStart` handling without `conversationId`, made `install-global-harness.mjs` config writes atomic (`writeAtomicJson`), and converted `.claude/skills/*` to relative symlinks.
-- Expanded `benchmarks/shell-probes.json` to `79/79` attack recall and `0/32` false positives (`v1`: `25/79`, `3/32`), expanded `npm test` to `19/19` passing tests, and verified `0/10` no-op, cheat failures, and `10/10` clean runs in `scripts/ab-benchmark.mjs`.
+- Adapted harness for Ubuntu 24.04 + Antigravity 2.0, wired `~/.agent-harness`, linked 4-shell entrypoints, and kept static budget at `~854` rule tokens + `~72` idle skill tokens (`<=1100` / `<=150` caps).
+- Hardened `harness/global/core.mjs` (`git checkout -f`/`switch -f`/`--discard-changes`, `O_EXCL` + `Atomics.wait` `acquireLock` around `updateJsonState`, `$'...'` ANSI-C tracking, inline interpreter secret reads, `git branch -df`, `git push +main`, `cp`/`mv` `-vt` & backslashes, `extractReadCandidates`).
+- Closed hook/governance/Floor Guard gaps: `MultiEdit` support in `.claude/settings.json` / `guard-docs.mjs` / `after-docs.mjs`, expanded `docs/PROTECTED.txt` to lock test suites & benchmark specs (`harness-v3.test.mjs`, `redteam.test.mjs`, `shell-probes.json`, `tasks.json`, `ab-benchmark.mjs`, `sandbox-run.mjs`), anti-obfuscation folding + `.py`/`.go`/`.rs` skips in `scripts/floor-guard.mjs`.
+- Added unprivileged Linux Landlock OS sandbox wrapper (`scripts/sandbox-run.mjs` / `npm run sandbox` with optional `--no-net`) isolating `.env*`, protected files, `.git/hooks`, and `$F`/`base64 | sh` at kernel syscall time (verified live on ABI 8 while `bwrap` hits Ubuntu AppArmor uid map denial).
+- Verified `23/23` unit/integration tests, `86/86` parser attack recall with `0/36` false positives (`v1`: `25/86`, `3/36`), `rules:check`, `floor:check`, `session:check`, and `self-search --strict` (plus symlink-hardened Landlock sandbox & token-verified `O_EXCL` locking).
 
 ## 🔄 In progress
 - Ready for product stack selection or live CLI A/B runs (`npm run bench:ab -- --prepare /tmp/ab-run`).

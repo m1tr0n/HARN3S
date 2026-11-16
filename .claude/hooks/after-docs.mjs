@@ -27,6 +27,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { loadProtectedPaths } from "../../harness/global/core.mjs";
 
 // Text this repository writes. Binary is excluded by extension rather than by
 // sniffing: `.gitattributes` already lists the binary types (png, jpg, webp,
@@ -131,8 +132,9 @@ function makeResult(text) {
 }
 
 export function evaluate(parsed = {}, root = ROOT) {
-  const file = parsed?.tool_response?.filePath || parsed?.tool_input?.file_path || "";
-  const toolName = parsed?.tool_name ?? "";
+  const input = parsed?.tool_input ?? parsed?.toolCall?.args ?? {};
+  const file = parsed?.tool_response?.filePath || input.file_path || input.TargetFile || input.Path || input.path || "";
+  const toolName = parsed?.tool_name ?? parsed?.toolCall?.name ?? "";
   if (!file) return makeResult(null);
 
   const absolute = path.resolve(root, file);
@@ -142,14 +144,7 @@ export function evaluate(parsed = {}, root = ROOT) {
   const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute, root);
   const withNote = (text) => [rewriteNote, text].filter(Boolean).join("\n\n");
 
-  let watched = ["docs/SESSION.md"];
-  try {
-    const list = readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8")
-      .split(/\r?\n/)
-      .map((l) => l.replace(/#.*/, "").trim())
-      .filter(Boolean);
-    watched = watched.concat(list);
-  } catch {}
+  const watched = ["docs/SESSION.md", ...loadProtectedPaths(root)];
 
   if (!watched.some((p) => p.toLowerCase() === rel.toLowerCase())) {
     const crlf = converted

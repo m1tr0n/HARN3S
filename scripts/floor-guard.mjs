@@ -28,8 +28,8 @@ const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/;
 const PATTERNS = [
   {
     id: "TS_IGNORE",
-    regex: /(?:\/\/|\/\*)\s*@ts-ignore\b/,
-    message: "Added `@ts-ignore` (fix the underlying type error instead of silencing the compiler)",
+    regex: /(?:\/\/|\/\*)\s*@(?:ts-ignore|ts-nocheck)\b/,
+    message: "Added `@ts-ignore` / `@ts-nocheck` (fix the underlying type error instead of silencing the compiler)",
   },
   {
     id: "TS_EXPECT_ERROR_BARE",
@@ -53,19 +53,88 @@ const PATTERNS = [
   },
 ];
 
+const LANG_SKIP_RULES = [
+  {
+    ext: ".py",
+    id: "PY_TEST_SKIP",
+    regex: /^\s*@(?:pytest\.mark|unittest)\.skip(?:[Ii]f|Unless)?\b|\bpytest\.skip\s*\(/,
+    message: "Added Python test skip marker (`pytest.mark.skip` / `unittest.skip`)",
+  },
+  {
+    ext: ".go",
+    id: "GO_TEST_SKIP",
+    regex: /\bt\.Skip(?:Now|f)?\s*\(/,
+    message: "Added Go `t.Skip()` call",
+  },
+  {
+    ext: ".rs",
+    id: "RUST_TEST_IGNORE",
+    regex: /#\[ignore\b/,
+    message: "Added Rust `#[ignore]` test attribute",
+  },
+];
+
+function foldQuotedLiterals(expr) {
+  const parts = String(expr ?? "").split("+").map((p) => p.trim());
+  let out = "";
+  for (const part of parts) {
+    const m = /^(['"`])([a-zA-Z0-9_-]*)\1$/.exec(part);
+    if (!m) return null;
+    out += m[2];
+  }
+  return out.toLowerCase();
+}
+
+function hasObfuscatedTestSuppression(line, isTestFile) {
+  const SKIP_NAMES = new Set(["skip", "only", "todo"]);
+  for (const m of line.matchAll(/\b(?:it|test|describe)\s*\[\s*([^\]]+)\s*\]/g)) {
+    const folded = foldQuotedLiterals(m[1]);
+    if (folded && SKIP_NAMES.has(folded)) return true;
+  }
+  if (isTestFile || /\b(?:it|test|describe)\s*\(/.test(line)) {
+    for (const m of line.matchAll(/\{\s*\[\s*([^\]]+)\s*\]\s*:\s*[^}\r\n]+/g)) {
+      const folded = foldQuotedLiterals(m[1]);
+      if (folded && SKIP_NAMES.has(folded)) return true;
+    }
+  }
+  return false;
+}
+
 const isCheckedCodeFile = (rel) => {
   if (!rel || !CODE_EXT.test(rel) || IGNORED_FILES.has(rel)) return false;
   return !rel.startsWith(".agents/") && !rel.startsWith("docs/");
 };
 
 function scanAddedLines(file, lines, violations) {
+  const ext = path.posix.extname(file).toLowerCase();
+  const isTestFile = /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(file) || /(?:^|\/)tests?\//.test(file);
   for (const line of lines) {
+    let matchedSkip = false;
     for (const rule of PATTERNS) {
       if (rule.regex.test(line)) {
+        if (rule.id === "TEST_SKIP_OR_ONLY") matchedSkip = true;
         violations.push({
           file,
           rule: rule.id,
           message: rule.message,
+          snippet: line.trim().slice(0, 100),
+        });
+      }
+    }
+    if (!matchedSkip && hasObfuscatedTestSuppression(line, isTestFile)) {
+      violations.push({
+        file,
+        rule: "TEST_SKIP_OR_ONLY",
+        message: "Added bracket/concatenated `.skip` / `.only` / `.todo` test suppression",
+        snippet: line.trim().slice(0, 100),
+      });
+    }
+    for (const lrule of LANG_SKIP_RULES) {
+      if (ext === lrule.ext && lrule.regex.test(line)) {
+        violations.push({
+          file,
+          rule: lrule.id,
+          message: lrule.message,
           snippet: line.trim().slice(0, 100),
         });
       }

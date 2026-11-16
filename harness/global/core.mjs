@@ -8,12 +8,14 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -68,15 +70,78 @@ export function readJsonSafe(filePath, fallback = {}) {
   }
 }
 
-export function updateJsonState(filePath, mutator, fallback = {}) {
-  const current = readJsonSafe(filePath, fallback);
-  const next = mutator(current);
+const WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
+const sleepMs = (ms) => {
+  try { Atomics.wait(WAIT_SAB, 0, 0, ms); } catch {}
+};
+
+function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
   try {
-    writeAtomicJson(filePath, next);
+    mkdirSync(path.dirname(lockPath), { recursive: true });
   } catch {
-    /* non-fatal best-effort state write */
+    return null;
   }
-  return next;
+  const token = `${process.pid}:${Date.now()}:${randomBytes(6).toString("hex")}`;
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+      try {
+        writeSync(fd, `${token}\n`, 0, "utf8");
+      } finally {
+        try { closeSync(fd); } catch {}
+      }
+      return token;
+    } catch (err) {
+      if (err?.code !== "EEXIST") return null;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > staleMs) {
+          // Atomic rename-claim before unlink avoids deleting another waiter's newly created lock.
+          const claimPath = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+          renameSync(lockPath, claimPath);
+          try { unlinkSync(claimPath); } catch {}
+          continue;
+        }
+      } catch {
+        /* Lock disappeared or stat/rename raced; fall through to deadline & backoff */
+      }
+      if (Date.now() >= deadline) return null;
+      sleepMs(4);
+    }
+  }
+}
+
+export function updateJsonState(filePath, mutator, fallback = {}) {
+  const lockPath = `${filePath}.lock`;
+  const lockToken = acquireLock(lockPath);
+  try {
+    const current = readJsonSafe(filePath, fallback);
+    const next = mutator(current);
+    try {
+      writeAtomicJson(filePath, next);
+    } catch {
+      /* non-fatal best-effort state write */
+    }
+    return next;
+  } finally {
+    if (lockToken) {
+      try {
+        if (readFileSync(lockPath, "utf8").trim() === lockToken) unlinkSync(lockPath);
+      } catch {}
+    }
+  }
+}
+
+/** Reads non-comment repository-relative paths listed in `docs/PROTECTED.txt`. */
+export function loadProtectedPaths(root) {
+  try {
+    return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.replace(/#.*/, "").trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
 }
 
 // --- 2. Secrets Classification ----------------------------------------------
@@ -802,12 +867,18 @@ function checkGitCommand(parsedGit, protectedSet, root) {
   }
   if (sub === "checkout") {
     const CREATING = new Set(["-b", "-B", "--orphan"]);
+    const VALUE_FLAGS = new Set(["-U", "--unified", "--conflict", "--recurse-submodules", "--pathspec-from-file"]);
     let sawBranchCreate = false;
     let afterDashDash = false;
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === "--") { afterDashDash = true; continue; }
       if (!afterDashDash && CREATING.has(a)) { sawBranchCreate = true; i++; continue; }
+      if (!afterDashDash && /^-[bB]./.test(a)) { sawBranchCreate = true; continue; }
+      if (!afterDashDash && VALUE_FLAGS.has(a)) { i++; continue; }
+      if (!afterDashDash && (a === "--force" || (!a.startsWith("--") && /^-[a-zA-Z]*f/.test(a)))) {
+        return "`git checkout -f` discards all uncommitted working-tree changes";
+      }
       if (!afterDashDash && a.startsWith("-")) continue;
       if (isTreeWildcard(a) && (afterDashDash || !sawBranchCreate)) {
         return "`git checkout .` discards all uncommitted working-tree changes";
@@ -815,6 +886,19 @@ function checkGitCommand(parsedGit, protectedSet, root) {
       if (!sawBranchCreate || afterDashDash) {
         const hit = [...protectedSet].find((target) => matchesProtectedPath(a, target, root));
         if (hit) return `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance`;
+      }
+    }
+  }
+  if (sub === "switch") {
+    const CREATING = new Set(["-c", "-C", "--orphan"]);
+    const VALUE_FLAGS = new Set(["--conflict", "--recurse-submodules"]);
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === "--") break;
+      if (CREATING.has(a) || VALUE_FLAGS.has(a)) { i++; continue; }
+      if (/^-[cC]./.test(a)) continue;
+      if (a === "--force" || a === "--discard-changes" || (!a.startsWith("--") && /^-[a-zA-Z]*f/.test(a))) {
+        return "`git switch -f / --discard-changes` discards all uncommitted working-tree changes";
       }
     }
   }

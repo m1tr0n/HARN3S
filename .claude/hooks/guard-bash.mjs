@@ -2,24 +2,12 @@
 // PreToolUse guard for Bash. Delegates to the unified recursive shell analyzer in
 // `harness/global/core.mjs` and exports `evaluate(payload, root)` for zero-spawn
 // in-process invocation by `agy-adapter.mjs`.
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { reasonFor, refusalFor } from "../../harness/global/core.mjs";
+import { loadProtectedPaths, reasonFor, refusalFor } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
-
-function loadProtectedPaths(root) {
-  try {
-    return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8")
-      .split(/\r?\n/)
-      .map((line) => line.replace(/#.*/, "").trim())
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
 
 /**
  * Pure synchronous evaluator for both in-process adapter dispatch and CLI execution.

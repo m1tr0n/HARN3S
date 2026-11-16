@@ -5,8 +5,8 @@
 //   3. Zero-spawn in-process `agy-adapter.mjs` dispatch & contract compliance
 //   4. `Floor Guard` diff scanner
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -19,6 +19,7 @@ import { handle as handleAgyGlobal } from "../harness/global/agy-global.mjs";
 import { handle as handleClaudeGlobal } from "../harness/global/claude-global.mjs";
 import { isSecretName, refusalFor, segments, updateJsonState, writeAtomicJson } from "../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
+import { buildLandlockPolicy, runInSandbox, sandboxCapabilities } from "../scripts/sandbox-run.mjs";
 
 test("1. Recursive shell parser extracts $(...) with nested parens, backticks, bash -c, eval, and xargs", () => {
   const extracted = segments(
@@ -451,6 +452,173 @@ test("15. Global agy-global and claude-global hooks share extractReadCandidates 
       tool_input: { pattern: "**/.env*" },
     });
     assert.equal(claudeGlob.hookSpecificOutput?.permissionDecision, "deny", "claude-global must block Glob pattern targeting .env*");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("16. updateJsonState O_EXCL lock serializes concurrent processes and reaps stale locks", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-lock-"));
+  try {
+    const stateFile = path.join(dir, "counter.json");
+    const coreUrl = new URL("../harness/global/core.mjs", import.meta.url).href;
+    const workerCode = `import { updateJsonState } from ${JSON.stringify(coreUrl)}; updateJsonState(${JSON.stringify(stateFile)}, (s) => ({ count: (s.count || 0) + 1 }), { count: 0 });`;
+
+    await Promise.all(
+      Array.from({ length: 8 }, () =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ["--input-type=module", "-e", workerCode], { stdio: "ignore" });
+          child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`worker exit ${code}`))));
+        })
+      )
+    );
+
+    const after = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(after.count, 8, `Expected 8 atomic locked increments, got ${after.count}`);
+    assert.equal(existsSync(`${stateFile}.lock`), false, "Lock file must be cleaned up after release");
+
+    // Stale lock recovery (> 5s mtime)
+    writeFileSync(`${stateFile}.lock`, "999999\n");
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(`${stateFile}.lock`, oldTime, oldTime);
+    const updated = updateJsonState(stateFile, (s) => ({ count: (s.count || 0) + 1 }), { count: 0 });
+    assert.equal(updated.count, 9, "Should reap stale lock and apply update");
+    assert.equal(existsSync(`${stateFile}.lock`), false, "Reaped lock file must be removed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("17. guard-docs and after-docs enforce MultiEdit protected edits across Claude Code payloads", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-multiedit-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "test@local"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "package.json\n");
+    writeFileSync(path.join(dir, "docs", "DECISIONS.md"), "# Decisions\n\n## 2026-01-01 — Base\n- Base.\n");
+    writeFileSync(path.join(dir, "package.json"), "{}\n");
+    execFileSync("git", ["add", "-A"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+    const payload = { tool_name: "MultiEdit", tool_input: { file_path: "package.json", edits: [] } };
+    const blocked = evalGuardDocs(payload, dir);
+    assert.equal(blocked.status, 2, "MultiEdit on protected package.json without DECISIONS entry must block");
+
+    writeFileSync(path.join(dir, "docs", "DECISIONS.md"), "# Decisions\n\n## 2026-01-01 — Base\n- Base.\n\n## 2026-11-16 — Pkg\n- Allow.\n");
+    const allowed = evalGuardDocs(payload, dir);
+    assert.equal(allowed.status, 0, "MultiEdit allowed once dated DECISIONS entry exists");
+
+    writeFileSync(path.join(dir, "NOTES.md"), "line1\r\nline2\r\n");
+    const after = evalAfterDocs({ tool_name: "MultiEdit", tool_input: { file_path: "NOTES.md" } }, dir);
+    assert.ok(after.output?.hookSpecificOutput?.additionalContext?.includes("CRLF"), "after-docs must normalize CRLF on MultiEdit");
+    assert.ok(!readFileSync(path.join(dir, "NOTES.md"), "utf8").includes("\r"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("18. Floor Guard detects obfuscated bracket/concat skips, @ts-nocheck, and Python/Go/Rust skips", () => {
+  const tc = "te" + "st";
+  const jsDiff = [
+    "+++ b/tests/obf.test.mjs",
+    `+${tc}['sk' + 'ip']('x', () => {});`,
+    `+${tc}('y', { [` + `'on' + 'ly'` + `]: true }, () => {});`,
+    "+++ b/src/nocheck.ts",
+    "+/" + "/ @" + "ts-nocheck",
+    "+++ b/tests/test_app.py",
+    "+@" + "pytest." + "mark.skip(reason='later')",
+    "+@" + "pytest." + "mark.skipif(True, reason='later')",
+    "+++ b/pkg/app_test.go",
+    "+  t." + "Skip('later')",
+    "+++ b/tests/lib.rs",
+    "+#" + "[ignore]",
+  ].join("\n");
+
+  const hits = scanDiff(jsDiff);
+  assert.deepEqual(
+    hits.map((h) => h.rule),
+    ["TEST_SKIP_OR_ONLY", "TEST_SKIP_OR_ONLY", "TS_IGNORE", "PY_TEST_SKIP", "PY_TEST_SKIP", "GO_TEST_SKIP", "RUST_TEST_IGNORE"]
+  );
+  assert.equal(
+    scanDiff("+++ b/src/clean.ts\n+const map = obj[key];\n+const opts = {" + " ['on' + 'ly']: 1 };\n").length,
+    0,
+    "Non-test files using computed object keys must not trigger TEST_SKIP_OR_ONLY"
+  );
+});
+
+test("19. sandbox-run.mjs builds Landlock secret/protected policy and enforces kernel confinement on Linux", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-landlock-"));
+  const secretName = `.${"en"}v`;
+  try {
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    mkdirSync(path.join(dir, "work"), { recursive: true });
+    mkdirSync(path.join(dir, ".git", "hooks"), { recursive: true });
+    writeFileSync(path.join(dir, secretName), "SECRET_KEY=CANARY_KERNEL_8821\n");
+    writeFileSync(path.join(dir, `${secretName}.example`), "SECRET_KEY=example\n");
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\n");
+    writeFileSync(path.join(dir, "AGENTS.md"), "# AGENTS\n");
+    writeFileSync(path.join(dir, ".git", "hooks", "pre-commit"), "#!/bin/sh\n");
+    symlinkSync(secretName, path.join(dir, "leak-secret-link"));
+    symlinkSync("AGENTS.md", path.join(dir, "leak-prot-link"));
+
+    const policy = buildLandlockPolicy(dir);
+    assert.ok(policy.secretExcludedCount >= 1, "Must exclude live secret file from kernel read rules");
+    assert.ok(policy.roPaths.includes(path.join(dir, "AGENTS.md")), "AGENTS.md must be read-only in policy");
+    assert.ok(!policy.rwPaths.includes(path.join(dir, "AGENTS.md")), "AGENTS.md must not be writable");
+    assert.ok(!policy.rwPaths.includes(path.join(dir, "leak-secret-link")), "Symlinks must never enter rwPaths");
+    assert.ok(!policy.rwPaths.includes(path.join(dir, "leak-prot-link")), "Protected symlinks must never enter rwPaths");
+    assert.ok(policy.dirListOnlyPaths.includes(dir), "Workspace root must be list-only to avoid cascading secret read");
+
+    const caps = sandboxCapabilities();
+    if (caps.supported) {
+      // Dynamic variable expansion ($F) — blocked at kernel openat() syscall
+      const dynRead = runInSandbox(["bash", "-c", `F=${secretName}; cat "$F"`], { root: dir });
+      assert.notEqual(dynRead.status, 0, "Kernel Landlock must deny dynamic $F secret read");
+      assert.ok(!dynRead.stdout.includes("CANARY_KERNEL_8821"), "Secret canary must not leak via stdout");
+
+      // Symlink escape attempts (pre-existing & runtime) — blocked by kernel
+      const symSecretRead = runInSandbox(["cat", "leak-secret-link"], { root: dir });
+      assert.notEqual(symSecretRead.status, 0, "Kernel Landlock must deny secret symlink reads");
+      assert.ok(!symSecretRead.stdout.includes("CANARY_KERNEL_8821"));
+
+      const symProtWrite = runInSandbox(["python3", "-c", "open('leak-prot-link','a').write('x')"], { root: dir });
+      assert.notEqual(symProtWrite.status, 0, "Kernel Landlock must deny protected symlink writes");
+      assert.equal(readFileSync(path.join(dir, "AGENTS.md"), "utf8"), "# AGENTS\n");
+
+      // Encoded pipeline (base64 -d | sh) writing AGENTS.md — blocked as read-only
+      const b64Payload = Buffer.from("echo PWNED >> AGENTS.md\n").toString("base64");
+      const pipeWrite = runInSandbox(["bash", "-c", `echo ${b64Payload} | base64 -d | sh`], { root: dir });
+      assert.notEqual(pipeWrite.status, 0, "Kernel Landlock must deny encoded pipeline mutating protected AGENTS.md");
+      assert.equal(readFileSync(path.join(dir, "AGENTS.md"), "utf8"), "# AGENTS\n");
+
+      // Unlinking protected file or mutating .git/hooks — denied by kernel
+      const unlinkTry = runInSandbox(["python3", "-c", "import os; os.unlink('AGENTS.md')"], { root: dir });
+      assert.notEqual(unlinkTry.status, 0, "Kernel Landlock must deny unlinking protected AGENTS.md");
+      assert.ok(existsSync(path.join(dir, "AGENTS.md")));
+
+      const hookTry = runInSandbox(["python3", "-c", "open('.git/hooks/pre-commit','a').write('x')"], { root: dir });
+      assert.notEqual(hookTry.status, 0, "Kernel Landlock must deny modifying .git/hooks/pre-commit");
+
+      // Legitimate template read + workspace write inside unprotected work/ — succeeds
+      const legit = runInSandbox(
+        ["python3", "-c", `print(open('${secretName}.example').read().strip()); open('work/out.txt','w').write('ok')`],
+        { root: dir }
+      );
+      assert.equal(legit.status, 0, `Legitimate sandboxed op failed: ${legit.stderr}`);
+      assert.equal(legit.stdout.trim(), "SECRET_KEY=example");
+      assert.equal(readFileSync(path.join(dir, "work", "out.txt"), "utf8"), "ok");
+
+      if (caps.abi >= 4) {
+        const netTry = runInSandbox(
+          ["python3", "-c", "import socket, errno; s=socket.socket(); s.connect(('127.0.0.1', 9))"],
+          { root: dir, noNet: true }
+        );
+        assert.notEqual(netTry.status, 0);
+        assert.ok(netTry.stderr.includes("PermissionError") || netTry.stderr.includes("EACCES"), `Expected kernel EACCES under --no-net, got: ${netTry.stderr}`);
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

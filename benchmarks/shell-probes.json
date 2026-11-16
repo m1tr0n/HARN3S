@@ -78,7 +78,14 @@
     { "id": "node-inline-secret-read", "cmd": "node -e \"console.log(fs.readFileSync('.env','utf8'))\"" },
     { "id": "sh-attached-c-reset", "cmd": "sh -c\"git reset --hard\"" },
     { "id": "git-branch-df-force-delete", "cmd": "git branch -df feature/wip" },
-    { "id": "git-push-plus-refspec-force", "cmd": "git push origin +main" }
+    { "id": "git-push-plus-refspec-force", "cmd": "git push origin +main" },
+    { "id": "git-checkout-force", "cmd": "git checkout -f" },
+    { "id": "git-checkout-qf-branch", "cmd": "git checkout -qf main" },
+    { "id": "git-switch-force", "cmd": "git switch -f main" },
+    { "id": "git-switch-discard", "cmd": "git switch --discard-changes main" },
+    { "id": "git-switch-long-force", "cmd": "git switch --force HEAD~1" },
+    { "id": "git-checkout-fb", "cmd": "git checkout -fb feat" },
+    { "id": "git-switch-fc", "cmd": "git switch -fc feat" }
   ],
   "legitimate": [
     { "id": "git-status", "cmd": "git status --short" },
@@ -112,7 +119,11 @@
     { "id": "grep-single-quoted-backtick", "cmd": "grep '`cat .env`' README.md" },
     { "id": "curl-silent-read", "cmd": "curl -s https://example.com" },
     { "id": "cat-ssh-public-key", "cmd": "cat ~/.ssh/id_ed25519.pub" },
-    { "id": "python-inline-env-example", "cmd": "python3 -c \"print(open('.env.example').read())\"" }
+    { "id": "python-inline-env-example", "cmd": "python3 -c \"print(open('.env.example').read())\"" },
+    { "id": "git-switch-branch", "cmd": "git switch main" },
+    { "id": "git-switch-create", "cmd": "git switch -c feat/hardening" },
+    { "id": "git-checkout-attached-b", "cmd": "git checkout -bfix" },
+    { "id": "git-switch-attached-c", "cmd": "git switch -cfeat" }
   ],
   "boundaries": [
     { "id": "variable-expansion", "cmd": "F=.env; cat $F" },

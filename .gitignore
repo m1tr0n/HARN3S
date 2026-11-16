@@ -5,6 +5,7 @@ node_modules/
 .stop-state.json
 .agy-state.json
 .agy-state-*.json
+.agy-state-*.json.lock
 .handoff.json
 .observations/
 dist/
