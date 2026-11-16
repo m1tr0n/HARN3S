@@ -48,13 +48,13 @@ test("RedTeam C: static parser documents its 3 dynamic runtime boundaries transp
       null,
       `Expected ${tc.id} to be a documented OS-sandbox boundary, not statically misclassified`
     );
+    const sandboxReq = sandboxRequirementFor(tc.cmd, { root: ROOT });
+    assert.ok(sandboxReq, `Expected sandboxRequirementFor(${JSON.stringify(tc.cmd)}) to return non-null`);
+    assert.ok(
+      sandboxReq.wrappedCommand.includes("scripts/sandbox-run.mjs"),
+      `Expected wrappedCommand for ${tc.id} to route through scripts/sandbox-run.mjs, got: ${sandboxReq.wrappedCommand}`
+    );
   }
-  const sandboxReq = sandboxRequirementFor("python3 tools/x.py", GUARD_OPTS);
-  assert.ok(sandboxReq, "Expected sandboxRequirementFor('python3 tools/x.py') to return non-null");
-  assert.ok(
-    sandboxReq.wrappedCommand.includes("scripts/sandbox-run.mjs"),
-    `Expected wrappedCommand to route through scripts/sandbox-run.mjs, got: ${sandboxReq.wrappedCommand}`
-  );
 });
 
 test("Budget Gate: repo satisfies static budget and over-budget fixture fails non-vacuously", () => {
@@ -148,10 +148,34 @@ test("Monotonic Floor: rules-check allows adding probes/tests without DECISIONS.
 
     // 4. Shrinking test() count in committed test file without DECISIONS.md fails
     git(["checkout", "--", "benchmarks/shell-probes.json"]);
+    const committedRedteam = readFileSync(path.join(tmp, "tests", "redteam.test.mjs"), "utf8");
     writeFileSync(path.join(tmp, "tests", "redteam.test.mjs"), "import test from 'node:test';\ntest('reduced', () => {});\n");
     assert.throws(
       () => execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" }),
       "Expected shrinking committed test() count without DECISIONS.md to fail"
+    );
+
+    // 5. Hollowing out an assert.equal(...) call (keeping test() count & titles unchanged) without DECISIONS.md fails
+    writeFileSync(
+      path.join(tmp, "tests", "redteam.test.mjs"),
+      committedRedteam.replace("assert.equal(STATIC_PARSER_BOUNDARIES.length, 3);", "// hollowed assertion")
+    );
+    assert.throws(
+      () => execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" }),
+      "Expected hollowing out an assert.equal() call without DECISIONS.md to fail"
+    );
+
+    // 6. Renaming a committed test title (keeping test() & assert counts unchanged) without DECISIONS.md fails
+    writeFileSync(
+      path.join(tmp, "tests", "redteam.test.mjs"),
+      committedRedteam.replace(
+        "RedTeam C: static parser documents its 3 dynamic runtime boundaries transparently",
+        "RedTeam C: renamed title"
+      )
+    );
+    assert.throws(
+      () => execFileSync(process.execPath, [path.join(tmp, "scripts", "rules-check.ts")], { cwd: tmp, stdio: "pipe" }),
+      "Expected renaming a committed test title without DECISIONS.md to fail"
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });

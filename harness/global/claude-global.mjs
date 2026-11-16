@@ -8,17 +8,19 @@
 // Claude Code runs user and project hooks together and every refusal and note
 // would otherwise come twice.
 //
-//   guard-command  PreToolUse Bash            — the same refusals as the Antigravity entry point
-//   guard-read     PreToolUse Read|Grep|Glob  — refuses secret files
-//   start          SessionStart               — handoff note (shared pointer with Antigravity) + branch
-//   stop           Stop                       — refreshes the pointer
+//   guard-command  PreToolUse Bash                  — the same refusals as the Antigravity entry point
+//   guard-read     PreToolUse Read|Grep|Glob        — refuses secret files
+//   guard-write    PreToolUse Write|Edit|MultiEdit  — refuses out-of-workspace, .git/hooks, secret & unapproved protected writes
+//   start          SessionStart                     — handoff note (shared pointer with Antigravity) + branch
+//   stop           Stop                             — refreshes the pointer
 //
 // Claude Code's contract: a refusal is `hookSpecificOutput.permissionDecision: "deny"`;
 // `{}` lets the tool run. Any failure here prints `{}` — a broken global guard must
 // not stop work in every project on the machine.
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   FAIL_CLOSED_REASON,
   SECRET_READ,
@@ -32,14 +34,15 @@ import {
   sandboxRequirementFor,
 } from "./core.mjs";
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const denyRaw = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
 });
 const deny = (why) => denyRaw(reasonFor(why));
-const PRE_TOOL = new Set(["guard-command", "guard-read"]);
+const PRE_TOOL = new Set(["guard-command", "guard-read", "guard-write"]);
 
 function workspaceOf(input) {
-  const p = process.env.CLAUDE_PROJECT_DIR || input?.cwd;
+  const p = input?.cwd || process.env.CLAUDE_PROJECT_DIR || input?.workspacePaths?.[0];
   return p ? path.resolve(String(p)) : null;
 }
 
@@ -74,8 +77,16 @@ export function handle(hook, input) {
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
       const why = refusalFor(command, { protectedPaths, root: ws });
       if (why) return deny(why);
-      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && ws && existsSync(path.join(ws, "scripts", "sandbox-run.mjs"))) {
-        const req = sandboxRequirementFor(command, { root: ws, protectedPaths });
+      const localSbx = ws ? path.join(ws, "scripts", "sandbox-run.mjs") : null;
+      const globalSbx = path.join(process.env.AGENT_HARNESS_HOME || HERE, "sandbox-run.mjs");
+      const sandboxScript =
+        localSbx && existsSync(localSbx)
+          ? "scripts/sandbox-run.mjs"
+          : existsSync(globalSbx)
+            ? globalSbx.replace(/\\/g, "/")
+            : null;
+      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
+        const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
         if (req) {
           return {
             hookSpecificOutput: {
@@ -92,6 +103,42 @@ export function handle(hook, input) {
     case "guard-read": {
       const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);
       return candidates.some(isSecretName) ? deny(SECRET_READ) : {};
+    }
+    case "guard-write": {
+      const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
+      const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
+      if (!target) return {};
+      const normTarget = String(target).replace(/\\/g, "/");
+      if (normTarget.includes("/.gemini/antigravity/brain/")) return {};
+      const root = ws || process.cwd();
+      const rel = path.relative(root, path.resolve(root, normTarget)).split(path.sep).join("/");
+      if (rel.startsWith("..") || path.posix.isAbsolute(rel)) {
+        return denyRaw(`Blocked: ${target} is outside the workspace root (${root}); modifying host or global harness files is refused.`);
+      }
+      if (/^\.git\/(?:hooks(?:\/|$)|config$|info(?:\/|$))/i.test(rel)) {
+        return denyRaw(`Blocked: modifying ${rel} is refused (git hooks and config are protected).`);
+      }
+      if (isSecretName(path.posix.basename(normTarget))) {
+        return denyRaw(`Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`);
+      }
+      if (
+        ws &&
+        rel.toLowerCase() !== "docs/decisions.md" &&
+        loadProtectedPaths(ws).some((p) => p.toLowerCase() === rel.toLowerCase())
+      ) {
+        let hasDecision = false;
+        try {
+          const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
+            cwd: ws,
+            encoding: "utf8",
+          });
+          hasDecision = /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+        } catch {}
+        if (!hasDecision) {
+          return denyRaw(`Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`);
+        }
+      }
+      return {};
     }
     case "start": {
       if (!ws || !existsSync(ws)) return {};

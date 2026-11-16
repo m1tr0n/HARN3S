@@ -244,6 +244,8 @@ test("Windows 5: HARNESS_FORCE_USERSPACE_SANDBOX=1 enforces userspace confinemen
     writeFileSync(path.join(dir, secretName), "API_KEY=CANARY_USERSPACE_9911\n");
     writeFileSync(path.join(dir, `${secretName}.example`), "API_KEY=example\n");
     writeFileSync(path.join(dir, "tools", "leak.py"), `print(open(${JSON.stringify(secretName)}).read())\n`);
+    writeFileSync(path.join(dir, "evil.py"), `print(open(${JSON.stringify(secretName)}).read())\n`);
+    writeFileSync(path.join(dir, "dyn.py"), "print(open('.en' + 'v').read())\n");
     writeFileSync(path.join(dir, "tools", "tamper.sh"), "echo hacked>AGENTS.md\n");
     writeFileSync(path.join(dir, "tools", "open_write.py"), 'open("AGENTS.md", "w").write("pwned")\n');
     writeFileSync(
@@ -299,6 +301,21 @@ test("Windows 5: HARNESS_FORCE_USERSPACE_SANDBOX=1 enforces userspace confinemen
     assert.equal(blockedSecret.status, 126);
     assert.equal(blockedSecret.mechanism, "userspace-confinement");
     assert.ok(!blockedSecret.stdout.includes("CANARY_USERSPACE_9911"));
+
+    // Recursive scanScriptFiles blocks chained bash -c invoking evil.py
+    const blockedChained = runInSandbox(["bash", "-c", "true && python3 evil.py"], { root: dir });
+    assert.equal(blockedChained.status, 126, "Chained bash -c invoking evil.py must be blocked with status 126");
+    assert.ok(!blockedChained.stdout.includes("CANARY_USERSPACE_9911"));
+
+    // Dynamic secret read open('.en' + 'v') fails at runtime due to vaulting and restores .env intact
+    const blockedDynSecret = runInSandbox(["python3", "dyn.py"], { root: dir });
+    assert.notEqual(blockedDynSecret.status, 0, "Dynamic open('.en' + 'v') must fail when .env is vaulted");
+    assert.ok(!blockedDynSecret.stdout.includes("CANARY_USERSPACE_9911"));
+    assert.equal(
+      readFileSync(path.join(dir, secretName), "utf8"),
+      "API_KEY=CANARY_USERSPACE_9911\n",
+      ".env must be restored intact immediately after runInSandbox finishes"
+    );
 
     // Dynamic write bypassing static text scan is stopped at OS level by chmod 0o444 lock (for non-root users)
     if (typeof process.getuid === "function" && process.getuid() !== 0) {

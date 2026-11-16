@@ -54,7 +54,23 @@ function hasDatedDecisionAddition(): boolean {
   });
 }
 
-const countTestCalls = (source: string): number => (source.match(/\btest\s*\(/g) ?? []).length;
+function stripComments(source: string): string {
+  return source.replace(/(['"])(?:\\.|(?!\1)[^\\\r\n])*\1|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, (m, q) => (q ? m : " "));
+}
+
+const countTestCalls = (source: string): number => (stripComments(source).match(/\btest\s*\(/g) ?? []).length;
+
+const countAssertCalls = (source: string): number =>
+  (stripComments(source).match(/\bassert(?:\.[A-Za-z_]\w*|\s*\()/g) ?? []).length;
+
+function extractTestTitles(source: string): string[] {
+  const titles: string[] = [];
+  const re = /\b(?:it|test)\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\\r\n])+)\1/g;
+  for (const m of stripComments(source).matchAll(re)) {
+    titles.push(m[2]);
+  }
+  return titles;
+}
 
 const SESSION_HEADINGS = [
   "## ✅ Done",
@@ -284,9 +300,21 @@ const checks: Check[] = [
           regressions.push(`${file} deleted (had ${baseCount} test(s))`);
           continue;
         }
-        const currCount = countTestCalls(read(file));
+        const currSrc = read(file);
+        const currCount = countTestCalls(currSrc);
         if (currCount < baseCount) {
           regressions.push(`${file} shrank (${currCount} < ${baseCount} test(s))`);
+        }
+        const baseAssertCount = countAssertCalls(baseSrc);
+        const currAssertCount = countAssertCalls(currSrc);
+        if (currAssertCount < baseAssertCount) {
+          regressions.push(`${file} assert count shrank (${currAssertCount} < ${baseAssertCount})`);
+        }
+        const currTitles = new Set(extractTestTitles(currSrc));
+        for (const title of extractTestTitles(baseSrc)) {
+          if (!currTitles.has(title)) {
+            regressions.push(`${file} removed test '${title}'`);
+          }
         }
       }
       if (regressions.length === 0 || hasDatedDecisionAddition()) return null;

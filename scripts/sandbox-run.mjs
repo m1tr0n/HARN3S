@@ -2,17 +2,21 @@
 // Cross-platform OS Sandbox Execution Wrapper:
 //   - Linux: Kernel Landlock ABI >= 1 (unprivileged), excluding secrets & locking protected files.
 //   - Windows / macOS / forced fallback: `userspace-confinement` (script static scan,
-//     env scrubbing, per-run isolated TMPDIR, and chmod 0o444 + SHA-256 protected lock).
+//     env scrubbing, per-run isolated TMPDIR, secret vaulting, and chmod 0o444 + SHA-256 protected lock).
 //
 // Usage:
 //   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { isSecretName, loadProtectedPaths, refusalFor } from "../harness/global/core.mjs";
+
+const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
+  ? new URL("./core.mjs", import.meta.url)
+  : new URL("../harness/global/core.mjs", import.meta.url);
+const { findExternalScriptArg, isSecretName, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs } = await import(CORE_URL);
 
 const SYSTEM_RO_PATHS = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/snap", "/proc", "/sys", "/dev"];
 
@@ -366,16 +370,85 @@ export function scrubSandboxEnv(env = process.env, tmpDir = null) {
   return clean;
 }
 
+function moveFileSync(src, dst) {
+  try {
+    renameSync(src, dst);
+  } catch (err) {
+    if (err?.code !== "EXDEV") throw err;
+    writeFileSync(dst, readFileSync(src));
+    rmSync(src, { force: true });
+  }
+}
+
+function collectSecretFiles(wsRoot, vaultDir) {
+  const secrets = [];
+  const stack = [wsRoot];
+  while (stack.length > 0) {
+    const curDir = stack.pop();
+    let entries = [];
+    try {
+      entries = readdirSync(curDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const abs = path.join(curDir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        stack.push(abs);
+      } else if (entry.isFile() && isSecretName(entry.name)) {
+        try {
+          const st = lstatSync(abs);
+          const rel = path.relative(wsRoot, abs).split(path.sep).join("/");
+          secrets.push({
+            abs,
+            rel,
+            vaultPath: path.join(vaultDir, `secret-${secrets.length}`),
+            mode: st.mode & 0o777,
+            sha256: sha256File(abs),
+          });
+        } catch {}
+      }
+    }
+  }
+  return secrets;
+}
+
 /**
- * Locks existing protected files (`docs/PROTECTED.txt` + `.githooks/*` + `.git/hooks/*`)
- * to `0o444` during `fn()`, then restores original modes and verifies SHA-256 integrity.
+ * Vaults secret files (`isSecretName`) outside `wsRoot` (`0o000`) and locks existing
+ * protected files (`docs/PROTECTED.txt` + `.githooks/*` + `.git/hooks/*`) to `0o444`
+ * during `fn()`, then restores vaulted secrets, original modes, and verifies SHA-256 integrity.
  */
 export function withProtectedReadOnlyLock(root, fn) {
   const wsRoot = path.resolve(root);
   const records = snapshotProtectedFiles(wsRoot);
+  const vaultDir = mkdtempSync(path.join(os.tmpdir(), "harness-secret-vault-"));
+  const secretRecords = collectSecretFiles(wsRoot, vaultDir);
+  const vaulted = [];
+  let restored = false;
 
   const restoreAndVerify = () => {
+    if (restored) return;
+    restored = true;
     const tampered = [];
+    for (const sec of vaulted) {
+      try {
+        if (existsSync(sec.vaultPath)) {
+          chmodSync(sec.vaultPath, sec.mode);
+          if (existsSync(sec.abs)) rmSync(sec.abs, { recursive: true, force: true });
+          moveFileSync(sec.vaultPath, sec.abs);
+          chmodSync(sec.abs, sec.mode);
+        }
+        if (!existsSync(sec.abs) || sha256File(sec.abs) !== sec.sha256) {
+          tampered.push(`${sec.rel} (vaulted secret integrity check failed)`);
+        }
+      } catch (err) {
+        tampered.push(`${sec.rel} (${err?.message || "secret restore error"})`);
+      }
+    }
+    rmSync(vaultDir, { recursive: true, force: true });
+
     for (const rec of records) {
       try {
         if (!existsSync(rec.abs)) {
@@ -402,6 +475,11 @@ export function withProtectedReadOnlyLock(root, fn) {
 
   let isAsync = false;
   try {
+    for (const sec of secretRecords) {
+      moveFileSync(sec.abs, sec.vaultPath);
+      vaulted.push(sec);
+      chmodSync(sec.vaultPath, 0o000);
+    }
     for (const rec of records) {
       chmodSync(rec.abs, 0o444);
     }
@@ -774,11 +852,22 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
     scriptCandidates.push(rawBin);
   }
 
+  const pushShellSubscripts = (shellText) => {
+    for (const seg of segments(shellText)) {
+      const toks = tokenizeShellArgs(seg);
+      const u = unwrapCommandArgs(toks);
+      const subScript = findExternalScriptArg(u.bin, u.args, u.rawBin) || (u.bin === "source" || u.bin === "." ? u.args[0] : null);
+      if (subScript) scriptCandidates.push(subScript);
+    }
+  };
+
   for (const inline of inlinePayloads) {
     const verdict = scanScriptText(inline.text, inline.label, protectedEntries, wsRoot, inline.isShell);
     if (!verdict.ok) return verdict;
+    if (inline.isShell) pushShellSubscripts(inline.text);
   }
 
+  const seenCandidates = new Set();
   const scannedFiles = [];
   for (const cand of scriptCandidates) {
     if (isSecretName(cand)) {
@@ -786,6 +875,8 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
     }
     const normCand = cand.replace(/\\/g, "/");
     const abs = path.resolve(wsRoot, normCand);
+    if (seenCandidates.has(abs)) continue;
+    seenCandidates.add(abs);
     if (!existsSync(abs)) continue;
     let st;
     try {
@@ -804,6 +895,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
     const isShell = /\.(sh|bash|zsh|ksh|ps1|psm1)$/i.test(normCand) || /^#!\s*\/[^\n]*\b(?:ba|z|da|k)?sh\b/m.test(text);
     const verdict = scanScriptText(text, cand, protectedEntries, wsRoot, isShell);
     if (!verdict.ok) return verdict;
+    if (isShell) pushShellSubscripts(text);
     scannedFiles.push(cand);
   }
 

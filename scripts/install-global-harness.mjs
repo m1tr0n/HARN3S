@@ -43,6 +43,7 @@ const FILES = [
   ["harness/global/agy-global.mjs", "agy-global.mjs"],
   ["harness/global/claude-global.mjs", "claude-global.mjs"],
   [".claude/hooks/handoff.mjs", "handoff.mjs"],
+  ["scripts/sandbox-run.mjs", "sandbox-run.mjs"],
 ];
 // Our entries are the ones that run this installation's claude-global.mjs.
 const MARK = path.join(HOME, "claude-global.mjs").replace(/\\/g, "/");
@@ -55,6 +56,7 @@ export function claudeHooks(home = HOME) {
     PreToolUse: [
       { matcher: "Bash", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
       { matcher: "Read|Grep|Glob", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },
+      { matcher: "Write|Edit|MultiEdit", hooks: [{ type: "command", command: cmd("guard-write"), timeout: 10 }] },
     ],
     Stop: [{ hooks: [{ type: "command", command: cmd("stop"), timeout: 20 }] }],
   };
@@ -91,6 +93,7 @@ export function group(home = HOME) {
     PreToolUse: [
       { matcher: "run_command", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
       { matcher: "read_file|view_file|grep_search|find_by_name|list_dir", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },
+      { matcher: "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content", hooks: [{ type: "command", command: cmd("guard-write"), timeout: 10 }] },
     ],
     Stop: [{ type: "command", command: cmd("stop"), timeout: 20 }],
   };

@@ -34,9 +34,7 @@ export function writeAtomicJson(filePath, data) {
   try {
     fd = openSync(tmpPath, "w", 0o600);
     writeSync(fd, JSON.stringify(data) + "\n", 0, "utf8");
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = null;
+    fsyncSync(fd); closeSync(fd); fd = null;
     renameSync(tmpPath, filePath);
   } catch (err) {
     if (fd !== null) try { closeSync(fd); } catch {}
@@ -45,17 +43,16 @@ export function writeAtomicJson(filePath, data) {
   }
 }
 
-export function readJsonSafe(filePath, fallback = {}) {
+export const readJsonSafe = (filePath, fallback = {}) => {
   try { return JSON.parse(readFileSync(filePath, "utf8")); } catch { return fallback; }
-}
+};
 
 const WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
 const sleepMs = (ms) => { try { Atomics.wait(WAIT_SAB, 0, 0, ms); } catch {} };
 
 function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
   try { mkdirSync(path.dirname(lockPath), { recursive: true }); } catch { return null; }
-  const token = `${process.pid}:${Date.now()}:${randomBytes(6).toString("hex")}`;
-  const deadline = Date.now() + timeoutMs;
+  const token = `${process.pid}:${Date.now()}:${randomBytes(6).toString("hex")}`, deadline = Date.now() + timeoutMs;
   while (true) {
     try {
       const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
@@ -65,13 +62,12 @@ function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
       if (err?.code !== "EEXIST") return null;
       try {
         if (Date.now() - statSync(lockPath).mtimeMs > staleMs) {
-          // Atomic rename-claim before unlink avoids deleting another waiter's newly created lock.
           const claimPath = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
           renameSync(lockPath, claimPath);
           try { unlinkSync(claimPath); } catch {}
           continue;
         }
-      } catch { /* lock disappeared or raced; fall through to backoff */ }
+      } catch { /* lock disappeared or raced */ }
       if (Date.now() >= deadline) return null;
       sleepMs(4);
     }
@@ -79,16 +75,13 @@ function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
 }
 
 export function updateJsonState(filePath, mutator, fallback = {}) {
-  const lockPath = `${filePath}.lock`;
-  const lockToken = acquireLock(lockPath);
+  const lockPath = `${filePath}.lock`, lockToken = acquireLock(lockPath);
   try {
     const next = mutator(readJsonSafe(filePath, fallback));
     try { writeAtomicJson(filePath, next); } catch { /* best-effort state write */ }
     return next;
   } finally {
-    if (lockToken) {
-      try { if (readFileSync(lockPath, "utf8").trim() === lockToken) unlinkSync(lockPath); } catch {}
-    }
+    if (lockToken) try { if (readFileSync(lockPath, "utf8").trim() === lockToken) unlinkSync(lockPath); } catch {}
   }
 }
 
@@ -121,26 +114,13 @@ export function isSecretName(name) {
  * skipping free-text search queries (`Query`/`query`) and non-path grep patterns.
  */
 export function extractReadCandidates(toolName, input = {}) {
-  const name = String(toolName ?? "");
-  const candidates = [];
+  const name = String(toolName ?? ""), candidates = [];
   for (const [k, v] of Object.entries(input ?? {})) {
     if (k === "Query" || k === "query") continue;
-    if (
-      k.toLowerCase() === "pattern" &&
-      name !== "Glob" &&
-      name !== "find_by_name" &&
-      typeof v === "string" &&
-      !v.includes("/") &&
-      !v.includes("*") &&
-      !v.includes("\\")
-    ) {
-      continue;
-    }
-    if (typeof v === "string" && v.length > 0 && v.length < 1024) candidates.push(v);
-    else if (Array.isArray(v)) {
-      for (const item of v) {
-        if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
-      }
+    if (k.toLowerCase() === "pattern" && name !== "Glob" && name !== "find_by_name" &&
+        typeof v === "string" && !v.includes("/") && !v.includes("*") && !v.includes("\\")) continue;
+    for (const item of typeof v === "string" ? [v] : Array.isArray(v) ? v : []) {
+      if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
     }
   }
   return candidates;
@@ -413,8 +393,8 @@ function unwrapCommandTokens(tokens) {
       else idx += WRAPPER_VALUE_FLAGS.has(`${base}:${fl}`) ? 2 : 1;
     }
   }
-  if (idx >= tokens.length) return { bin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd };
-  return { bin: baseBin(tokens[idx]), args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };
+  if (idx >= tokens.length) return { bin: "", rawBin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd };
+  return { bin: baseBin(tokens[idx]), rawBin: tokens[idx], args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };
 }
 
 function extractCompoundBody(part) {
@@ -831,8 +811,14 @@ function normalizeRepoScriptPath(scriptPath, root) {
   return norm.replace(/^\.\//, "");
 }
 
-function findExternalScriptArg(bin, args) {
-  if (!SCRIPT_INTERPRETER_BINS.has(bin) || isInlineEvalCommand(bin, args)) return null;
+export function findExternalScriptArg(bin, args, rawBin = "") {
+  if (!SCRIPT_INTERPRETER_BINS.has(bin)) {
+    if (!rawBin) return null;
+    const normBin = String(rawBin).replace(/\\/g, "/");
+    return (normBin.includes("/") && !/^(?:\/usr\/local|\/usr|\/bin|\/sbin|\/opt|\/snap)\//.test(normBin) && rawBin !== process.execPath) ||
+      /\.(?:py|sh|bash|zsh|ksh|mjs|cjs|js|ts|ps1|rb|pl)$/i.test(normBin) ? rawBin : null;
+  }
+  if (isInlineEvalCommand(bin, args)) return null;
   const isNode = bin === "node" || bin === "nodejs";
   const start = (bin === "deno" || bin === "bun") && args[0] === "run" ? 1 : 0;
   for (let i = start; i < args.length; i++) {
@@ -850,37 +836,62 @@ function isSandboxInvocation(bin, args, root) {
   if (bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox") return true;
   if (bin === "node" || bin === "nodejs") {
     const script = findExternalScriptArg(bin, args);
-    if (script && normalizeRepoScriptPath(script, root) === "scripts/sandbox-run.mjs") return true;
+    if (script && (normalizeRepoScriptPath(script, root) === "scripts/sandbox-run.mjs" || path.posix.basename(String(script).replace(/\\/g, "/")) === "sandbox-run.mjs")) return true;
+  }
+  return false;
+}
+
+function hasProcSub(text) {
+  const str = String(text ?? ""), q = { single: false, double: false, ansiC: false };
+  for (let i = 0; i < str.length - 1; i++) {
+    const step = consumeQuoteOrEscape(str, i, q);
+    if (step > 0) { i += step - 1; continue; }
+    if (!q.double && (str[i] === "<" || str[i] === ">") && str[i + 1] === "(") return true;
   }
   return false;
 }
 
 /**
  * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an
- * unverified external script file or passing an unresolved runtime `$VAR` into a
- * reader/mutator, or `null` for trusted scripts and normal dev workflows.
+ * unverified external script file, sourcing/evaluating dynamic scripts, or passing an
+ * unresolved runtime `$VAR` into a reader/mutator, or `null` for trusted workflows.
  */
 export function sandboxRequirementFor(command, options = {}) {
   const trimmed = String(command ?? "").trim();
   if (!trimmed) return null;
-  const root = options.root ?? null;
+  const root = options.root ?? null, sandboxScript = options.sandboxScript || "scripts/sandbox-run.mjs";
+  const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed);
   const envMap = new Map(), envUnresolved = new Map();
-  const wrap = (reason) => ({ reason, wrappedCommand: `node scripts/sandbox-run.mjs -- ${trimmed}` });
 
   return visitCommand(trimmed, {
     envMap,
     envUnresolved,
-    onPart: ({ tokens, unwrapped, unresolvedList }) => {
-      const { bin, args, argOffset } = unwrapped;
+    onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
+      const { bin, rawBin, args, argOffset } = unwrapped;
       if (!bin) return null;
       if (isSandboxInvocation(bin, args, root)) return { stopSubtree: true };
+      const wrap = (reason) => ({
+        reason,
+        wrappedCommand: !hasShellOps && argOffset === 1
+          ? `node ${sandboxScript} -- ${trimmed}`
+          : `node ${sandboxScript} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+      });
+      const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
 
-      const scriptArg = findExternalScriptArg(bin, args);
+      if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement") };
+      if ((bin === "source" || bin === ".") && args[0] && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(args[0], root))) {
+        return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`) };
+      }
+      if (bin === "eval" || isInlineEvalCommand(bin, args)) {
+        const hasShellSub = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0;
+        if (hasShellSub || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) {
+          return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`) };
+        }
+      }
+      const scriptArg = findExternalScriptArg(bin, args, rawBin);
       if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) {
         return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`) };
       }
-
-      const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
       for (let i = 0; i < tokens.length - 1; i++) {
         if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) {
           const bad = firstBadVar(unresolvedList?.[i + 1]);
@@ -907,8 +918,7 @@ export const keyOf = (ws) => {
 
 export function firstCall(sessionId, hook = "start") {
   if (!sessionId) return true;
-  const file = path.join(STATE, `seen-${hook}.json`);
-  const seen = readJsonSafe(file, []);
+  const file = path.join(STATE, `seen-${hook}.json`), seen = readJsonSafe(file, []);
   if (Array.isArray(seen) && seen.includes(sessionId)) return false;
   updateJsonState(file, (prev) => {
     const list = Array.isArray(prev) ? prev : [];
@@ -932,10 +942,7 @@ export function handoff(input, ws) {
   mkdirSync(STATE, { recursive: true });
   const pointer = path.join(STATE, `handoff-${keyOf(ws)}.json`);
   const r = spawnSync(process.execPath, [script], {
-    cwd: ws,
-    input: JSON.stringify(input),
-    encoding: "utf8",
-    timeout: 12000,
+    cwd: ws, input: JSON.stringify(input), encoding: "utf8", timeout: 12000,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ws, AGENT_HARNESS_HANDOFF_POINTER: pointer, ZAPKA_HANDOFF_POINTER: pointer },
   });
   try { return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null; } catch { return null; }

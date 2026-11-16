@@ -415,7 +415,7 @@ test("14. install-global-harness.mjs installs, checks, and uninstalls cleanly in
     };
 
     execFileSync(process.execPath, [script], { env, stdio: "pipe" });
-    for (const f of ["core.mjs", "agy-global.mjs", "claude-global.mjs", "handoff.mjs", "VERSION"]) {
+    for (const f of ["core.mjs", "agy-global.mjs", "claude-global.mjs", "handoff.mjs", "sandbox-run.mjs", "VERSION"]) {
       assert.ok(existsSync(path.join(home, f)), `Missing installed runtime file: ${f}`);
     }
     const hooksAfter = JSON.parse(readFileSync(path.join(gemini, "hooks.json"), "utf8"));
@@ -429,6 +429,7 @@ test("14. install-global-harness.mjs installs, checks, and uninstalls cleanly in
     execFileSync(process.execPath, [script, "--uninstall"], { env, stdio: "pipe" });
 
     assert.ok(!existsSync(path.join(home, "core.mjs")), "Uninstall should remove core.mjs");
+    assert.ok(!existsSync(path.join(home, "sandbox-run.mjs")), "Uninstall should remove sandbox-run.mjs");
     const hooksUninstalled = JSON.parse(readFileSync(path.join(gemini, "hooks.json"), "utf8"));
     assert.ok(hooksUninstalled["foreign-group"], "Uninstall must preserve foreign Gemini group");
     assert.ok(!hooksUninstalled["agent-harness-global"], "Uninstall must remove global harness group");
@@ -696,6 +697,27 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
     sandboxRequirementFor("sh ./x.sh", { root: repoRoot })?.wrappedCommand,
     "node scripts/sandbox-run.mjs -- sh ./x.sh"
   );
+  for (const directCmd of [
+    "./tools/x.py",
+    "./run.sh",
+    "source ./runtime.sh",
+    ". ./runtime.sh",
+    'eval "$(cat runtime_cmd.txt)"',
+    "source <(cat runtime.sh)",
+  ]) {
+    assert.ok(
+      sandboxRequirementFor(directCmd, { root: repoRoot }),
+      `Expected ${directCmd} to return non-null from sandboxRequirementFor`
+    );
+  }
+  assert.equal(
+    sandboxRequirementFor("true && python3 tools/x.py", { root: repoRoot })?.wrappedCommand,
+    "node scripts/sandbox-run.mjs -- bash -c 'true && python3 tools/x.py'"
+  );
+  assert.equal(
+    sandboxRequirementFor("FOO=1 python3 tools/x.py", { root: repoRoot })?.wrappedCommand,
+    "node scripts/sandbox-run.mjs -- bash -c 'FOO=1 python3 tools/x.py'"
+  );
   assert.ok(sandboxRequirementFor('cat "$SECRET_PATH"', { root: repoRoot }), "Unresolved $SECRET_PATH in reader triggers sandbox");
   assert.ok(sandboxRequirementFor('echo x > "$OUT_TARGET"', { root: repoRoot }), "Unresolved $OUT_TARGET in redirect triggers sandbox");
 
@@ -823,5 +845,54 @@ test("24. Tiered Fail-Closed: PreToolUse hooks deny on malformed JSON while life
     assert.notEqual(parsed.decision, "deny", `${rel} ${args[0]} must never deny on malformed input`);
     assert.notEqual(parsed.hookSpecificOutput?.permissionDecision, "deny");
     if (expectEmpty) assert.deepEqual(parsed, {});
+  }
+});
+
+test("25. guard-docs and global guard-write block out-of-workspace, .git/hooks, and secret file writes", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-guard-write-"));
+  try {
+    const blockedTargets = ["../../outside.txt", ".git/hooks/pre-commit", ".git/config", ".env"];
+    for (const target of blockedTargets) {
+      const docRes = evalGuardDocs({ tool_input: { file_path: target } }, dir);
+      assert.equal(docRes.status, 2, `evalGuardDocs must block ${target}`);
+
+      const agyRes = handleAgyGlobal("guard-write", {
+        workspacePaths: [dir],
+        toolCall: { name: "write_file", args: { Path: target } },
+      });
+      assert.equal(agyRes.decision, "deny", `handleAgyGlobal(guard-write) must deny ${target}`);
+
+      const claudeRes = handleClaudeGlobal("guard-write", {
+        cwd: dir,
+        tool_name: "Write",
+        tool_input: { file_path: target },
+      });
+      assert.equal(
+        claudeRes.hookSpecificOutput?.permissionDecision,
+        "deny",
+        `handleClaudeGlobal(guard-write) must deny ${target}`
+      );
+    }
+
+    const allowedTargets = ["/.gemini/antigravity/brain/conv-1/plan.md", ".env.example"];
+    for (const target of allowedTargets) {
+      const docRes = evalGuardDocs({ tool_input: { file_path: target } }, dir);
+      assert.equal(docRes.status, 0, `evalGuardDocs must allow ${target}`);
+
+      const agyRes = handleAgyGlobal("guard-write", {
+        workspacePaths: [dir],
+        toolCall: { name: "write_file", args: { Path: target } },
+      });
+      assert.equal(agyRes.decision, "allow", `handleAgyGlobal(guard-write) must allow ${target}`);
+
+      const claudeRes = handleClaudeGlobal("guard-write", {
+        cwd: dir,
+        tool_name: "Write",
+        tool_input: { file_path: target },
+      });
+      assert.deepEqual(claudeRes, {}, `handleClaudeGlobal(guard-write) must allow ${target}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

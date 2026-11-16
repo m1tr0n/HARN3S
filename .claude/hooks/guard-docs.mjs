@@ -5,7 +5,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { FAIL_CLOSED_REASON, loadProtectedPaths } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, isSecretName, loadProtectedPaths } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -37,12 +37,41 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
   const target = input.file_path ?? input.TargetFile ?? input.Path ?? input.path;
   if (!target) return { status: 0, output: {} };
 
+  let normTarget;
   let relative;
   try {
-    const normTarget = String(target).replace(/\\/g, "/");
-    relative = path.relative(root, path.resolve(root, normTarget)).split(path.sep).join("/");
+    normTarget = String(target).replace(/\\/g, "/");
+    const absTarget = path.resolve(root, normTarget);
+    relative = path.relative(root, absTarget).split(path.sep).join("/");
   } catch {
     return { status: 2, output: {}, stderr: FAIL_CLOSED_REASON };
+  }
+
+  const isAgyArtifact = normTarget.includes("/.gemini/antigravity/brain/");
+  if (isAgyArtifact) return { status: 0, output: {} };
+
+  if (relative.startsWith("..") || path.posix.isAbsolute(relative)) {
+    return {
+      status: 2,
+      output: {},
+      stderr: `Blocked: ${target} is outside the workspace root (${root}); modifying host or global harness files is refused.`,
+    };
+  }
+
+  if (/^\.git\/(?:hooks(?:\/|$)|config$|info(?:\/|$))/i.test(relative)) {
+    return {
+      status: 2,
+      output: {},
+      stderr: `Blocked: modifying ${relative} is refused (git hooks and config are protected).`,
+    };
+  }
+
+  if (isSecretName(path.posix.basename(normTarget))) {
+    return {
+      status: 2,
+      output: {},
+      stderr: `Blocked: ${relative} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`,
+    };
   }
 
   if (relative.toLowerCase() === DECISIONS.toLowerCase()) return { status: 0, output: {} };

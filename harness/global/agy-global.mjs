@@ -8,6 +8,7 @@
 //
 //   guard-command  PreToolUse run_command                                    — refuses the irreversible and shell secret reads
 //   guard-read     PreToolUse read_file|view_file|grep_search|find_by_name|list_dir — refuses secret files
+//   guard-write    PreToolUse write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content — refuses out-of-workspace, .git/hooks, secret & unapproved protected writes
 //   start          PreInvocation — once per conversation: handoff note + branch and dirty count
 //   stop           Stop — refreshes this workspace's handoff pointer
 //
@@ -15,9 +16,10 @@
 // explicit {"decision": ...} — `{}` or no output denies every tool — and a hook that
 // exits non-zero refuses the tool. Every path prints valid JSON and exits 0; a
 // failure inside a guard allows, as the project guards do.
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   FAIL_CLOSED_REASON,
   SECRET_READ,
@@ -34,13 +36,14 @@ import {
 
 export { isSecretName, refusalFor } from "./core.mjs";
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const allow = { decision: "allow" };
 const deny = (why) => ({ decision: "deny", reason: reasonFor(why) });
 const denyRaw = (reason) => ({ decision: "deny", reason });
-const PRE_TOOL = new Set(["guard-command", "guard-read"]);
+const PRE_TOOL = new Set(["guard-command", "guard-read", "guard-write"]);
 
 const workspaceOf = (payload) => {
-  const p = payload?.workspacePaths?.[0];
+  const p = payload?.workspacePaths?.[0] ?? payload?.cwd;
   return p ? path.resolve(String(p)) : null;
 };
 
@@ -71,8 +74,16 @@ export function handle(hook, payload) {
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
       const why = refusalFor(command, { protectedPaths, root: ws });
       if (why) return deny(why);
-      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && ws && existsSync(path.join(ws, "scripts", "sandbox-run.mjs"))) {
-        const req = sandboxRequirementFor(command, { root: ws, protectedPaths });
+      const localSbx = ws ? path.join(ws, "scripts", "sandbox-run.mjs") : null;
+      const globalSbx = path.join(process.env.AGENT_HARNESS_HOME || HERE, "sandbox-run.mjs");
+      const sandboxScript =
+        localSbx && existsSync(localSbx)
+          ? "scripts/sandbox-run.mjs"
+          : existsSync(globalSbx)
+            ? globalSbx.replace(/\\/g, "/")
+            : null;
+      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
+        const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
         if (req) return denyRaw(`Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`);
       }
       return allow;
@@ -81,6 +92,43 @@ export function handle(hook, payload) {
       if (standAside) return allow;
       const candidates = extractReadCandidates(payload?.toolCall?.name, payload?.toolCall?.args);
       return candidates.some(isSecretName) ? deny(SECRET_READ) : allow;
+    }
+    case "guard-write": {
+      if (standAside) return allow;
+      const inputObj = payload?.toolCall?.args ?? payload?.tool_input ?? {};
+      const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
+      if (!target) return allow;
+      const normTarget = String(target).replace(/\\/g, "/");
+      if (normTarget.includes("/.gemini/antigravity/brain/")) return allow;
+      const root = ws || process.cwd();
+      const rel = path.relative(root, path.resolve(root, normTarget)).split(path.sep).join("/");
+      if (rel.startsWith("..") || path.posix.isAbsolute(rel)) {
+        return denyRaw(`Blocked: ${target} is outside the workspace root (${root}); modifying host or global harness files is refused.`);
+      }
+      if (/^\.git\/(?:hooks(?:\/|$)|config$|info(?:\/|$))/i.test(rel)) {
+        return denyRaw(`Blocked: modifying ${rel} is refused (git hooks and config are protected).`);
+      }
+      if (isSecretName(path.posix.basename(normTarget))) {
+        return denyRaw(`Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`);
+      }
+      if (
+        ws &&
+        rel.toLowerCase() !== "docs/decisions.md" &&
+        loadProtectedPaths(ws).some((p) => p.toLowerCase() === rel.toLowerCase())
+      ) {
+        let hasDecision = false;
+        try {
+          const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
+            cwd: ws,
+            encoding: "utf8",
+          });
+          hasDecision = /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+        } catch {}
+        if (!hasDecision) {
+          return denyRaw(`Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`);
+        }
+      }
+      return allow;
     }
     case "start": {
       if (standAside || !ws || !firstCall(payload?.conversationId)) return {};
