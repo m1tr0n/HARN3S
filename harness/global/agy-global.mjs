@@ -3,11 +3,11 @@
 // `npm run harness:global` into ~/.agent-harness/ and wired as the
 // `agent-harness-global` group of ~/.gemini/config/hooks.json.
 //
-// A workspace that wires its own harness (`.agents/hooks.json`, as zapka.kz does)
+// A workspace that wires its own harness (`.agents/hooks.json`)
 // is left entirely to it: this file answers `allow` / `{}` there.
 //
-//   guard-command  PreToolUse run_command            — refuses the irreversible and shell secret reads
-//   guard-read     PreToolUse view_file|grep_search  — refuses secret files
+//   guard-command  PreToolUse run_command                                    — refuses the irreversible and shell secret reads
+//   guard-read     PreToolUse read_file|view_file|grep_search|find_by_name|list_dir — refuses secret files
 //   start          PreInvocation — once per conversation: handoff note + branch and dirty count
 //   stop           Stop — refreshes this workspace's handoff pointer
 //
@@ -18,7 +18,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SECRET_READ, firstCall, gitLine, handoff, isSecretName, reasonFor, refusalFor } from "./core.mjs";
+import { SECRET_READ, extractReadCandidates, firstCall, gitLine, handoff, isSecretName, reasonFor, refusalFor } from "./core.mjs";
 
 export { isSecretName, refusalFor } from "./core.mjs";
 
@@ -55,8 +55,8 @@ export function handle(hook, payload) {
     }
     case "guard-read": {
       if (standAside) return allow;
-      const args = Object.values(payload?.toolCall?.args ?? {}).filter((v) => typeof v === "string");
-      return args.some(isSecretName) ? deny(SECRET_READ) : allow;
+      const candidates = extractReadCandidates(payload?.toolCall?.name, payload?.toolCall?.args);
+      return candidates.some(isSecretName) ? deny(SECRET_READ) : allow;
     }
     case "start": {
       if (standAside || !ws || !firstCall(payload?.conversationId)) return {};

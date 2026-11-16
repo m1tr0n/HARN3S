@@ -3,6 +3,7 @@
 AGENTS.md
 CLAUDE.md
 GEMINI.md
+package.json
 docs/MODEL-RULES.md
 docs/DECISIONS.md
 docs/PROTECTED.txt
@@ -10,6 +11,8 @@ scripts/rules-check.ts
 scripts/floor-guard.mjs
 scripts/harness-metrics.mjs
 scripts/session-compact.mjs
+scripts/install-global-harness.mjs
+scripts/link-agent-skills.mjs
 harness/global/core.mjs
 harness/global/agy-global.mjs
 harness/global/claude-global.mjs

@@ -95,6 +95,35 @@ export function isSecretName(name) {
   return /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
 }
 
+/**
+ * Extracts file/path/glob candidates from Claude Code or Antigravity read-tool inputs,
+ * skipping free-text search queries (`Query`/`query`) and non-path grep patterns.
+ */
+export function extractReadCandidates(toolName, input = {}) {
+  const name = String(toolName ?? "");
+  const candidates = [];
+  for (const [k, v] of Object.entries(input ?? {})) {
+    if (k === "Query" || k === "query") continue;
+    if (
+      k.toLowerCase() === "pattern" &&
+      name !== "Glob" &&
+      name !== "find_by_name" &&
+      typeof v === "string" &&
+      !v.includes("/") &&
+      !v.includes("*")
+    ) {
+      continue;
+    }
+    if (typeof v === "string" && v.length > 0 && v.length < 1024) candidates.push(v);
+    else if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
+      }
+    }
+  }
+  return candidates;
+}
+
 // --- 3. Quote-Aware Shell Tokenizer & Recursive Unwrapper -------------------
 
 /**
@@ -457,11 +486,19 @@ export function segments(command) {
       if (envSplitCmd) queue.push(envSplitCmd);
 
       if (/^(?:ba|z|da|k)?sh$/.test(bin)) {
-        const cIdx = args.findIndex((a) => /^-[a-zA-Z]*c$/.test(a));
-        if (cIdx !== -1) {
-          let cmdArg = args[cIdx + 1];
-          if (cmdArg === "--") cmdArg = args[cIdx + 2];
-          if (cmdArg) queue.push(cmdArg);
+        for (let i = 0; i < args.length; i++) {
+          const a = args[i];
+          if (/^-[a-zA-Z]*c$/.test(a)) {
+            let cmdArg = args[i + 1];
+            if (cmdArg === "--") cmdArg = args[i + 2];
+            if (cmdArg) queue.push(cmdArg);
+            break;
+          }
+          const attached = /^-[a-zA-Z]*c(.+)$/.exec(a);
+          if (attached) {
+            queue.push(attached[1]);
+            break;
+          }
         }
       } else if (bin === "eval" && args.length > 0) {
         queue.push(args.join(" "));
@@ -640,11 +677,18 @@ function checkProtectedMutation(tokens, text, protectedSet, root) {
   }
 
   // 7. Inline script writers
-  if (/^(node|python3?|ruby|perl|bun|deno)$/.test(bin) && args.some((a) => a === "-e" || a === "-c" || a === "eval")) {
-    if (/\b(writeFileSync|writeFile|appendFileSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync)\b/.test(text)) {
+  const isInlineEval =
+    /^(node|python3?|ruby|perl|bun|deno)$/.test(bin) &&
+    args.some((a) => /^-(?:e|c)/.test(a) || a === "--eval" || a.startsWith("--eval=") || a === "eval");
+  if (isInlineEval) {
+    if (
+      /\b(writeFileSync|writeFile|appendFileSync|truncateSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes)\b/.test(
+        text
+      )
+    ) {
       for (const target of protectedList) {
         const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        if (new RegExp(`["'](\\./)?${escaped}["']`, "i").test(text)) return target;
+        if (new RegExp(`["'\`](\\./)?${escaped}["'\`]`, "i").test(text)) return target;
       }
     }
   }
@@ -736,7 +780,12 @@ function checkGitCommand(parsedGit, protectedSet, root) {
   if (sub === "add" && restLower.some((w) => /^-[a-z]*a/.test(w) || w === "--all" || w === ":/" || isTreeWildcard(w))) {
     return "`git add .` / `-A` stages secrets and stray files; stage files by name";
   }
-  if (sub === "branch" && rest.includes("-D")) {
+  if (
+    sub === "branch" &&
+    (rest.includes("-D") ||
+      restLower.some((w) => /^-[a-z]*d[a-z]*f|^-[a-z]*f[a-z]*d/.test(w)) ||
+      (restLower.some((w) => w === "-d" || w === "--delete") && restLower.some((w) => w === "-f" || w === "--force")))
+  ) {
     return "`git branch -D` deletes an unmerged branch";
   }
   if (sub === "config" && restLower.includes("core.hookspath")) {
@@ -905,6 +954,16 @@ export function refusalFor(command, options = {}) {
     if (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some(isSecretArg)) {
       return SECRET_READ;
     }
+    if (
+      /^(node|python3?|ruby|perl|bun|deno)$/.test(bin) &&
+      args.some((a) => /^-(?:e|c)/.test(a) || a === "--eval" || a.startsWith("--eval=") || a === "eval")
+    ) {
+      for (const a of args) {
+        for (const m of a.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
+          if (isSecretName(m[2])) return SECRET_READ;
+        }
+      }
+    }
   }
   return null;
 }
@@ -916,14 +975,15 @@ export const keyOf = (ws) => {
   return createHash("sha256").update(process.platform === "win32" ? p.toLowerCase() : p).digest("hex").slice(0, 16);
 };
 
-export function firstCall(sessionId) {
-  if (!sessionId) return false;
-  const file = path.join(STATE, "seen.json");
+export function firstCall(sessionId, hook = "start") {
+  if (!sessionId) return true;
+  const file = path.join(STATE, `seen-${hook}.json`);
   const seen = readJsonSafe(file, []);
   if (Array.isArray(seen) && seen.includes(sessionId)) return false;
-  try {
-    writeAtomicJson(file, [...(Array.isArray(seen) ? seen : []), sessionId].slice(-200));
-  } catch { /* non-fatal */ }
+  updateJsonState(file, (prev) => {
+    const list = Array.isArray(prev) ? prev : [];
+    return list.includes(sessionId) ? list : [...list, sessionId].slice(-200);
+  });
   return true;
 }
 
@@ -940,6 +1000,7 @@ export function handoff(input, ws) {
   const script = path.join(HERE, "handoff.mjs");
   if (!existsSync(script)) return null;
   mkdirSync(STATE, { recursive: true });
+  const pointer = path.join(STATE, `handoff-${keyOf(ws)}.json`);
   const r = spawnSync(process.execPath, [script], {
     cwd: ws,
     input: JSON.stringify(input),
@@ -949,7 +1010,8 @@ export function handoff(input, ws) {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
       CLAUDE_PROJECT_DIR: ws,
-      ZAPKA_HANDOFF_POINTER: path.join(STATE, `handoff-${keyOf(ws)}.json`),
+      AGENT_HARNESS_HANDOFF_POINTER: pointer,
+      ZAPKA_HANDOFF_POINTER: pointer,
     },
   });
   try { return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null; } catch { return null; }

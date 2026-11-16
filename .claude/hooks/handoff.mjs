@@ -51,9 +51,15 @@ function writePointerAtomic(filePath, data) {
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = process.env.CLAUDE_PROJECT_DIR || process.env.ZCODE_PROJECT_DIR || path.resolve(HERE, "..", "..");
-// Overridable so a test never overwrites the live pointer of the session running it.
-const POINTER = process.env.ZAPKA_HANDOFF_POINTER || path.join(HERE, ".handoff.json");
+const ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
+// Overridable so a test or global harness never overwrites the live pointer of the session running it.
+function pointerPath(root = ROOT) {
+  return (
+    process.env.AGENT_HARNESS_HANDOFF_POINTER ||
+    process.env.ZAPKA_HANDOFF_POINTER ||
+    path.join(root, ".claude", "hooks", ".handoff.json")
+  );
+}
 const TAIL_BYTES = 4 * 1024 * 1024; // transcripts run to tens of MB; the end is what matters
 const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // older than this, SESSION.md is the better guide
 const NOTE_LIMIT = 2800;
@@ -215,9 +221,9 @@ export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
   return note.length > NOTE_LIMIT ? note.slice(0, NOTE_LIMIT - 1) + "…" : note;
 }
 
-function readPointer() {
+function readPointer(root = ROOT) {
   try {
-    return JSON.parse(readFileSync(POINTER, "utf8"));
+    return JSON.parse(readFileSync(pointerPath(root), "utf8"));
   } catch {
     return null;
   }
@@ -225,7 +231,7 @@ function readPointer() {
 
 export function handle(input, now = Date.now(), root = ROOT) {
   const event = input.hook_event_name;
-  const shell = input.shell || (process.env.ZCODE_PROJECT_DIR ? "zcode" : "claude-code");
+  const shell = input.shell || "claude-code";
   const me = {
     shell,
     session: input.session_id || null,
@@ -237,7 +243,7 @@ export function handle(input, now = Date.now(), root = ROOT) {
 
   let note = null;
   if (event === "SessionStart") {
-    const prev = readPointer();
+    const prev = readPointer(root);
     if (prev && prev.session !== me.session && now - (prev.at ?? 0) < MAX_AGE_MS) {
       let parsed = null;
       try {
@@ -255,7 +261,7 @@ export function handle(input, now = Date.now(), root = ROOT) {
     }
   }
   if (event === "SessionStart" || event === "Stop") {
-    writePointerAtomic(POINTER, me);
+    writePointerAtomic(pointerPath(root), me);
   }
   return note ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } } : {};
 }

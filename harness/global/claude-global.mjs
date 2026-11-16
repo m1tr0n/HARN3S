@@ -3,15 +3,15 @@
 // `npm run harness:global` into ~/.agent-harness/ and wired in the user settings
 // (~/.claude/settings.json), so every project opened in Claude Code gets it.
 //
-// A project that wires its own hooks in `.claude/settings.json` (as zapka.kz does)
+// A project that wires its own hooks in `.claude/settings.json`
 // is left entirely to them: this file then prints `{}` and does nothing, because
 // Claude Code runs user and project hooks together and every refusal and note
 // would otherwise come twice.
 //
-//   guard-command  PreToolUse Bash       — the same refusals as the Antigravity entry point
-//   guard-read     PreToolUse Read|Grep  — refuses secret files
-//   start          SessionStart          — handoff note (shared pointer with Antigravity) + branch
-//   stop           Stop                  — refreshes the pointer
+//   guard-command  PreToolUse Bash            — the same refusals as the Antigravity entry point
+//   guard-read     PreToolUse Read|Grep|Glob  — refuses secret files
+//   start          SessionStart               — handoff note (shared pointer with Antigravity) + branch
+//   stop           Stop                       — refreshes the pointer
 //
 // Claude Code's contract: a refusal is `hookSpecificOutput.permissionDecision: "deny"`;
 // `{}` lets the tool run. Any failure here prints `{}` — a broken global guard must
@@ -19,7 +19,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SECRET_READ, gitLine, handoff, isSecretName, reasonFor, refusalFor } from "./core.mjs";
+import { SECRET_READ, extractReadCandidates, gitLine, handoff, isSecretName, reasonFor, refusalFor } from "./core.mjs";
 
 const deny = (why) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reasonFor(why) },
@@ -58,9 +58,8 @@ export function handle(hook, input) {
       return why ? deny(why) : {};
     }
     case "guard-read": {
-      const t = input?.tool_input ?? {};
-      const paths = [t.file_path, t.path, t.glob].filter((v) => typeof v === "string");
-      return paths.some(isSecretName) ? deny(SECRET_READ) : {};
+      const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);
+      return candidates.some(isSecretName) ? deny(SECRET_READ) : {};
     }
     case "start": {
       if (!ws || !existsSync(ws)) return {};

@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { SECRET_READ, isSecretName, reasonFor } from "../../harness/global/core.mjs";
+import { SECRET_READ, extractReadCandidates, isSecretName, reasonFor } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -40,26 +40,7 @@ export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
 export function evaluate(payload = {}, root = DEFAULT_ROOT) {
   const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
   const toolName = String(payload?.tool_name ?? payload?.toolCall?.name ?? "");
-  const candidates = [];
-  for (const [k, v] of Object.entries(input)) {
-    if (k === "Query" || k === "query") continue;
-    if (
-      k.toLowerCase() === "pattern" &&
-      toolName !== "Glob" &&
-      toolName !== "find_by_name" &&
-      typeof v === "string" &&
-      !v.includes("/") &&
-      !v.includes("*")
-    ) {
-      continue;
-    }
-    if (typeof v === "string" && v.length > 0 && v.length < 1024) candidates.push(v);
-    else if (Array.isArray(v)) {
-      for (const item of v) {
-        if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
-      }
-    }
-  }
+  const candidates = extractReadCandidates(toolName, input);
   const hit = checkReadPaths(candidates, root);
   if (!hit) return { status: 0, output: {} };
 

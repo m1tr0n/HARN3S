@@ -26,6 +26,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writ
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeAtomicJson } from "../harness/global/core.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
@@ -89,7 +90,7 @@ export function group(home = HOME) {
     PreInvocation: [{ type: "command", command: cmd("start"), timeout: 15 }],
     PreToolUse: [
       { matcher: "run_command", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
-      { matcher: "read_file|view_file|grep_search", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },
+      { matcher: "read_file|view_file|grep_search|find_by_name|list_dir", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },
     ],
     Stop: [{ type: "command", command: cmd("stop"), timeout: 20 }],
   };
@@ -111,7 +112,7 @@ function install() {
   const hooks = readHooks();
   if (existsSync(HOOKS) && !existsSync(`${HOOKS}.before-agent-harness`)) copyFileSync(HOOKS, `${HOOKS}.before-agent-harness`);
   hooks[GROUP] = group();
-  writeFileSync(HOOKS, JSON.stringify(hooks, null, 2) + "\n");
+  writeAtomicJson(HOOKS, hooks);
 
   for (const dst of [SKILL_DST, CLAUDE_SKILL_DST]) {
     rmSync(dst, { recursive: true, force: true });
@@ -120,7 +121,7 @@ function install() {
 
   mkdirSync(path.dirname(CLAUDE_SETTINGS), { recursive: true });
   if (existsSync(CLAUDE_SETTINGS) && !existsSync(`${CLAUDE_SETTINGS}.before-agent-harness`)) copyFileSync(CLAUDE_SETTINGS, `${CLAUDE_SETTINGS}.before-agent-harness`);
-  writeFileSync(CLAUDE_SETTINGS, JSON.stringify(mergeClaude(readClaude(), true), null, 2) + "\n");
+  writeAtomicJson(CLAUDE_SETTINGS, mergeClaude(readClaude(), true));
   console.log(`installed ${commit}: ${HOME}; Antigravity group "${GROUP}" in ${HOOKS}; skill ${SKILL_DST} and ${CLAUDE_SKILL_DST}; Claude Code hooks in ${CLAUDE_SETTINGS}`);
 }
 
@@ -128,11 +129,11 @@ function uninstall() {
   const hooks = readHooks();
   if (hooks[GROUP]) {
     delete hooks[GROUP];
-    writeFileSync(HOOKS, JSON.stringify(hooks, null, 2) + "\n");
+    writeAtomicJson(HOOKS, hooks);
   }
   rmSync(SKILL_DST, { recursive: true, force: true });
   rmSync(CLAUDE_SKILL_DST, { recursive: true, force: true });
-  if (existsSync(CLAUDE_SETTINGS)) writeFileSync(CLAUDE_SETTINGS, JSON.stringify(mergeClaude(readClaude(), false), null, 2) + "\n");
+  if (existsSync(CLAUDE_SETTINGS)) writeAtomicJson(CLAUDE_SETTINGS, mergeClaude(readClaude(), false));
   for (const [, f] of FILES) rmSync(path.join(HOME, f), { force: true });
   rmSync(path.join(HOME, "VERSION"), { force: true });
   console.log(`removed group "${GROUP}", the Claude Code hooks, the skill copy and the scripts; state in ${HOME}/state is kept`);

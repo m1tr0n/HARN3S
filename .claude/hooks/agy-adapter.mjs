@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readJsonSafe, segments, writeAtomicJson } from "../../harness/global/core.mjs";
+import { readJsonSafe, segments, updateJsonState } from "../../harness/global/core.mjs";
 import { evaluate as evalAfterDocs } from "./after-docs.mjs";
 import { evaluate as evalGuardBash } from "./guard-bash.mjs";
 import { evaluate as evalGuardDocs } from "./guard-docs.mjs";
@@ -143,17 +143,16 @@ export function toAgyOutput(hook, child) {
 
 /** Per-hook atomic seen tracker — isolates parallel PreInvocation hooks from racing on one file. */
 function firstCallOf(conversationId, hook) {
-  if (!conversationId) return false;
+  if (!conversationId) return true;
   const stateFile = path.join(HERE, `.agy-state-${hook}.json`);
   const key = `${hook}:${conversationId}`;
   const state = readJsonSafe(stateFile, {});
   const seen = Array.isArray(state.conversations) ? state.conversations : [];
   if (seen.includes(key)) return false;
-  try {
-    writeAtomicJson(stateFile, { ...state, conversations: [...seen, key].slice(-100) });
-  } catch {
-    /* non-fatal */
-  }
+  updateJsonState(stateFile, (prev) => {
+    const list = Array.isArray(prev.conversations) ? prev.conversations : [];
+    return { ...prev, conversations: list.includes(key) ? list : [...list, key].slice(-100) };
+  });
   return true;
 }
 

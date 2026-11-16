@@ -100,10 +100,13 @@ const checks: Check[] = [
       const list = protectedList();
       const needed = [
         "docs/PROTECTED.txt",
+        "package.json",
         "scripts/rules-check.ts",
         "scripts/floor-guard.mjs",
         "scripts/harness-metrics.mjs",
         "scripts/session-compact.mjs",
+        "scripts/install-global-harness.mjs",
+        "scripts/link-agent-skills.mjs",
         "harness/global/core.mjs",
         "harness/global/agy-global.mjs",
         "harness/global/claude-global.mjs",

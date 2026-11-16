@@ -15,6 +15,8 @@ import { evaluate as evalAfterDocs } from "../.claude/hooks/after-docs.mjs";
 import { evaluate as evalGuardDocs } from "../.claude/hooks/guard-docs.mjs";
 import { evaluate as evalGuardRead } from "../.claude/hooks/guard-read.mjs";
 import { evaluate as evalStopChecks } from "../.claude/hooks/stop-checks.mjs";
+import { handle as handleAgyGlobal } from "../harness/global/agy-global.mjs";
+import { handle as handleClaudeGlobal } from "../harness/global/claude-global.mjs";
 import { isSecretName, refusalFor, segments, updateJsonState, writeAtomicJson } from "../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
 
@@ -423,6 +425,32 @@ test("14. install-global-harness.mjs installs, checks, and uninstalls cleanly in
     assert.equal(claudeUninstalled.theme, "dark");
     assert.ok(claudeUninstalled.hooks.Stop.some((g) => g.hooks.some((h) => h.command === "echo keep-claude")));
     assert.ok(!claudeUninstalled.hooks.PreToolUse?.length, "Uninstall should clean our PreToolUse entries");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("15. Global agy-global and claude-global hooks share extractReadCandidates (Query allowed, Includes/Glob blocked)", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-global-read-"));
+  try {
+    const agyQuery = handleAgyGlobal("guard-read", {
+      workspacePaths: [dir],
+      toolCall: { name: "grep_search", args: { Query: ".env", SearchPath: "docs" } },
+    });
+    assert.equal(agyQuery.decision, "allow", "agy-global must not false-positive on grep_search Query");
+
+    const agyIncludes = handleAgyGlobal("guard-read", {
+      workspacePaths: [dir],
+      toolCall: { name: "grep_search", args: { Query: "API", Includes: [".env*"] } },
+    });
+    assert.equal(agyIncludes.decision, "deny", "agy-global must block Includes array targeting .env*");
+
+    const claudeGlob = handleClaudeGlobal("guard-read", {
+      cwd: dir,
+      tool_name: "Glob",
+      tool_input: { pattern: "**/.env*" },
+    });
+    assert.equal(claudeGlob.hookSpecificOutput?.permissionDecision, "deny", "claude-global must block Glob pattern targeting .env*");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.3] - 2026-11-16
+### Added
+- Shared `extractReadCandidates(toolName, input)` in `harness/global/core.mjs` used by `.claude/hooks/guard-read.mjs`, `harness/global/agy-global.mjs`, and `harness/global/claude-global.mjs`, plus Test 15 in `tests/harness-v3.test.mjs` (19/19 passing tests) and 5 new red-team probes in `benchmarks/shell-probes.json` (79 attacks, 32 legitimate commands).
+- Added `package.json`, `scripts/install-global-harness.mjs`, and `scripts/link-agent-skills.mjs` to `docs/PROTECTED.txt` and `scripts/rules-check.ts`.
+
+### Changed
+- Extended `harness/global/core.mjs` to detect inline interpreter secret reads (`python3 -c`, `node -e`, `ruby -e`, `perl -e`, `bun -e`, `deno eval`), attached `sh -c"..."` flags, and bundled `git branch -df`/`-fd`/`--delete --force`.
+- Expanded Antigravity `guard-read` matchers to `read_file|view_file|grep_search|find_by_name|list_dir`, switched `install-global-harness.mjs` settings writes to `writeAtomicJson`, isolated `firstCall` state (`seen-<hook>.json`) while allowing stateless `SessionStart` without `conversationId`, and resolved `.handoff.json` from `root` in `.claude/hooks/handoff.mjs`.
+
 ## [0.3.2] - 2026-11-16
 ### Added
 - 29 new red-team attacks & 5 legitimate edge cases in `benchmarks/shell-probes.json` (total 74 parser-enforced attacks, 31 legitimate commands) plus 5 integration tests in `tests/harness-v3.test.mjs` (Tests 10–14; total 18 passing tests).
