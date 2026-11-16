@@ -32,6 +32,7 @@ import {
   reasonFor,
   refusalFor,
   sandboxRequirementFor,
+  writeRefusalFor,
 } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -64,6 +65,18 @@ const handoffInput = (event, input) => ({
   transcript_path: input?.transcript_path ?? null,
   shell: "claude-code",
 });
+
+function hasPendingDecision(ws) {
+  try {
+    const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
+      cwd: ws,
+      encoding: "utf8",
+    });
+    return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+  } catch {
+    return false; /* fail-closed when git diff is unavailable */
+  }
+}
 
 export function handle(hook, input) {
   if (PRE_TOOL.has(hook) && (!input || typeof input !== "object" || Array.isArray(input))) {
@@ -107,38 +120,9 @@ export function handle(hook, input) {
     case "guard-write": {
       const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
-      if (!target) return {};
-      const normTarget = String(target).replace(/\\/g, "/");
-      if (normTarget.includes("/.gemini/antigravity/brain/")) return {};
       const root = ws || process.cwd();
-      const rel = path.relative(root, path.resolve(root, normTarget)).split(path.sep).join("/");
-      if (rel.startsWith("..") || path.posix.isAbsolute(rel)) {
-        return denyRaw(`Blocked: ${target} is outside the workspace root (${root}); modifying host or global harness files is refused.`);
-      }
-      if (/^\.git\/(?:hooks(?:\/|$)|config$|info(?:\/|$))/i.test(rel)) {
-        return denyRaw(`Blocked: modifying ${rel} is refused (git hooks and config are protected).`);
-      }
-      if (isSecretName(path.posix.basename(normTarget))) {
-        return denyRaw(`Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`);
-      }
-      if (
-        ws &&
-        rel.toLowerCase() !== "docs/decisions.md" &&
-        loadProtectedPaths(ws).some((p) => p.toLowerCase() === rel.toLowerCase())
-      ) {
-        let hasDecision = false;
-        try {
-          const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
-            cwd: ws,
-            encoding: "utf8",
-          });
-          hasDecision = /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
-        } catch {}
-        if (!hasDecision) {
-          return denyRaw(`Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`);
-        }
-      }
-      return {};
+      const why = writeRefusalFor(target, root, { hasDecision: () => hasPendingDecision(root) });
+      return why ? denyRaw(why) : {};
     }
     case "start": {
       if (!ws || !existsSync(ws)) return {};

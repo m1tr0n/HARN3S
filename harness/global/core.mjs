@@ -300,25 +300,19 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
     if (!hasToken) return;
     tokens.push(cur);
     if (unresolvedOut) unresolvedOut.push(curUnresolved);
-    cur = "";
-    curUnresolved = new Set();
-    hasToken = false;
+    cur = ""; curUnresolved = new Set(); hasToken = false;
   };
 
   const consumeVarAt = (idx) => {
     if (str[idx] !== "$") return 0;
     const m = /^\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|^([A-Za-z_][A-Za-z0-9_]*)/.exec(str.slice(idx + 1));
     if (!m) return 0;
-    const name = m[1] || m[3];
-    const mod = m[2] ?? "";
+    const name = m[1] || m[3], mod = m[2] ?? "";
     const canSub = envMap?.has(name) && (!mod || (/^:?[-=]/.test(mod) && Boolean(envMap.get(name))));
     if (canSub) {
       cur += envMap.get(name);
       if (envUnresolved?.has(name)) for (const u of envUnresolved.get(name)) curUnresolved.add(u);
-    } else {
-      cur += `$${m[0]}`;
-      curUnresolved.add(name);
-    }
+    } else { cur += `$${m[0]}`; curUnresolved.add(name); }
     hasToken = true;
     return m[0].length;
   };
@@ -330,8 +324,7 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
       if (c === "\\" && i + 1 < str.length && /["\\$`\n]/.test(str[i + 1])) cur += str[++i];
       else if (c === '"') inDouble = false;
       else { const adv = consumeVarAt(i); if (adv > 0) i += adv; else cur += c; }
-      hasToken = true;
-      continue;
+      hasToken = true; continue;
     }
     if (c === "\\" && i + 1 < str.length) { cur += str[++i]; hasToken = true; continue; }
     if (c === "$" && str[i + 1] === "'") {
@@ -355,9 +348,7 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
     if (/\s/.test(c)) { flush(); continue; }
     if (c === ">" || c === "<") {
       if (hasToken && /^[012&]$/.test(cur)) {
-        cur += c;
-        if (c === ">" && (str[i + 1] === ">" || str[i + 1] === "|")) cur += str[++i];
-        flush();
+        cur += c; if (c === ">" && (str[i + 1] === ">" || str[i + 1] === "|")) cur += str[++i]; flush();
       } else {
         flush();
         let op = c;
@@ -369,8 +360,7 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
     }
     const adv = consumeVarAt(i);
     if (adv > 0) { i += adv; continue; }
-    cur += c;
-    hasToken = true;
+    cur += c; hasToken = true;
   }
   flush();
   return tokens;
@@ -464,8 +454,7 @@ function recordLocalEnv(tokens, unwrapped, unresolvedList, envMap, envUnresolved
 
 /** Walks extracted command segments in DFS execution order with optional local `envMap` tracking. */
 function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline = null, onPart = null } = {}) {
-  const clean = stripHeredocs(command);
-  const visiting = new Set();
+  const clean = stripHeredocs(command), visiting = new Set();
   let count = 0, stopped = null;
 
   function walkUnit(unit) {
@@ -475,24 +464,16 @@ function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline
       for (const pipeline of splitTopLevel(unit, "list")) {
         if (stopped !== null || count >= 150) return;
         const stages = splitTopLevel(pipeline, "pipe");
-        if (onPipeline && stages.length >= 2) {
-          const hit = onPipeline(stages);
-          if (hit) { stopped = hit; return; }
-        }
+        if (onPipeline && stages.length >= 2) { const hit = onPipeline(stages); if (hit) { stopped = hit; return; } }
         for (const part of stages) {
           if (stopped !== null || count >= 150) return;
           const compound = extractCompoundBody(part);
-          if (compound) {
-            walkUnit(compound.inner);
-            if (stopped === null && compound.rest) walkUnit(`: ${compound.rest}`);
-            continue;
-          }
+          if (compound) { walkUnit(compound.inner); if (stopped === null && compound.rest) walkUnit(`: ${compound.rest}`); continue; }
           for (const inner of extractBalancedSubshells(part)) walkUnit(inner);
           for (const inner of extractBackticks(part)) walkUnit(inner);
           if (stopped !== null) return;
           count++;
-          const unresolvedList = envMap ? [] : null;
-          const tokens = tokenizeShellArgs(part, envMap, unresolvedList, envUnresolved);
+          const unresolvedList = envMap ? [] : null, tokens = tokenizeShellArgs(part, envMap, unresolvedList, envUnresolved);
           const unwrapped = unwrapCommandTokens(tokens);
           if (envMap) recordLocalEnv(tokens, unwrapped, unresolvedList, envMap, envUnresolved);
           if (onPart) {
@@ -503,9 +484,7 @@ function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline
           for (const child of extractNestedCommands(unwrapped)) walkUnit(child);
         }
       }
-    } finally {
-      visiting.delete(unit);
-    }
+    } finally { visiting.delete(unit); }
   }
   walkUnit(clean);
   return stopped;
@@ -601,9 +580,7 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
   if (bin === "rm" || bin === "unlink" || bin === "shred" || bin === "truncate") {
     return firstPositionalHit(args, bin === "truncate" ? "-s" : null) || (bin === "truncate" ? firstPositionalHit(args, "--size") : null);
   }
-  if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) {
-    return firstPositionalHit(args);
-  }
+  if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) return firstPositionalHit(args);
   if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) {
     const code = args.join(" ");
     if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes)\b/.test(code)) {
@@ -637,8 +614,7 @@ function checkGitCommand(parsedGit, protectedList, root) {
   }
   const git = parsedGit.args;
   if (git.length === 0) return null;
-  const sub = git[0]?.toLowerCase(), rest = git.slice(1), restLower = rest.map((w) => w.toLowerCase());
-  const hasShortForce = (w) => /^-[a-z]*f/.test(w);
+  const sub = git[0]?.toLowerCase(), rest = git.slice(1), restLower = rest.map((w) => w.toLowerCase()), hasShortForce = (w) => /^-[a-z]*f/.test(w);
 
   if (sub === "reset" && restLower.includes("--hard")) return "`git reset --hard` discards uncommitted work irreversibly";
   if (sub === "merge" && restLower.includes("--no-verify")) return "`git merge --no-verify` bypasses verification hooks";
@@ -697,9 +673,7 @@ function checkGitCommand(parsedGit, protectedList, root) {
   return null;
 }
 
-const DANGEROUS_RM_TARGETS = new Set([
-  "/", "~", ".", "..", "*", "$home", "${home}", "$pwd", "${pwd}", os.homedir().replace(/\\/g, "/").toLowerCase(),
-]);
+const DANGEROUS_RM_TARGETS = new Set(["/", "~", ".", "..", "*", "$home", "${home}", "$pwd", "${pwd}", os.homedir().replace(/\\/g, "/").toLowerCase()]);
 
 function checkRmCommand(bin, args) {
   if (!/^(rm|remove-item|ri|del|rd|rmdir)$/.test(bin)) return null;
@@ -713,13 +687,10 @@ function checkRmCommand(bin, args) {
   if (!recursive) return null;
   for (const t of targets) {
     let norm = t.replace(/\\/g, "/");
-    if (norm === "/*") norm = "/";
-    else if (norm.endsWith("/*")) norm = norm.slice(0, -2) || "/";
+    if (norm === "/*") norm = "/"; else if (norm.endsWith("/*")) norm = norm.slice(0, -2) || "/";
     if (norm !== "~" && !norm.startsWith("$")) norm = path.posix.normalize(norm);
     const low = (norm.length > 1 ? norm.replace(/\/+$/, "") : norm).toLowerCase();
-    if (DANGEROUS_RM_TARGETS.has(low) || /^[a-z]:[\\/]?$/.test(low)) {
-      return "a recursive delete of a root, the home directory or the whole project";
-    }
+    if (DANGEROUS_RM_TARGETS.has(low) || /^[a-z]:[\\/]?$/.test(low)) return "a recursive delete of a root, the home directory or the whole project";
   }
   return null;
 }
@@ -751,8 +722,7 @@ function isSecretArg(tok) {
  * @param {{ protectedPaths?: string[], root?: string | null }} [options]
  */
 export function refusalFor(command, options = {}) {
-  const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md");
-  const root = options.root ?? null;
+  const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
   const envMap = new Map(), envUnresolved = new Map();
 
   return visitCommand(command, {
@@ -762,9 +732,7 @@ export function refusalFor(command, options = {}) {
       let sawCodec = false;
       for (const stage of stages) {
         const bins = segments(stage).map((s) => unwrapCommandTokens(tokenizeShellArgs(s, envMap)).bin).filter(Boolean);
-        if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) {
-          return "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection";
-        }
+        if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) return "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection";
         if (bins.some((b) => PIPE_CODEC_BINS.has(b))) sawCodec = true;
       }
       return null;
@@ -772,9 +740,7 @@ export function refusalFor(command, options = {}) {
     onPart: ({ part, tokens, unwrapped }) => {
       if (tokens.length === 0) return null;
       const protectedHit = checkProtectedMutation(tokens, unwrapped, protectedList, root);
-      if (protectedHit) {
-        return { result: `${protectedHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
-      }
+      if (protectedHit) return { result: `${protectedHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
       const git = normalizeGitSubcommand(unwrapped);
       if (git) { const gitWhy = checkGitCommand(git, protectedList, root); if (gitWhy) return { result: gitWhy }; }
       const { bin, args } = unwrapped;
@@ -801,6 +767,38 @@ export function refusalFor(command, options = {}) {
       return null;
     },
   });
+}
+
+/**
+ * File-write perimeter guard shared by project `guard-docs` and global `guard-write` hooks.
+ * Allows Antigravity brain artifacts inside `~/.gemini/antigravity/brain/` (excluding secrets) and
+ * blocks out-of-workspace writes, `.git` hooks/config/info, secret files, and unapproved `PROTECTED.txt` edits.
+ */
+export function writeRefusalFor(target, root, { hasDecision = false } = {}) {
+  if (!target) return null;
+  const baseRoot = root ? path.resolve(root) : process.cwd();
+  const absTarget = path.resolve(baseRoot, String(target).replace(/\\/g, "/"));
+  const absBase = path.posix.basename(absTarget.replace(/\\/g, "/"));
+  const brainRoot = path.resolve(os.homedir(), ".gemini", "antigravity", "brain");
+  const brainRelRaw = path.relative(brainRoot, absTarget), brainRel = brainRelRaw.split(path.sep).join("/");
+  if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretName(absBase)) {
+    return null;
+  }
+  const relRaw = path.relative(baseRoot, absTarget), rel = relRaw.split(path.sep).join("/");
+  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) {
+    return `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`;
+  }
+  if (/^\.git\/(?:hooks(?:\/|$)|config$|info(?:\/|$))/i.test(rel)) {
+    return `Blocked: modifying ${rel} is refused (git hooks and config are protected).`;
+  }
+  if (isSecretName(absBase)) {
+    return `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`;
+  }
+  if (rel.toLowerCase() !== "docs/decisions.md" && loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase())) {
+    const approved = typeof hasDecision === "function" ? hasDecision() : hasDecision;
+    if (!approved) return `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`;
+  }
+  return null;
 }
 
 const INTERP_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file", "--inspect", "--inspect-brk", "--max-old-space-size", "-m", "-W", "-X", "-o", "+o"]);
@@ -864,17 +862,14 @@ export function sandboxRequirementFor(command, options = {}) {
   const envMap = new Map(), envUnresolved = new Map();
 
   return visitCommand(trimmed, {
-    envMap,
-    envUnresolved,
+    envMap, envUnresolved,
     onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
       const { bin, rawBin, args, argOffset } = unwrapped;
       if (!bin) return null;
       if (isSandboxInvocation(bin, args, root)) return { stopSubtree: true };
       const wrap = (reason) => ({
         reason,
-        wrappedCommand: !hasShellOps && argOffset === 1
-          ? `node ${sandboxScript} -- ${trimmed}`
-          : `node ${sandboxScript} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+        wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} -- ${trimmed}` : `node ${sandboxScript} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
       });
       const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
 
@@ -884,14 +879,10 @@ export function sandboxRequirementFor(command, options = {}) {
       }
       if (bin === "eval" || isInlineEvalCommand(bin, args)) {
         const hasShellSub = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0;
-        if (hasShellSub || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) {
-          return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`) };
-        }
+        if (hasShellSub || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`) };
       }
       const scriptArg = findExternalScriptArg(bin, args, rawBin);
-      if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) {
-        return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`) };
-      }
+      if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`) };
       for (let i = 0; i < tokens.length - 1; i++) {
         if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) {
           const bad = firstBadVar(unresolvedList?.[i + 1]);
@@ -920,10 +911,7 @@ export function firstCall(sessionId, hook = "start") {
   if (!sessionId) return true;
   const file = path.join(STATE, `seen-${hook}.json`), seen = readJsonSafe(file, []);
   if (Array.isArray(seen) && seen.includes(sessionId)) return false;
-  updateJsonState(file, (prev) => {
-    const list = Array.isArray(prev) ? prev : [];
-    return list.includes(sessionId) ? list : [...list, sessionId].slice(-200);
-  });
+  updateJsonState(file, (prev) => { const list = Array.isArray(prev) ? prev : []; return list.includes(sessionId) ? list : [...list, sessionId].slice(-200); });
   return true;
 }
 

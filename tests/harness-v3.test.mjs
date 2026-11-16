@@ -851,7 +851,15 @@ test("24. Tiered Fail-Closed: PreToolUse hooks deny on malformed JSON while life
 test("25. guard-docs and global guard-write block out-of-workspace, .git/hooks, and secret file writes", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "harness-guard-write-"));
   try {
-    const blockedTargets = ["../../outside.txt", ".git/hooks/pre-commit", ".git/config", ".env"];
+    const blockedTargets = [
+      "../../outside.txt",
+      ".git/hooks/pre-commit",
+      ".git/config",
+      ".env",
+      path.join(os.homedir(), ".gemini", "antigravity", "brain", "..", "..", ".agent-harness", "core.mjs"),
+      path.join(os.homedir(), ".gemini", "antigravity", "brain", "conv-1", ".env"),
+      "src/.gemini/antigravity/brain/.env",
+    ];
     for (const target of blockedTargets) {
       const docRes = evalGuardDocs({ tool_input: { file_path: target } }, dir);
       assert.equal(docRes.status, 2, `evalGuardDocs must block ${target}`);
@@ -874,7 +882,10 @@ test("25. guard-docs and global guard-write block out-of-workspace, .git/hooks, 
       );
     }
 
-    const allowedTargets = ["/.gemini/antigravity/brain/conv-1/plan.md", ".env.example"];
+    const allowedTargets = [
+      path.join(os.homedir(), ".gemini", "antigravity", "brain", "conv-1", "plan.md"),
+      ".env.example",
+    ];
     for (const target of allowedTargets) {
       const docRes = evalGuardDocs({ tool_input: { file_path: target } }, dir);
       assert.equal(docRes.status, 0, `evalGuardDocs must allow ${target}`);

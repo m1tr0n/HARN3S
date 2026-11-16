@@ -79,3 +79,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Prefixing `sandbox-run.mjs` without `bash -c` on compound/env-prefixed commands, relying solely on static string matching in `userspace-confinement` without physical secret vaulting, or checking only `test()` block counts without assertion and title floors.
 - **Status:** active.
 
+## 2026-11-16 — Harden write guard artifact boundary & deduplicate writeRefusalFor
+
+- **Decision:** Extracted shared `writeRefusalFor(target, root, { hasDecision = false } = {})` into `harness/global/core.mjs` and replaced the duplicated write-perimeter checks in `.claude/hooks/guard-docs.mjs`, `harness/global/agy-global.mjs`, and `harness/global/claude-global.mjs` with calls to `writeRefusalFor`. Replaced the unresolved `normTarget.includes("/.gemini/antigravity/brain/")` substring check with resolved path containment against `brainRoot = path.resolve(os.homedir(), ".gemini", "antigravity", "brain")`, allowing writes only when `path.relative(brainRoot, absTarget)` is non-empty, does not start with `..`, is not absolute, and `!isSecretName(basename(absTarget))`.
+- **Why:** Post-v3.6 security review of `cb2cca7` found that an unresolved `normTarget.includes("/.gemini/antigravity/brain/")` substring allowed path-traversal escapes such as `/home/user/.gemini/antigravity/brain/../../.agent-harness/core.mjs` and workspace-relative paths such as `src/.gemini/antigravity/brain/.env`, while triplicating write-guard logic across project and global hooks.
+- **Rejected alternatives:** Keeping substring matching on unresolved paths or maintaining three separate copies of the write-perimeter rules across `guard-docs.mjs`, `agy-global.mjs`, and `claude-global.mjs`.
+- **Status:** active.
+
+
