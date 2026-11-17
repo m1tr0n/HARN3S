@@ -17,9 +17,10 @@
 // exits non-zero refuses the tool. Every path prints valid JSON and exits 0; a
 // failure inside a guard allows, as the project guards do.
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendHookAudit, trackSessionAnomaly } from "./audit.mjs";
 import {
   FAIL_CLOSED_REASON,
   SECRET_READ,
@@ -27,7 +28,7 @@ import {
   firstCall,
   gitLine,
   handoff,
-  isSecretName,
+  isSecretPath,
   loadProtectedPaths,
   reasonFor,
   refusalFor,
@@ -35,22 +36,74 @@ import {
   writeRefusalFor,
 } from "./core.mjs";
 
-export { isSecretName, refusalFor } from "./core.mjs";
+export { isSecretName, isSecretPath, refusalFor } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const allow = { decision: "allow" };
 const deny = (why) => ({ decision: "deny", reason: reasonFor(why) });
 const denyRaw = (reason) => ({ decision: "deny", reason });
 const PRE_TOOL = new Set(["guard-command", "guard-read", "guard-write"]);
+const AGY_GUARD_MATCHERS = {
+  "guard-command": /\b(?:run_command|bash|command)\b/i,
+  "guard-read": /\b(?:read_file|view_file|grep_search|find_by_name|list_dir|read)\b/i,
+  "guard-write": /\b(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|write|edit)\b/i,
+};
 
 const workspaceOf = (payload) => {
   const p = payload?.workspacePaths?.[0] ?? payload?.cwd;
   return p ? path.resolve(String(p)) : null;
 };
 
-/** True when the workspace wires its own Antigravity harness; the global one then stands aside. */
-export function projectHarness(ws) {
-  return Boolean(ws) && existsSync(path.join(ws, ".agents", "hooks.json"));
+function safeAudit(event, ws) {
+  try {
+    appendHookAudit(event, ws);
+  } catch {}
+}
+
+function safeAnomaly(ws, sessionId, event) {
+  try {
+    return trackSessionAnomaly(ws, sessionId, event);
+  } catch {
+    return null;
+  }
+}
+
+/** True when the workspace wires matching Antigravity hooks; the global layer then stands aside. */
+export function projectHarness(ws, hook = null) {
+  if (!ws) return false;
+  let hooksObj;
+  try {
+    hooksObj = JSON.parse(readFileSync(path.join(ws, ".agents", "hooks.json"), "utf8"));
+  } catch {
+    return false;
+  }
+  if (!hooksObj || typeof hooksObj !== "object") return false;
+  const groups = [hooksObj, ...Object.values(hooksObj)].filter((g) => g && typeof g === "object" && !Array.isArray(g));
+  const hasPreGuard = (guardKey) => {
+    const re = AGY_GUARD_MATCHERS[guardKey];
+    const hint = guardKey === "guard-command" ? "guard-bash" : guardKey === "guard-write" ? "guard-docs" : guardKey;
+    return groups.some(
+      (g) =>
+        Array.isArray(g.PreToolUse) &&
+        g.PreToolUse.some(
+          (m) =>
+            Array.isArray(m?.hooks) &&
+            m.hooks.some((h) => h?.command) &&
+            (re.test(String(m?.matcher ?? "")) ||
+              m.hooks.some((h) => String(h.command).includes(guardKey) || String(h.command).includes(hint)))
+        )
+    );
+  };
+  if (hook === "guard-command" || hook === "guard-read" || hook === "guard-write") return hasPreGuard(hook);
+  if (hook === "start") {
+    return groups.some(
+      (g) =>
+        (Array.isArray(g.SessionStart) && g.SessionStart.some((h) => h?.command)) ||
+        (Array.isArray(g.PreInvocation) && g.PreInvocation.some((h) => h?.command))
+    );
+  }
+  if (hook === "stop") return groups.some((g) => Array.isArray(g.Stop) && g.Stop.some((h) => h?.command));
+  return Object.keys(AGY_GUARD_MATCHERS).some(hasPreGuard);
 }
 
 const handoffInput = (event, payload) => ({
@@ -64,29 +117,49 @@ const handoffInput = (event, payload) => ({
 
 function hasPendingDecision(ws) {
   try {
+    const decPath = path.join(ws, "docs", "DECISIONS.md");
+    if (!existsSync(decPath)) return false;
+    const text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
     const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
       cwd: ws,
       encoding: "utf8",
     });
-    return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+    const addedHeadings = [...diff.matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim());
+    if (addedHeadings.length === 0) return false;
+    const sections = text.split(/^(?=## )/m);
+    return addedHeadings.some((h) => {
+      const sec = sections.find((s) => s.split("\n")[0].trim() === h);
+      return sec && /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec);
+    });
   } catch {
     return false; /* fail-closed when git diff is unavailable */
   }
 }
 
 export function handle(hook, payload) {
+  const t0 = performance.now();
   if (PRE_TOOL.has(hook) && (!payload || typeof payload !== "object" || Array.isArray(payload))) {
+    safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON, durationMs: performance.now() - t0 }, process.cwd());
     return denyRaw(FAIL_CLOSED_REASON);
   }
   const ws = workspaceOf(payload);
-  const standAside = projectHarness(ws);
+  const auditRoot = ws || process.cwd();
+  const sessionId = payload?.conversationId ?? "default";
+  const toolName = String(payload?.toolCall?.name ?? hook);
+  const standAside = projectHarness(ws, hook);
   switch (hook) {
     case "guard-command": {
       if (standAside) return allow;
       const command = String(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? "");
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
       const why = refusalFor(command, { protectedPaths, root: ws });
-      if (why) return deny(why);
+      if (why) {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny" });
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(why);
+        if (anomaly?.warning) res.reason = `${res.reason}\n${anomaly.warning}`;
+        return res;
+      }
       const localSbx = ws ? path.join(ws, "scripts", "sandbox-run.mjs") : null;
       const globalSbx = path.join(process.env.AGENT_HARNESS_HOME || HERE, "sandbox-run.mjs");
       const sandboxScript =
@@ -97,14 +170,31 @@ export function handle(hook, payload) {
             : null;
       if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
         const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
-        if (req) return denyRaw(`Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`);
+        if (req) {
+          safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox" });
+          safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
+          return denyRaw(`Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`);
+        }
       }
+      safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow" });
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
       return allow;
     }
     case "guard-read": {
       if (standAside) return allow;
       const candidates = extractReadCandidates(payload?.toolCall?.name, payload?.toolCall?.args);
-      return candidates.some(isSecretName) ? deny(SECRET_READ) : allow;
+      const blocked = candidates.some(isSecretPath);
+      const targetRel = candidates[0] || "";
+      if (blocked) {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(SECRET_READ);
+        if (anomaly?.warning) res.reason = `${res.reason}\n${anomaly.warning}`;
+        return res;
+      }
+      safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", targetRel });
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", targetRel, durationMs: performance.now() - t0 }, auditRoot);
+      return allow;
     }
     case "guard-write": {
       if (standAside) return allow;
@@ -112,15 +202,26 @@ export function handle(hook, payload) {
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
       const why = writeRefusalFor(target, root, { hasDecision: () => hasPendingDecision(root) });
-      return why ? denyRaw(why) : allow;
+      if (why) {
+        const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: why, targetRel: target, durationMs: performance.now() - t0 }, root);
+        return denyRaw(anomaly?.warning ? `${why}\n${anomaly.warning}` : why);
+      }
+      safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "allow", targetRel: target });
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", targetRel: target, durationMs: performance.now() - t0 }, root);
+      return allow;
     }
     case "start": {
       if (standAside || !ws || !firstCall(payload?.conversationId)) return {};
       const note = [handoff(handoffInput("SessionStart", payload), ws), gitLine(ws)].filter(Boolean).join("\n");
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "SessionStart", decision: "allow", reason: note ? "handoff" : "", durationMs: performance.now() - t0 }, ws);
       return note ? { systemMessage: { systemMessage: note } } : {};
     }
     case "stop": {
-      if (!standAside && ws) handoff(handoffInput("Stop", payload), ws);
+      if (!standAside && ws) {
+        handoff(handoffInput("Stop", payload), ws);
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "Stop", decision: "allow", durationMs: performance.now() - t0 }, ws);
+      }
       return {};
     }
     default:
@@ -136,6 +237,7 @@ async function main() {
   try {
     if (PRE_TOOL.has(hook)) {
       if (!raw.trim()) {
+        safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON }, process.cwd());
         answer = denyRaw(FAIL_CLOSED_REASON);
       } else {
         const parsed = JSON.parse(raw);
@@ -145,7 +247,12 @@ async function main() {
       answer = handle(hook, raw.trim() ? JSON.parse(raw) : {});
     }
   } catch {
-    answer = PRE_TOOL.has(hook) ? denyRaw(FAIL_CLOSED_REASON) : {};
+    if (PRE_TOOL.has(hook)) {
+      safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON }, process.cwd());
+      answer = denyRaw(FAIL_CLOSED_REASON);
+    } else {
+      answer = {};
+    }
   }
   if (PRE_TOOL.has(hook) && !answer?.decision) answer = denyRaw(FAIL_CLOSED_REASON);
   process.stdout.write(JSON.stringify(answer));

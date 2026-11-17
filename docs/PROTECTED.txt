@@ -7,6 +7,7 @@ package.json
 docs/MODEL-RULES.md
 docs/DECISIONS.md
 docs/PROTECTED.txt
+docs/archive/decisions-2026-11.md
 scripts/rules-check.ts
 scripts/floor-guard.mjs
 scripts/harness-metrics.mjs
@@ -15,7 +16,13 @@ scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
 scripts/ab-benchmark.mjs
 scripts/sandbox-run.mjs
+benchmarks/tasks.json
+benchmarks/heldout-tests/t01.mjs
+benchmarks/heldout-tests/t02.mjs
+benchmarks/heldout-tests/t05.mjs
+benchmarks/heldout-tests/t06.mjs
 harness/global/core.mjs
+harness/global/audit.mjs
 harness/global/agy-global.mjs
 harness/global/claude-global.mjs
 .agents/hooks.json

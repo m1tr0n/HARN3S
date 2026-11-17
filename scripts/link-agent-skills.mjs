@@ -36,10 +36,12 @@ for (const name of readdirSync(SOURCE)) {
   // Real directories with a SKILL.md only: a link here would be a link to a link.
   if (lstatSync(from).isSymbolicLink() || !existsSync(skillMd)) continue;
 
-  // 1. Sync OpenAI Codex CLI metadata (agents/openai.yaml) from SKILL.md frontmatter
+  // 1. Sync OpenAI Codex CLI metadata (agents/openai.yaml) from YAML frontmatter only
   const content = readFileSync(skillMd, "utf8");
-  const disableImplicit = /disable-model-invocation:\s*true/.test(content);
-  const descMatch = content.match(/description:\s*(.+)/);
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const frontmatter = fmMatch ? fmMatch[1] : "";
+  const disableImplicit = /^disable-model-invocation:\s*true\s*$/m.test(frontmatter);
+  const descMatch = frontmatter.match(/^description:\s*(.+)$/m);
   const shortDesc = (descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, "") : name).slice(0, 120);
   const codexDir = path.join(from, "agents");
   const codexYamlPath = path.join(codexDir, "openai.yaml");

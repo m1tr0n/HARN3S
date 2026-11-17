@@ -1,7 +1,7 @@
 # Coding Standards & Review Rubric (Critic Context)
 
 > **Context Pressure Separation (`mattpocock/skills` + `google/elephant-goldfish-model`):**
-> This file is read primarily by the zero-context **Goldfish Critic** (`agents/goldfish-critic.md` / `maker-checker` skill) during code and specification review, when context pressure is low (inspecting only `git diff` and target files). Do not bloat `docs/MODEL-RULES.md` with language-specific style rules; add them here via `/retro` or `harness-optimizer`.
+> This file is read primarily by the zero-context **Goldfish Critic** (`agents/goldfish-critic.md` / `maker-checker` skill) during code and specification review, when context pressure is low (inspecting only `git diff` and target files). Do not bloat `docs/MODEL-RULES.md` with language-specific style rules; add them here via `harness-optimizer`.
 
 ## 1. Module Depth & Architecture (Ousterhout Principle)
 - **Prefer Deep Modules over Shallow Wrappers:** A module should have a narrow, simple interface hiding substantial implementation complexity. Reject pass-through functions, single-method wrapper classes, or premature abstractions that add indirection without hiding complexity.

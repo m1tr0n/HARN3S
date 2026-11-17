@@ -6,7 +6,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { FAIL_CLOSED_REASON, SECRET_READ, extractReadCandidates, isSecretName, reasonFor } from "../../harness/global/core.mjs";
+import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
+import { FAIL_CLOSED_REASON, SECRET_READ, extractReadCandidates, isSecretName, isSecretPath, reasonFor } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -18,6 +19,9 @@ const denyOutput = (reason) => ({
     permissionDecisionReason: reason,
   },
 });
+
+const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
+const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
 function loadReadDenyRules(root) {
   try {
@@ -36,7 +40,7 @@ export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
   for (const val of candidates) {
     if (typeof val !== "string" || !val.trim()) continue;
     const norm = val.replace(/\\/g, "/");
-    if (isSecretName(norm)) return path.posix.basename(norm);
+    if (isSecretPath(norm)) return isSecretName(norm) ? path.posix.basename(norm) : norm;
     try {
       const rel = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
       const hit = deniedList.find((d) => rel.toLowerCase() === d);
@@ -46,20 +50,38 @@ export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
   return null;
 }
 
-export function evaluate(payload = {}, root = DEFAULT_ROOT) {
+export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
+  const t0 = performance.now();
+  const shouldAudit = opts?.audit !== false;
+  const sessionId = payload?.session_id || payload?.conversationId || "default";
+  const shell = payload?.shell || "claude-code";
   const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
   const toolName = String(payload?.tool_name ?? payload?.toolCall?.name ?? "");
   const candidates = extractReadCandidates(toolName, input);
   const hit = checkReadPaths(candidates, root);
-  if (!hit) return { status: 0, output: {} };
+  const targetRel = candidates[0] || hit || "";
+  if (!hit) {
+    if (shouldAudit) {
+      safeAnomaly(root, sessionId, { hook: "guard-read", tool: toolName || "Read", decision: "allow", targetRel });
+      safeAudit({ session: sessionId, shell, hook: "guard-read", tool: toolName || "Read", decision: "allow", targetRel, durationMs: performance.now() - t0 }, root);
+    }
+    return { status: 0, output: {} };
+  }
 
+  let reason = `${reasonFor(`${hit} — ${SECRET_READ}`)}`;
+  if (shouldAudit) {
+    const anomaly = safeAnomaly(root, sessionId, { hook: "guard-read", tool: toolName || "Read", decision: "deny", targetRel });
+    if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
+    safeAudit({ session: sessionId, shell, hook: "guard-read", tool: toolName || "Read", decision: "deny", reason: `${hit} — secret read`, targetRel, durationMs: performance.now() - t0 }, root);
+  }
   return {
     status: 0,
-    output: denyOutput(`${reasonFor(`${hit} — ${SECRET_READ}`)}`),
+    output: denyOutput(reason),
   };
 }
 
 function failClosed() {
+  safeAudit({ hook: "guard-read", shell: "claude-code", tool: "Read", decision: "deny", reason: FAIL_CLOSED_REASON }, DEFAULT_ROOT);
   process.stdout.write(JSON.stringify(denyOutput(FAIL_CLOSED_REASON)));
   process.stderr.write(FAIL_CLOSED_REASON);
   process.exitCode = 2;

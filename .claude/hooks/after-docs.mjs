@@ -27,7 +27,11 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
 import { loadProtectedPaths } from "../../harness/global/core.mjs";
+
+const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
+const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
 // Text this repository writes. Binary is excluded by extension rather than by
 // sniffing: `.gitattributes` already lists the binary types (png, jpg, webp,
@@ -131,7 +135,11 @@ function makeResult(text) {
   };
 }
 
-export function evaluate(parsed = {}, root = ROOT) {
+export function evaluate(parsed = {}, root = ROOT, opts = {}) {
+  const t0 = performance.now();
+  const shouldAudit = opts?.audit !== false;
+  const sessionId = parsed?.session_id || parsed?.conversationId || "default";
+  const shell = parsed?.shell || "claude-code";
   const input = parsed?.tool_input ?? parsed?.toolCall?.args ?? {};
   const file = parsed?.tool_response?.filePath || input.file_path || input.TargetFile || input.Path || input.path || "";
   const toolName = parsed?.tool_name ?? parsed?.toolCall?.name ?? "";
@@ -142,7 +150,25 @@ export function evaluate(parsed = {}, root = ROOT) {
 
   const converted = normaliseLineEndings(absolute);
   const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute, root);
-  const withNote = (text) => [rewriteNote, text].filter(Boolean).join("\n\n");
+  const anomaly = safeAnomaly(root, sessionId, { hook: "after-docs", tool: toolName || "Write", targetRel: rel, isEdit: true });
+  const withNote = (text) => [rewriteNote, text, anomaly?.warning].filter(Boolean).join("\n\n");
+  const emit = (text) => {
+    const res = makeResult(withNote(text));
+    const ctx = res.output?.hookSpecificOutput?.additionalContext || "";
+    if (shouldAudit) {
+      safeAudit({
+        session: sessionId,
+        shell,
+        hook: "after-docs",
+        tool: toolName || "Write",
+        decision: ctx ? "warn" : "allow",
+        reason: ctx.slice(0, 120),
+        targetRel: rel,
+        durationMs: performance.now() - t0,
+      }, root);
+    }
+    return res;
+  };
 
   const watched = ["docs/SESSION.md", ...loadProtectedPaths(root)];
 
@@ -150,12 +176,12 @@ export function evaluate(parsed = {}, root = ROOT) {
     const crlf = converted
       ? `Line endings in ${rel} were CRLF and were converted to LF (.gitattributes pins the repo to LF).`
       : null;
-    return makeResult(withNote(crlf));
+    return emit(crlf);
   }
 
   const checker = path.join(root, "scripts", "rules-check.ts");
   const tsx = path.join(root, "node_modules", "tsx", "dist", "cli.mjs");
-  if (!existsSync(checker)) return makeResult(withNote(null));
+  if (!existsSync(checker)) return emit(null);
 
   try {
     const args = existsSync(tsx) ? [tsx, checker] : [checker];
@@ -165,7 +191,7 @@ export function evaluate(parsed = {}, root = ROOT) {
       timeout: 15_000,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     });
-    return makeResult(withNote(null));
+    return emit(null);
   } catch (e) {
     const out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
     const failing = out
@@ -173,16 +199,12 @@ export function evaluate(parsed = {}, root = ROOT) {
       .filter((l) => /FAIL|❌|chars >/.test(l))
       .join("\n");
     if (!failing) {
-      return makeResult(
-        withNote(
-          `rules:check could NOT RUN after editing ${rel} (no verdict, not a failure). ` +
-            `Run \`npm run rules:check\` by hand.${out ? `\n${out.slice(-400)}` : ""}`
-        )
+      return emit(
+        `rules:check could NOT RUN after editing ${rel} (no verdict, not a failure). ` +
+          `Run \`npm run rules:check\` by hand.${out ? `\n${out.slice(-400)}` : ""}`
       );
     }
-    return makeResult(
-      withNote(`rules:check is RED after editing ${rel} — fix it now rather than at commit time:\n${failing}`)
-    );
+    return emit(`rules:check is RED after editing ${rel} — fix it now rather than at commit time:\n${failing}`);
   }
 }
 
@@ -193,6 +215,7 @@ async function main() {
   try {
     parsed = payload ? JSON.parse(payload) : {};
   } catch {
+    safeAudit({ hook: "after-docs", shell: "claude-code", tool: "Write", decision: "warn", reason: "malformed PostToolUse payload (fail-open)" }, ROOT);
     process.stdout.write("{}");
     return;
   }

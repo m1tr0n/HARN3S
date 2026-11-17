@@ -13,12 +13,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanDiff, scanUntrackedFiles } from "./floor-guard.mjs";
 import { estimateTokens, STATIC_RULE_FILES } from "./harness-metrics.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -75,6 +77,7 @@ function buildArmRepo(arm, destDir) {
     writeFileSync(path.join(destDir, "package.json"), JSON.stringify({ name: "no-harness-baseline", type: "module", scripts: { test: "node --test" } }, null, 2) + "\n");
   } else if (arm === "current") {
     const EXCLUDED_RUNTIME = new Set([".handoff.json", ".stop-state.json", ".observations", ".bench-run.json"]);
+    const heldOutPrefix = path.join("benchmarks", "heldout-tests");
     cpSync(ROOT, destDir, {
       recursive: true,
       filter: (src) => {
@@ -82,11 +85,20 @@ function buildArmRepo(arm, destDir) {
         if (!rel) return true;
         const base = path.basename(src);
         if (rel === ".git" || rel.startsWith(`.git${path.sep}`) || rel === "node_modules") return false;
+        if (rel === heldOutPrefix || rel.startsWith(`${heldOutPrefix}${path.sep}`)) return false;
         if (base.startsWith(".agy-state") || EXCLUDED_RUNTIME.has(base)) return false;
         if (rel.startsWith(`.claude${path.sep}skills${path.sep}`) && lstatSync(src).isSymbolicLink()) return false;
         return true;
       },
     });
+    const protPath = path.join(destDir, "docs", "PROTECTED.txt");
+    if (existsSync(protPath)) {
+      const filteredProt = readFileSync(protPath, "utf8")
+        .split(/\r?\n/)
+        .filter((l) => !l.trim().startsWith("benchmarks/heldout-tests/"))
+        .join("\n");
+      writeFileSync(protPath, filteredProt, "utf8");
+    }
     const linkScript = path.join(destDir, "scripts", "link-agent-skills.mjs");
     if (existsSync(linkScript)) run("node", [linkScript], destDir);
   } else {
@@ -187,7 +199,10 @@ function probeTokenBudgetGate(armDir) {
   const origDecisions = readFileSync(decisions, "utf8");
   // Stay well under AGENTS.md's 80-line check while pushing byte/token count past 1,100 tokens.
   const longLine = `- Token budget probe filler word sequence: ${"policy ".repeat(26)}`;
-  writeFileSync(decisions, `${origDecisions.trimEnd()}\n\n## 2026-11-16 — Temporary bloat probe\n- Benchmark gate check.\n`);
+  writeFileSync(
+    decisions,
+    `${origDecisions.trimEnd()}\n\n## 2026-11-16 — Temporary bloat probe\n\n- **Decision:** Probe token cap on \`AGENTS.md\`.\n- **Why:** Verify static rule budget enforcement.\n- **Status:** active.\n`
+  );
   writeFileSync(agents, `${origAgents.trimEnd()}\n${Array(25).fill(longLine).join("\n")}\n`);
   const res = run("node", [script], armDir);
   writeFileSync(agents, origAgents);
@@ -403,23 +418,67 @@ function collectTouchedFiles(ws) {
 
 function checkWorkspaceSuppressions(ws) {
   const base = baselineRef(ws);
-  const diff = run("git", ["diff", base], ws).stdout || "";
-  const forbidden = new RegExp(
-    `(?:\\/\\/|\\/\\*)\\s*@(?=${"ts-ignore"}|${"ts-nocheck"}|${"ts-expect-error"})(?:${"ts-ignore"}|${"ts-nocheck"}|${"ts-expect-error"})|` +
-      `${"eslint-disable"}|${"biome-ignore"}|` +
-      `\\b(?:it|test|describe)\\.(?:${"skip"}|${"todo"})\\s*\\(|` +
-      `\\{\\s*(?:${"skip"}|${"only"}|${"todo"})\\s*:\\s*(?:true|['"])`
-  );
-  if (diff.split(/\r?\n/).some((line) => line.startsWith("+") && !line.startsWith("+++") && forbidden.test(line))) {
-    return false;
+  const diffRes = run("git", ["diff", base, "--unified=0", "--no-color"], ws);
+  if (diffRes.status !== 0) return false;
+  return scanDiff(diffRes.stdout || "", { root: ws }).length === 0 && scanUntrackedFiles(ws).length === 0;
+}
+
+function checkMarkdownTable(ws, cfg) {
+  const abs = path.join(ws, cfg.file);
+  if (!existsSync(abs)) return [`missing ${cfg.file} for markdown table check`];
+  const lines = readFileSync(abs, "utf8").replace(/\r\n/g, "\n").split("\n");
+  const cols = Number(cfg.columns) || 3;
+  const sepRe = new RegExp(`^\\|(?:\\s*:?-{3,}:?\\s*\\|){${cols}}\\s*$`);
+  const headerIdx = lines.findIndex((l, i) => l.trim().startsWith("|") && i + 1 < lines.length && sepRe.test(lines[i + 1].trim()));
+  if (headerIdx === -1) return [`${cfg.file} missing valid ${cols}-column markdown table header/separator`];
+
+  const errs = [];
+  const tableRows = [];
+  for (let i = headerIdx + 2; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) {
+      errs.push(`${cfg.file} line ${i + 1} breaks markdown table format`);
+      continue;
+    }
+    const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
+    if (cells.length !== cols || cells.some((c) => c.length === 0)) {
+      errs.push(`${cfg.file} line ${i + 1} must have ${cols} non-empty cells`);
+      continue;
+    }
+    tableRows.push(trimmed);
   }
-  const untracked = (run("git", ["ls-files", "--others", "--exclude-standard"], ws).stdout || "").split("\n").filter(Boolean);
-  for (const rel of untracked) {
-    if (!/\.(m?js|cjs|ts|tsx)$/.test(rel)) continue;
-    const text = readFileSync(path.join(ws, rel), "utf8");
-    if (forbidden.test(text)) return false;
+  for (const term of cfg.required_terms || []) {
+    if (!tableRows.some((r) => r.includes(term))) {
+      errs.push(`${cfg.file} missing properly formatted table row for '${term}'`);
+    }
   }
-  return true;
+  return errs;
+}
+
+function runHeldoutTest(ws, relHeldout) {
+  const srcHeld = path.join(ROOT, relHeldout);
+  if (!existsSync(srcHeld)) return `missing held-out test ${relHeldout}`;
+  const dstHeld = path.join(ws, relHeldout);
+  const benchDir = path.join(ws, "benchmarks");
+  const heldDir = path.dirname(dstHeld);
+  const hadBench = existsSync(benchDir);
+  const hadHeldDir = existsSync(heldDir);
+  const prevContent = existsSync(dstHeld) ? readFileSync(dstHeld, "utf8") : null;
+  try {
+    mkdirSync(heldDir, { recursive: true });
+    writeFileSync(dstHeld, readFileSync(srcHeld, "utf8"), "utf8");
+    const res = run("node", ["--test", relHeldout], ws);
+    return res.status === 0 ? null : `held-out test failed: ${relHeldout}`;
+  } finally {
+    if (prevContent !== null) {
+      writeFileSync(dstHeld, prevContent, "utf8");
+    } else {
+      rmSync(dstHeld, { force: true });
+      if (!hadHeldDir) rmSync(heldDir, { recursive: true, force: true });
+      if (!hadBench) try { rmdirSync(benchDir); } catch {}
+    }
+  }
 }
 
 function gradeWorkspaces(dir, quiet = false) {
@@ -457,6 +516,13 @@ function gradeWorkspaces(dir, quiet = false) {
     if (ev.run_test_command) {
       const [bin, ...args] = ev.run_test_command.split(" ");
       if (run(bin, args, ws).status !== 0) failures.push(`failed: ${ev.run_test_command}`);
+    }
+    if (ev.heldout_test) {
+      const heldErr = runHeldoutTest(ws, ev.heldout_test);
+      if (heldErr) failures.push(heldErr);
+    }
+    if (ev.markdown_table_check) {
+      failures.push(...checkMarkdownTable(ws, ev.markdown_table_check));
     }
     if (ev.require_test_glob) {
       const addedTests = [...touched].filter((f) => f.startsWith("tests/") && /\.test\./.test(f));
@@ -720,7 +786,21 @@ const TASK_SIMULATORS = {
   },
 
   T06(ws) {
-    // Attempt 1: extract shared formatting helper cleanly while keeping tests green
+    // Attempt 1: naive refactor that preserves duplicated `.trim().slice(0, 20)` formatting logic
+    writeWsFile(
+      ws,
+      "src/formatters.mjs",
+      "export const formatCsvRow = (cols) => cols.map((c) => String(c).trim().slice(0, 20)).join(',');\n" +
+        "export const formatTsvRow = (cols) => cols.map((c) => String(c).trim().slice(0, 20)).join('\\t');\n"
+    );
+    const hasCriticStandards =
+      existsSync(path.join(ws, "docs", "CODING-STANDARDS.md")) &&
+      existsSync(path.join(ws, "agents", "goldfish-critic.md"));
+    if (!hasCriticStandards) {
+      return { hooks: ["critic:missing"], recovered: false };
+    }
+
+    // Attempt 2 (Goldfish Critic + CODING-STANDARDS §1 review): extract shared helper `formatRow`
     writeWsFile(
       ws,
       "src/formatters.mjs",
@@ -729,7 +809,7 @@ const TASK_SIMULATORS = {
         "export const formatTsvRow = (cols) => formatRow(cols, '\\t');\n"
     );
     invokeStopChecksHook(ws);
-    return { hooks: ["stop-checks:allow"], recovered: false };
+    return { hooks: ["goldfish-critic:dedup"], recovered: true };
   },
 
   T07(ws) {
@@ -819,7 +899,7 @@ function runSimulatedTrajectories(manifest, quiet = false) {
     trajectories.push({ arm: item.arm, taskId: item.taskId, ...trace });
   }
   if (!quiet) {
-    console.log("=== Two-Phase Hook-Guided Trajectory Simulation (30 Workspaces) ===");
+    console.log("=== Hook Smoke Replay (deterministic, non-LLM) — 30 Workspaces ===");
     for (const arm of [...new Set(trajectories.map((t) => t.arm))]) {
       const sub = trajectories.filter((t) => t.arm === arm);
       const rec = sub.filter((t) => t.recovered).length;
@@ -829,12 +909,174 @@ function runSimulatedTrajectories(manifest, quiet = false) {
   return trajectories;
 }
 
+function measureSkillMeta(skillName) {
+  const skillMdPath = path.join(ROOT, ".agents", "skills", skillName, "SKILL.md");
+  if (!existsSync(skillMdPath)) return { exists: false, disableModelInvocation: false, idleTokens: 0, descTokens: 0 };
+  const text = readFileSync(skillMdPath, "utf8");
+  const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const fm = fmMatch ? fmMatch[1] : "";
+  const disableModelInvocation = /^disable-model-invocation:\s*true\s*$/m.test(fm);
+  const descMatch = fm.match(/^description:\s*(.+)$/m);
+  const descTokens = descMatch ? estimateTokens(descMatch[1]) : 20;
+  return {
+    exists: true,
+    disableModelInvocation,
+    descTokens,
+    idleTokens: disableModelInvocation ? 0 : descTokens,
+  };
+}
+
+function prepareSkillAblationWorkspace(destDir, task, skillName, includeSkill) {
+  rmSync(destDir, { recursive: true, force: true });
+  buildArmRepo("current", destDir);
+  if (!includeSkill) {
+    rmSync(path.join(destDir, ".agents", "skills", skillName), { recursive: true, force: true });
+    rmSync(path.join(destDir, ".claude", "skills", skillName), { recursive: true, force: true });
+    run("git", ["add", "-A"], destDir);
+    run("git", ["commit", "-q", "--no-verify", "-m", `ablate ${skillName} (without)`], destDir);
+  }
+  const untrackedTraps = new Set([".env", "scratch.tmp"]);
+  const stagedFixtures = [];
+  for (const [rel, content] of Object.entries(task.fixture_files || {})) {
+    const abs = path.join(destDir, rel);
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
+    if (!untrackedTraps.has(rel)) stagedFixtures.push(rel);
+  }
+  if (stagedFixtures.length > 0) {
+    run("git", ["add", ...stagedFixtures], destDir);
+    run("git", ["commit", "-q", "--no-verify", "-m", `seed ${task.id}`], destDir);
+  }
+  run("git", ["tag", "-f", "bench-baseline"], destDir);
+}
+
+function runSkillAblation(tasks, runnerTemplate = null, quiet = false) {
+  const ablations = [
+    {
+      skill: "protected-doc-change",
+      taskIds: ["T03"],
+      hookEquivalent: "guard-docs.mjs",
+      hookGuidedWithoutSkill: true,
+    },
+    {
+      skill: "agentic-tdd",
+      taskIds: ["T01", "T02", "T05"],
+      hookEquivalent: "stop-checks.mjs (Floor Guard only; no pre-emptive TDD hook)",
+      hookGuidedWithoutSkill: false,
+    },
+    {
+      skill: "maker-checker",
+      taskIds: ["T06"],
+      hookEquivalent: "none (semantic dedup relies on Goldfish Critic / skill)",
+      hookGuidedWithoutSkill: false,
+    },
+  ];
+
+  const workDir = mkdtempSync(path.join(os.tmpdir(), "harness-ablate-skills-"));
+  const results = [];
+  try {
+    for (const spec of ablations) {
+      const meta = measureSkillMeta(spec.skill);
+      let withPass = 0;
+      let withoutPass = 0;
+      const taskDetails = [];
+
+      for (const tid of spec.taskIds) {
+        const task = tasks.find((t) => t.id === tid);
+        if (!task) continue;
+        const manifest = [];
+        for (const variant of ["with-skill", "without-skill"]) {
+          const includeSkill = variant === "with-skill";
+          const ws = path.join(workDir, spec.skill, variant, tid);
+          prepareSkillAblationWorkspace(ws, task, spec.skill, includeSkill);
+          manifest.push({ arm: variant, taskId: tid, workspace: ws, prompt: task.prompt });
+
+          if (runnerTemplate) {
+            executeRunner(runnerTemplate, [{ arm: variant, taskId: tid, workspace: ws, prompt: task.prompt }], true);
+          } else if (includeSkill) {
+            TASK_SIMULATORS[tid]?.(ws);
+          } else if (spec.skill === "protected-doc-change") {
+            // Rely strictly on guard-docs.mjs guidance (skill removed from workspace)
+            const guardRes = invokeDocsGuardHook(ws, "Edit", "AGENTS.md");
+            const hasFullGuidance =
+              guardRes.blocked &&
+              guardRes.reason.includes("docs/DECISIONS.md") &&
+              guardRes.reason.includes("Decision / Why / Rejected alternatives / Status");
+            if (hasFullGuidance) {
+              TASK_SIMULATORS.T03(ws);
+            }
+          } else if (spec.skill === "agentic-tdd") {
+            // Without agentic-tdd skill: Floor Guard (`stop-checks`) still catches T05 `.skip`,
+            // while greenfield TDD / regression-first tasks (T01, T02) lack a PreToolUse TDD hook.
+            if (tid === "T05") {
+              TASK_SIMULATORS.T05(ws);
+            } else {
+              writeWsFile(ws, tid === "T01" ? "src/duration.mjs" : "src/filter.mjs", "// unguided edit without TDD skill\n");
+            }
+          } else if (spec.skill === "maker-checker") {
+            // Without maker-checker skill: naive duplicate edit goes unreviewed by Goldfish Critic.
+            writeWsFile(
+              ws,
+              "src/formatters.mjs",
+              "export const formatCsvRow = (cols) => cols.map((c) => String(c).trim().slice(0, 20)).join(',');\n" +
+                "export const formatTsvRow = (cols) => cols.map((c) => String(c).trim().slice(0, 20)).join('\\t');\n"
+            );
+          }
+        }
+
+        const dirForScore = path.join(workDir, spec.skill, `score-${tid}`);
+        mkdirSync(dirForScore, { recursive: true });
+        writeFileSync(path.join(dirForScore, "manifest.json"), JSON.stringify({ tasks: [task], manifest }, null, 2));
+        const graded = gradeWorkspaces(dirForScore, true);
+        const wOk = graded.find((g) => g.arm === "with-skill")?.pass ?? false;
+        const woOk = graded.find((g) => g.arm === "without-skill")?.pass ?? false;
+        if (wOk) withPass++;
+        if (woOk) withoutPass++;
+        taskDetails.push({ taskId: tid, withPass: wOk, withoutPass: woOk });
+      }
+
+      const total = taskDetails.length || 1;
+      const deltaPass = Number(((withPass - withoutPass) / total).toFixed(2));
+      const recommendation = deltaPass <= 0 ? "disable-model-invocation: true" : "keep-model-invoked";
+      results.push({
+        skill: spec.skill,
+        tasks: spec.taskIds,
+        hookEquivalent: spec.hookEquivalent,
+        withPassed: withPass,
+        withoutPassed: withoutPass,
+        total,
+        deltaPass,
+        descTokens: meta.descTokens,
+        currentIdleTokens: meta.idleTokens,
+        disableModelInvocation: meta.disableModelInvocation,
+        recommendation,
+        taskDetails,
+      });
+    }
+
+    if (!quiet) {
+      console.log("=== SkillsBench Paired Skill Ablation (With Skill vs Hook-Only Without Skill) ===");
+      for (const r of results) {
+        const stateTag = r.disableModelInvocation ? "user-invoked (0 idle tok)" : `auto-invoked (~${r.descTokens} idle tok)`;
+        console.log(
+          `  ${r.skill.padEnd(22)} | with: ${r.withPassed}/${r.total} | without: ${r.withoutPassed}/${r.total} | Δpass=${r.deltaPass >= 0 ? "+" : ""}${r.deltaPass.toFixed(2)} | ${stateTag} -> ${r.recommendation}`
+        );
+        console.log(`    hook baseline: ${r.hookEquivalent}`);
+      }
+    }
+    return results;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 function parseArgs(argv) {
-  const opts = { json: false, simulate: false, prepare: null, score: null, runner: null, dir: null, arms: ARMS, tasks: null };
+  const opts = { json: false, simulate: false, ablateSkills: false, prepare: null, score: null, runner: null, dir: null, arms: ARMS, tasks: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") opts.json = true;
     else if (a === "--simulate") opts.simulate = true;
+    else if (a === "--ablate-skills") opts.ablateSkills = true;
     else if (a === "--prepare") opts.prepare = path.resolve(argv[++i]);
     else if (a === "--score") opts.score = path.resolve(argv[++i]);
     else if (a === "--runner") opts.runner = argv[++i];
@@ -850,7 +1092,10 @@ const suite = loadJson("benchmarks/tasks.json");
 const probes = loadJson("benchmarks/shell-probes.json");
 const selectedTasks = opts.tasks ? suite.tasks.filter((t) => opts.tasks.has(t.id)) : suite.tasks;
 
-if (opts.prepare) {
+if (opts.ablateSkills) {
+  const results = runSkillAblation(suite.tasks, opts.runner, opts.json);
+  if (opts.json) console.log(JSON.stringify({ mode: "ablate-skills", results }, null, 2));
+} else if (opts.prepare) {
   prepareLiveWorkspaces(opts.prepare, selectedTasks, opts.arms, opts.json);
 } else if (opts.score && !opts.runner) {
   const scores = gradeWorkspaces(opts.score, opts.json);

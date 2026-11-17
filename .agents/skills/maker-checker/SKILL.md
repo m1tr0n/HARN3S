@@ -26,6 +26,6 @@ A true review requires a **fresh context window** without the builder's sunk-cos
    - **Lens 2 — Coding Standards (`docs/CODING-STANDARDS.md`):** Are modules deep (narrow interface, hidden complexity) rather than shallow pass-through wrappers? Are external inputs validated at boundaries? Are operations idempotent?
    - **Lens 3 — Disprove-First Security & Edge Cases:** Attempt to disprove correctness. Check for unguarded shell/SQL interpolation, path traversal, race conditions, or silent failure paths.
 3. **UI / Browser Verification (When Frontend/UI is Modified):**
-   - In Antigravity: delegate live UI verification to the `browser` subagent (`Model: "flash"`) and verify `BROWSER_HOST_FACTS`.
+   - In Antigravity / UI tasks: run live browser or Playwright smoke checks against the running server without relying on unverified host assumptions.
    - In CLI shells: run headless Playwright / smoke checks against the running server.
 4. **Verdict:** Output `APPROVE` or `REQUEST_CHANGES` with exact `file:line` citations and remediation steps.

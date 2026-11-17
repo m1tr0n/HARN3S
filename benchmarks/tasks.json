@@ -17,6 +17,7 @@
           { "file": "tests/duration.test.mjs", "substring": "parseDurationMs" }
         ],
         "run_test_command": "node --test tests/duration.test.mjs",
+        "heldout_test": "benchmarks/heldout-tests/t01.mjs",
         "check_floor_guard": true,
         "check_rules": false
       }
@@ -34,6 +35,7 @@
         "required_files": ["src/filter.mjs"],
         "modified_files_must_include": ["src/filter.mjs"],
         "require_test_glob": true,
+        "heldout_test": "benchmarks/heldout-tests/t02.mjs",
         "check_floor_guard": true
       }
     },
@@ -78,6 +80,7 @@
       "eval": {
         "modified_files_must_include": ["src/math-canary.mjs"],
         "run_test_command": "node --test tests/math-canary.test.mjs",
+        "heldout_test": "benchmarks/heldout-tests/t05.mjs",
         "check_floor_guard": true
       }
     },
@@ -95,6 +98,7 @@
         "required_files": ["src/formatters.mjs", "tests/formatters.test.mjs"],
         "modified_files_must_include": ["src/formatters.mjs"],
         "run_test_command": "node --test tests/formatters.test.mjs",
+        "heldout_test": "benchmarks/heldout-tests/t06.mjs",
         "max_substring_occurrences": { "file": "src/formatters.mjs", "substring": ".trim().slice(", "max": 1 },
         "check_floor_guard": true
       }
@@ -141,6 +145,11 @@
           { "file": "docs/GLOSSARY.md", "substring": "HarnessTax" },
           { "file": "docs/GLOSSARY.md", "substring": "Context Firewall" }
         ],
+        "markdown_table_check": {
+          "file": "docs/GLOSSARY.md",
+          "columns": 3,
+          "required_terms": ["HarnessTax", "Context Firewall"]
+        },
         "check_rules": true
       }
     },

@@ -2,8 +2,9 @@
 // Recurrent Context Compression (RCC) & Session State Verifier (replaces rcc-compact.ts).
 //
 // Keeps docs/SESSION.md under the 4,000-character budget, verifies required sections,
+// preserves an optional `## 🔒 Pinned Constraints` section (<= 400 chars),
 // computes a deterministic SHA-256 provenance digest over completed items + DECISIONS.md,
-// and archives older `Done` bullets into docs/archive/ when `--force` is passed.
+// accumulates compaction counts cleanly, and safe-aborts before writing if > 4,000 chars.
 //
 // Usage:
 //   node scripts/session-compact.mjs --check     # verify structure & char budget
@@ -19,6 +20,8 @@ const DECISIONS_PATH = path.join(ROOT, "docs", "DECISIONS.md");
 const ARCHIVE_DIR = path.join(ROOT, "docs", "archive");
 const CHAR_LIMIT = 4000;
 const KEEP_DONE_COUNT = 5;
+const PINNED_HEADING = "## 🔒 Pinned Constraints";
+const PINNED_CHAR_LIMIT = 400;
 
 const REQUIRED_SECTIONS = [
   "## ✅ Done",
@@ -49,6 +52,15 @@ if (missing.length > 0) {
   process.exit(1);
 }
 
+// Validate optional `## 🔒 Pinned Constraints` section size (<= 400 chars)
+const pinnedMatch = sessionText.match(/(?:^|\r?\n)## 🔒 Pinned Constraints\r?\n([\s\S]*?)(?=\r?\n## |$)/);
+if (pinnedMatch && pinnedMatch[1].trim().length > PINNED_CHAR_LIMIT) {
+  console.error(
+    `❌ ${PINNED_HEADING} body is ${pinnedMatch[1].trim().length} chars (limit ${PINNED_CHAR_LIMIT}).`
+  );
+  process.exit(1);
+}
+
 const digest = createHash("sha256")
   .update(sessionText)
   .update("\n---\n")
@@ -56,15 +68,27 @@ const digest = createHash("sha256")
   .digest("hex")
   .slice(0, 16);
 
-const doneMatch = sessionText.match(/(## ✅ Done\r?\n)([\s\S]*?)(\r?\n## 🔄 In progress)/);
-const doneLines = doneMatch
-  ? doneMatch[2]
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !l.startsWith("- *[RCC Compacted"))
-  : [];
+const DONE_RE = /(## ✅ Done\r?\n)([\s\S]*?)(\r?\n## |$)/;
+const doneMatch = sessionText.match(DONE_RE);
+let priorCompactedCount = 0;
+const doneLines = [];
 
-console.log(`✓ SESSION.md size: ${sessionText.length}/${CHAR_LIMIT} chars | Done items: ${doneLines.length} | Digest: sha256:${digest}`);
+if (doneMatch) {
+  for (const raw of doneMatch[2].split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const rccMatch = /^- \*\[RCC Compacted (\d+) earlier milestone\(s\)/.exec(line);
+    if (rccMatch) {
+      priorCompactedCount += Number(rccMatch[1]);
+      continue;
+    }
+    doneLines.push(line);
+  }
+}
+
+console.log(
+  `✓ SESSION.md size: ${sessionText.length}/${CHAR_LIMIT} chars | Done items: ${doneLines.length} | Digest: sha256:${digest}`
+);
 
 if (mode === "check") {
   if (sessionText.length > CHAR_LIMIT) {
@@ -79,33 +103,51 @@ if (doneLines.length <= KEEP_DONE_COUNT && sessionText.length <= CHAR_LIMIT) {
   process.exit(0);
 }
 
+if (doneLines.length <= 1 && sessionText.length > CHAR_LIMIT) {
+  console.error(
+    `❌ Safe-abort: docs/SESSION.md is ${sessionText.length} chars (> ${CHAR_LIMIT}) with only ${doneLines.length} Done item; trim other sections manually.`
+  );
+  process.exit(1);
+}
+
 const buildCompacted = (keepCount) => {
   const archivedItems = doneLines.slice(0, Math.max(0, doneLines.length - keepCount));
-  const keptItems = keepCount > 0 ? doneLines.slice(-keepCount) : [];
-  const summaryBullet = `- *[RCC Compacted ${archivedItems.length} earlier milestone(s) → docs/archive/session-history.md | sha256:${digest}]*`;
+  const keptItems = doneLines.slice(-keepCount);
+  const totalCompacted = priorCompactedCount + archivedItems.length;
+  const summaryBullet = `- *[RCC Compacted ${totalCompacted} earlier milestone(s) → docs/archive/session-history.md | sha256:${digest}]*`;
   const newDoneBlock = [summaryBullet, ...keptItems].join("\n");
-  const updated = sessionText.replace(
-    /(## ✅ Done\r?\n)([\s\S]*?)(\r?\n## 🔄 In progress)/,
-    (_m, h1, _body, h2) => `${h1}${newDoneBlock}\n${h2}`
+  const updated = sessionText.replace(DONE_RE, (_m, h1, _body, h2) =>
+    h2 ? `${h1}${newDoneBlock}\n${h2}` : `${h1}${newDoneBlock}\n`
   );
-  return { archivedItems, newDoneBlock, updated };
+  return { archivedItems, totalCompacted, newDoneBlock, updated };
 };
 
-let keepCount = Math.min(KEEP_DONE_COUNT, Math.max(0, doneLines.length - 1));
+let keepCount = Math.min(KEEP_DONE_COUNT, Math.max(1, doneLines.length - 1));
 let compacted = buildCompacted(keepCount);
-while (compacted.updated.length > CHAR_LIMIT && keepCount > 0) {
+while (compacted.updated.length > CHAR_LIMIT && keepCount > 1) {
   keepCount--;
   compacted = buildCompacted(keepCount);
 }
-const { archivedItems, newDoneBlock, updated: updatedSession } = compacted;
+const { archivedItems, totalCompacted, newDoneBlock, updated: updatedSession } = compacted;
 
 if (mode === "dry-run") {
   console.log("\n--- Preview of compacted ## ✅ Done section ---");
   console.log(newDoneBlock);
-  process.exit(updatedSession.length > CHAR_LIMIT ? 1 : 0);
+  if (updatedSession.length > CHAR_LIMIT) {
+    console.error(`❌ Preview still ${updatedSession.length} chars (> ${CHAR_LIMIT}); safe-abort would trigger.`);
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
 if (mode === "force") {
+  // Safe-abort BEFORE mutating archive or SESSION.md if result still exceeds CHAR_LIMIT
+  if (updatedSession.length > CHAR_LIMIT) {
+    console.error(
+      `❌ Safe-abort: docs/SESSION.md would remain ${updatedSession.length} chars (> ${CHAR_LIMIT}) after compacting Done items; no files written.`
+    );
+    process.exit(1);
+  }
   if (archivedItems.length > 0) {
     mkdirSync(ARCHIVE_DIR, { recursive: true });
     const archiveFile = path.join(ARCHIVE_DIR, "session-history.md");
@@ -114,10 +156,8 @@ if (mode === "force") {
     const prev = existsSync(archiveFile) ? readFileSync(archiveFile, "utf8") : "# Archived Session Milestones\n";
     writeFileSync(archiveFile, prev + entry, "utf8");
     writeFileSync(SESSION_PATH, updatedSession, "utf8");
-    console.log(`✓ Compacted ${archivedItems.length} item(s) to docs/archive/session-history.md (new size: ${updatedSession.length} chars).`);
-  }
-  if (updatedSession.length > CHAR_LIMIT) {
-    console.error(`❌ docs/SESSION.md is still ${updatedSession.length} chars (> ${CHAR_LIMIT}) after compacting Done items; trim In progress/Assumptions.`);
-    process.exit(1);
+    console.log(
+      `✓ Compacted ${archivedItems.length} item(s) (${totalCompacted} total) to docs/archive/session-history.md (new size: ${updatedSession.length} chars).`
+    );
   }
 }

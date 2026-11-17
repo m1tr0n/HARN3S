@@ -1,7 +1,7 @@
 ---
 name: port-harness
 disable-model-invocation: true
-description: Port or verify the universal OO-Harness v2.0 across Claude Code, Antigravity 2.0, Codex CLI, and Cursor.
+description: Port or verify the universal OO-Harness v3.7 across Claude Code, Antigravity 2.0, Codex CLI, and Cursor.
 ---
 
 # Porting & Wiring the Universal Harness

@@ -32,6 +32,17 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+const AUDIT_URL = existsSync(new URL("./audit.mjs", import.meta.url))
+  ? new URL("./audit.mjs", import.meta.url)
+  : new URL("../../harness/global/audit.mjs", import.meta.url);
+const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
+  ? new URL("./core.mjs", import.meta.url)
+  : new URL("../../harness/global/core.mjs", import.meta.url);
+const { appendHookAudit, resolveStateDir } = await import(AUDIT_URL);
+const { keyOf } = await import(CORE_URL);
+
+const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
+
 function writePointerAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true });
@@ -52,13 +63,22 @@ function writePointerAtomic(filePath, data) {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
-// Overridable so a test or global harness never overwrites the live pointer of the session running it.
-function pointerPath(root = ROOT) {
-  return (
-    process.env.AGENT_HARNESS_HANDOFF_POINTER ||
-    process.env.ZAPKA_HANDOFF_POINTER ||
-    path.join(root, ".claude", "hooks", ".handoff.json")
-  );
+const safeSessionKey = (s) =>
+  (String(s || "default").trim() || "default").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 64) || "default";
+
+// Per-session pointer + latest pointer in resolveStateDir(root) so parallel swarm workers never clobber each other.
+function resolvePointerPaths(root = ROOT, sessionId = null) {
+  const override = process.env.AGENT_HARNESS_HANDOFF_POINTER || process.env.ZAPKA_HANDOFF_POINTER || "";
+  const sessFile = `handoff-${safeSessionKey(sessionId)}.json`;
+  if (override) {
+    if (path.basename(override) === `handoff-${keyOf(root)}.json`) {
+      const dir = resolveStateDir(root);
+      return { sessionPtr: path.join(dir, sessFile), latestPtr: path.join(dir, "latest.json"), legacyPtr: override };
+    }
+    return { sessionPtr: path.join(path.dirname(override), sessFile), latestPtr: override, legacyPtr: null };
+  }
+  const dir = resolveStateDir(root);
+  return { sessionPtr: path.join(dir, sessFile), latestPtr: path.join(dir, "latest.json"), legacyPtr: null };
 }
 const TAIL_BYTES = 4 * 1024 * 1024; // transcripts run to tens of MB; the end is what matters
 const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // older than this, SESSION.md is the better guide
@@ -68,6 +88,43 @@ const clip = (text, n) => {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();
   return flat.length > n ? flat.slice(0, n - 1) + "…" : flat;
 };
+
+/** Preserves markdown line breaks and bullet newlines while trimming cleanly. */
+function clipMarkdown(text, n, fromEnd = false) {
+  const norm = String(text ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.replace(/[ \t]+/g, " ").trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (norm.length <= n) return norm;
+  if (!fromEnd) return norm.slice(0, Math.max(1, n - 1)).trimEnd() + "…";
+  const slice = norm.slice(Math.max(0, norm.length - (n - 2)));
+  const nl = slice.indexOf("\n");
+  const cleanTail = nl >= 0 && nl < slice.length - 1 ? slice.slice(nl + 1).trimStart() : slice.trimStart();
+  return `…\n${cleanTail}`;
+}
+
+function redactSecrets(text) {
+  return String(text ?? "")
+    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "[REDACTED_KEY]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{8,})\b/g, "[REDACTED]")
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._+/=-]{8,}/gi, "$1 [REDACTED]")
+    .replace(/\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|DSN|AUTH|CREDENTIAL)[A-Z0-9_]*)=("[^"]*"|'[^']*'|[^\s;]+)/gi, "$1=[REDACTED]");
+}
+
+const ERROR_LINE_RE = /Refused by the harness:|Blocked:|permissionDecision["']?\s*:\s*["']deny|\bERROR\b|Command exited with code [1-9]|\b(?:Error|Exception|FAIL):|❌/i;
+
+function extractErrorLines(rawText) {
+  const hits = [];
+  for (const rawLine of String(rawText ?? "").replace(/\r\n/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line || !ERROR_LINE_RE.test(line)) continue;
+    hits.push(clip(redactSecrets(line), 180));
+  }
+  return hits;
+}
 
 /** Harness wrappers that are not what the person typed. */
 function stripWrappers(text) {
@@ -101,10 +158,10 @@ function describeClaudeTool(block) {
 
 /**
  * The shape of a transcript, whichever shell wrote it:
- * { request, reply, actions[], interrupted, todos[] }.
+ * { request, reply, actions[], interrupted, todos[], errors[] }.
  */
 export function parseTranscript(text) {
-  const events = []; // { kind: "request" | "reply" | "action", text, index }
+  const events = []; // { kind: "request" | "reply" | "action" | "error", text }
   let todos = [];
   for (const line of text.split("\n")) {
     if (!line) continue;
@@ -126,10 +183,21 @@ export function parseTranscript(text) {
           events.push({ kind: "action", text: `${call.name}${summary ? ": " + clip(summary, 90) : ""}` });
         }
       }
+      if (j.status === "ERROR" || (j.content && ERROR_LINE_RE.test(String(j.content)))) {
+        const found = extractErrorLines(j.content);
+        if (found.length > 0) {
+          for (const errLine of found) events.push({ kind: "error", text: errLine });
+        } else if (j.status === "ERROR" && j.content) {
+          events.push({ kind: "error", text: clip(redactSecrets(j.content), 180) });
+        }
+      }
       continue;
     }
     // Claude Code
     const content = j.message?.content;
+    if (j.isError || j.error) {
+      events.push({ kind: "error", text: clip(redactSecrets(typeof j.error === "string" ? j.error : JSON.stringify(j.error || "")), 180) });
+    }
     if (j.type === "user" && !j.isMeta && !j.isSidechain) {
       const t =
         typeof content === "string"
@@ -139,9 +207,28 @@ export function parseTranscript(text) {
             : "";
       const clean = clip(stripWrappers(t), 600);
       if (clean) events.push({ kind: "request", text: clean });
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block?.type === "tool_result") {
+            const body = typeof block.content === "string"
+              ? block.content
+              : Array.isArray(block.content)
+                ? block.content.filter((b) => b?.type === "text").map((b) => b.text).join("\n")
+                : "";
+            if (block.is_error || ERROR_LINE_RE.test(body)) {
+              const found = extractErrorLines(body);
+              if (found.length > 0) for (const errLine of found) events.push({ kind: "error", text: errLine });
+              else if (block.is_error && body.trim()) events.push({ kind: "error", text: clip(redactSecrets(body), 180) });
+            }
+          }
+        }
+      }
     } else if (j.type === "assistant" && !j.isSidechain && Array.isArray(content)) {
       for (const block of content) {
-        if (block?.type === "text" && block.text?.trim()) events.push({ kind: "reply", text: block.text });
+        if (block?.type === "text" && block.text?.trim()) {
+          events.push({ kind: "reply", text: block.text });
+          for (const errLine of extractErrorLines(block.text)) events.push({ kind: "error", text: errLine });
+        }
         if (block?.type === "tool_use") {
           events.push({ kind: "action", text: describeClaudeTool(block) });
           if (block.name === "TodoWrite" && Array.isArray(block.input?.todos)) todos = block.input.todos;
@@ -155,6 +242,9 @@ export function parseTranscript(text) {
   const since = events.slice(lastRequest + 1);
   const replies = since.filter((e) => e.kind === "reply");
   const lastKind = since.length ? since[since.length - 1].kind : null;
+  const rawErrors = since.filter((e) => e.kind === "error").map((e) => e.text);
+  const tailErrors = rawErrors.length > 0 ? rawErrors : events.filter((e) => e.kind === "error").map((e) => e.text);
+  const uniqueErrors = [...new Set(tailErrors.filter(Boolean))].slice(-4);
   return {
     request: lastRequest >= 0 ? events[lastRequest].text : null,
     reply: replies.length ? replies[replies.length - 1].text : null,
@@ -162,6 +252,7 @@ export function parseTranscript(text) {
     // The turn ended on a tool call with no words after it: cut off mid-step.
     interrupted: lastKind === "action" || (lastRequest >= 0 && since.length === 0),
     todos: todos.map((t) => `[${t.status ?? "?"}] ${clip(t.content ?? t.activeForm ?? "", 100)}`),
+    errors: uniqueErrors,
   };
 }
 
@@ -182,14 +273,19 @@ function ago(ms) {
   return h < 48 ? `${h} h` : `${Math.round(h / 24)} days`;
 }
 
-/** Antigravity's plan for the conversation, if it wrote one. */
-function antigravityPlan(dir) {
-  if (!dir) return null;
+/** Antigravity's plan files (`task.md`, `implementation_plan.md`) tails if written. */
+function antigravityPlans(dir) {
+  if (!dir) return [];
+  const plans = [];
   for (const name of ["task.md", "implementation_plan.md"]) {
     const file = path.join(dir, name);
-    if (existsSync(file)) return { name, text: readFileSync(file, "utf8").slice(0, 1200).trim() };
+    if (!existsSync(file)) continue;
+    try {
+      const raw = readFileSync(file, "utf8");
+      if (raw.trim()) plans.push({ name, text: clipMarkdown(raw, 700, true) });
+    } catch {}
   }
-  return null;
+  return plans;
 }
 
 export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
@@ -201,12 +297,19 @@ export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
   if (parsed?.request) lines.push(`Its last request from the owner: «${clip(parsed.request, 500)}»`);
   if (parsed?.interrupted) lines.push("It was CUT OFF mid-step (a tool call with no reply after it) — the step may be half done.");
   if (parsed?.actions?.length) lines.push(`Its last actions: ${parsed.actions.join(" | ")}`);
-  if (parsed?.reply) {
-    const tail = parsed.reply.length > 700 ? "…" + parsed.reply.slice(-700) : parsed.reply;
-    lines.push(`Its last words: «${clip(tail, 702)}»`);
+  if (parsed?.errors?.length) {
+    lines.push(`Recent errors / hook denials:\n${parsed.errors.map((e) => `- ${e}`).join("\n")}`);
   }
-  if (parsed?.todos?.length) lines.push(`Its task list: ${parsed.todos.join("; ")}`);
-  if (prev.plan) lines.push(`Its plan (${prev.plan.name}): «${clip(prev.plan.text, 900)}»`);
+  if (parsed?.reply) {
+    lines.push(`Its last words:\n«${clipMarkdown(parsed.reply, 700, true)}»`);
+  }
+  if (parsed?.todos?.length) {
+    lines.push(`Its task list:\n${parsed.todos.map((t) => `- ${t}`).join("\n")}`);
+  }
+  const plans = Array.isArray(prev.plans) ? prev.plans : prev.plan ? [prev.plan] : [];
+  for (const p of plans) {
+    lines.push(`Its plan (${p.name}):\n«${clipMarkdown(p.text, 700, true)}»`);
+  }
   const dirty = git(["status", "--porcelain"], root).split("\n").filter(Boolean);
   lines.push(
     dirty.length
@@ -221,15 +324,17 @@ export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
   return note.length > NOTE_LIMIT ? note.slice(0, NOTE_LIMIT - 1) + "…" : note;
 }
 
-function readPointer(root = ROOT) {
-  try {
-    return JSON.parse(readFileSync(pointerPath(root), "utf8"));
-  } catch {
-    return null;
+function readPointer(ptrs) {
+  for (const p of [ptrs.latestPtr, ptrs.legacyPtr].filter(Boolean)) {
+    try {
+      return JSON.parse(readFileSync(p, "utf8"));
+    } catch {}
   }
+  return null;
 }
 
-export function handle(input, now = Date.now(), root = ROOT) {
+export function handle(input, now = Date.now(), root = ROOT, opts = {}) {
+  const t0 = performance.now();
   const event = input.hook_event_name;
   const shell = input.shell || "claude-code";
   const me = {
@@ -240,10 +345,11 @@ export function handle(input, now = Date.now(), root = ROOT) {
     artifactDir: input.artifact_dir || null,
     at: now,
   };
+  const ptrs = resolvePointerPaths(root, me.session);
 
   let note = null;
   if (event === "SessionStart") {
-    const prev = readPointer(root);
+    const prev = readPointer(ptrs);
     if (prev && prev.session !== me.session && now - (prev.at ?? 0) < MAX_AGE_MS) {
       let parsed = null;
       try {
@@ -251,23 +357,38 @@ export function handle(input, now = Date.now(), root = ROOT) {
       } catch {
         /* the git half of the note still stands */
       }
-      let plan = null;
+      let plans = [];
       try {
-        plan = antigravityPlan(prev.artifactDir);
+        plans = antigravityPlans(prev.artifactDir);
       } catch {
         /* no plan */
       }
-      note = buildNote({ ...prev, plan }, parsed, now, root);
+      note = buildNote({ ...prev, plans }, parsed, now, root);
     }
   }
   if (event === "SessionStart" || event === "Stop") {
-    writePointerAtomic(pointerPath(root), me);
+    writePointerAtomic(ptrs.sessionPtr, me);
+    if (ptrs.latestPtr && ptrs.latestPtr !== ptrs.sessionPtr) writePointerAtomic(ptrs.latestPtr, me);
+    if (ptrs.legacyPtr && ptrs.legacyPtr !== ptrs.sessionPtr && ptrs.legacyPtr !== ptrs.latestPtr) {
+      writePointerAtomic(ptrs.legacyPtr, me);
+    }
+  }
+  if (opts?.audit !== false && (event === "SessionStart" || event === "Stop")) {
+    safeAudit({
+      session: me.session || "default",
+      shell,
+      hook: "handoff",
+      tool: event,
+      decision: "allow",
+      reason: note ? "handoff-note" : "",
+      durationMs: performance.now() - t0,
+    }, root);
   }
   return note ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } } : {};
 }
 
-export function evaluate(input = {}, root = ROOT) {
-  return { status: 0, output: handle(input, Date.now(), root) };
+export function evaluate(input = {}, root = ROOT, opts = {}) {
+  return { status: 0, output: handle(input, Date.now(), root, opts) };
 }
 
 async function main() {

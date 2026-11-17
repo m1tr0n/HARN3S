@@ -21,13 +21,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendHookAudit, trackSessionAnomaly } from "./audit.mjs";
 import {
   FAIL_CLOSED_REASON,
   SECRET_READ,
   extractReadCandidates,
   gitLine,
   handoff,
-  isSecretName,
+  isSecretPath,
   loadProtectedPaths,
   reasonFor,
   refusalFor,
@@ -41,20 +42,71 @@ const denyRaw = (reason) => ({
 });
 const deny = (why) => denyRaw(reasonFor(why));
 const PRE_TOOL = new Set(["guard-command", "guard-read", "guard-write"]);
+const CLAUDE_GUARD_MATCHERS = {
+  "guard-command": { re: /\bBash\b/i, hint: "guard-bash" },
+  "guard-read": { re: /\b(?:Read|Grep|Glob)\b/i, hint: "guard-read" },
+  "guard-write": { re: /\b(?:Write|Edit|MultiEdit)\b/i, hint: "guard-docs" },
+};
 
 function workspaceOf(input) {
   const p = input?.cwd || process.env.CLAUDE_PROJECT_DIR || input?.workspacePaths?.[0];
   return p ? path.resolve(String(p)) : null;
 }
 
-/** True when the project's own Claude Code settings wire hooks; the global layer then stands aside. */
-export function projectHarness(ws) {
+function safeAudit(event, ws) {
+  try {
+    appendHookAudit(event, ws);
+  } catch {}
+}
+
+function safeAnomaly(ws, sessionId, event) {
+  try {
+    return trackSessionAnomaly(ws, sessionId, event);
+  } catch {
+    return null;
+  }
+}
+
+/** True when the project's own Claude Code settings wire matching guard hooks; the global layer then stands aside. */
+export function projectHarness(ws, hook = null) {
   if (!ws) return false;
   for (const f of ["settings.json", "settings.local.json"]) {
+    let s;
     try {
-      const s = JSON.parse(readFileSync(path.join(ws, ".claude", f), "utf8"));
-      if (s?.hooks && Object.keys(s.hooks).length) return true;
-    } catch { /* absent or unreadable: not a project harness */ }
+      s = JSON.parse(readFileSync(path.join(ws, ".claude", f), "utf8"));
+    } catch {
+      continue;
+    }
+    const hooks = s?.hooks;
+    if (!hooks || typeof hooks !== "object") continue;
+    const hasPreGuard = (guardKey) => {
+      const spec = CLAUDE_GUARD_MATCHERS[guardKey];
+      const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+      return groups.some(
+        (g) =>
+          Array.isArray(g?.hooks) &&
+          g.hooks.some((h) => h?.command) &&
+          (spec.re.test(String(g?.matcher ?? "")) ||
+            g.hooks.some((h) => String(h.command).includes(spec.hint) || String(h.command).includes(guardKey)))
+      );
+    };
+    if (hook === "guard-command" || hook === "guard-read" || hook === "guard-write") {
+      if (hasPreGuard(hook)) return true;
+      continue;
+    }
+    if (hook === "start") {
+      if (Array.isArray(hooks.SessionStart) && hooks.SessionStart.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => h?.command))) {
+        return true;
+      }
+      continue;
+    }
+    if (hook === "stop") {
+      if (Array.isArray(hooks.Stop) && hooks.Stop.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => h?.command))) {
+        return true;
+      }
+      continue;
+    }
+    if (Object.keys(CLAUDE_GUARD_MATCHERS).some(hasPreGuard)) return true;
   }
   return false;
 }
@@ -68,28 +120,48 @@ const handoffInput = (event, input) => ({
 
 function hasPendingDecision(ws) {
   try {
+    const decPath = path.join(ws, "docs", "DECISIONS.md");
+    if (!existsSync(decPath)) return false;
+    const text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
     const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
       cwd: ws,
       encoding: "utf8",
     });
-    return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+    const addedHeadings = [...diff.matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim());
+    if (addedHeadings.length === 0) return false;
+    const sections = text.split(/^(?=## )/m);
+    return addedHeadings.some((h) => {
+      const sec = sections.find((s) => s.split("\n")[0].trim() === h);
+      return sec && /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec);
+    });
   } catch {
     return false; /* fail-closed when git diff is unavailable */
   }
 }
 
 export function handle(hook, input) {
+  const t0 = performance.now();
   if (PRE_TOOL.has(hook) && (!input || typeof input !== "object" || Array.isArray(input))) {
+    safeAudit({ hook, shell: "claude-code", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON, durationMs: performance.now() - t0 }, process.cwd());
     return denyRaw(FAIL_CLOSED_REASON);
   }
   const ws = workspaceOf(input);
-  if (projectHarness(ws)) return {};
+  if (projectHarness(ws, hook)) return {};
+  const auditRoot = ws || process.cwd();
+  const sessionId = input?.session_id ?? "default";
+  const toolName = String(input?.tool_name ?? hook);
   switch (hook) {
     case "guard-command": {
       const command = String(input?.tool_input?.command ?? "");
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
       const why = refusalFor(command, { protectedPaths, root: ws });
-      if (why) return deny(why);
+      if (why) {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny" });
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(why);
+        if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
+        return res;
+      }
       const localSbx = ws ? path.join(ws, "scripts", "sandbox-run.mjs") : null;
       const globalSbx = path.join(process.env.AGENT_HARNESS_HOME || HERE, "sandbox-run.mjs");
       const sandboxScript =
@@ -101,6 +173,8 @@ export function handle(hook, input) {
       if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
         const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
         if (req) {
+          safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox" });
+          safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
           return {
             hookSpecificOutput: {
               hookEventName: "PreToolUse",
@@ -111,26 +185,49 @@ export function handle(hook, input) {
           };
         }
       }
+      safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow" });
+      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
       return {};
     }
     case "guard-read": {
       const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);
-      return candidates.some(isSecretName) ? deny(SECRET_READ) : {};
+      const targetRel = candidates[0] || "";
+      if (candidates.some(isSecretPath)) {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(SECRET_READ);
+        if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
+        return res;
+      }
+      safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", targetRel });
+      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", targetRel, durationMs: performance.now() - t0 }, auditRoot);
+      return {};
     }
     case "guard-write": {
       const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
       const why = writeRefusalFor(target, root, { hasDecision: () => hasPendingDecision(root) });
-      return why ? denyRaw(why) : {};
+      if (why) {
+        const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: why, targetRel: target, durationMs: performance.now() - t0 }, root);
+        return denyRaw(anomaly?.warning ? `${why}\n${anomaly.warning}` : why);
+      }
+      safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "allow", targetRel: target });
+      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", targetRel: target, durationMs: performance.now() - t0 }, root);
+      return {};
     }
     case "start": {
       if (!ws || !existsSync(ws)) return {};
       const note = [handoff(handoffInput("SessionStart", input), ws), gitLine(ws)].filter(Boolean).join("\n");
+      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: "SessionStart", decision: "allow", reason: note ? "handoff" : "", durationMs: performance.now() - t0 }, ws);
       return note ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } } : {};
     }
     case "stop": {
-      if (ws) handoff(handoffInput("Stop", input), ws);
+      if (ws) {
+        handoff(handoffInput("Stop", input), ws);
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: "Stop", decision: "allow", durationMs: performance.now() - t0 }, ws);
+      }
       return {};
     }
     default:
@@ -138,7 +235,8 @@ export function handle(hook, input) {
   }
 }
 
-function failClosed() {
+function failClosed(hook = "") {
+  safeAudit({ hook, shell: "claude-code", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON }, process.cwd());
   process.stdout.write(JSON.stringify(denyRaw(FAIL_CLOSED_REASON)));
   process.exitCode = 2;
 }
@@ -150,12 +248,12 @@ async function main() {
   try {
     if (PRE_TOOL.has(hook)) {
       if (!raw.trim()) {
-        failClosed();
+        failClosed(hook);
         return;
       }
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        failClosed();
+        failClosed(hook);
         return;
       }
       process.stdout.write(JSON.stringify(handle(hook, parsed)));
@@ -164,14 +262,14 @@ async function main() {
       process.stdout.write(JSON.stringify(handle(hook, parsed)));
     }
   } catch {
-    if (PRE_TOOL.has(hook)) failClosed();
+    if (PRE_TOOL.has(hook)) failClosed(hook);
     else process.stdout.write("{}");
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(() => {
-    if (PRE_TOOL.has(process.argv[2] ?? "")) failClosed();
+    if (PRE_TOOL.has(process.argv[2] ?? "")) failClosed(process.argv[2] ?? "");
     else process.stdout.write("{}");
   });
 }

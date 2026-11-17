@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
 import { readJsonSafe, updateJsonState } from "../../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "../../scripts/floor-guard.mjs";
 
@@ -18,11 +19,18 @@ const run = (cmd, args, cwd) => {
   }
 };
 
-export function evaluate(_payload = {}, root = DEFAULT_ROOT) {
-  const stateFile = path.join(root, ".claude", "hooks", ".stop-state.json");
+const safeSessionKey = (s) => (String(s || "default").trim() || "default").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 64) || "default";
+const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
+
+export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
+  const t0 = performance.now();
+  const sessionId = payload?.session_id || payload?.conversationId || "default";
+  const shell = payload?.shell || "claude-code";
+  const stateFile = path.join(resolveStateDir(root), `stop-state-${safeSessionKey(sessionId)}.json`);
   const previous = readJsonSafe(stateFile, {});
 
-  const untrackedNow = (run("git", ["status", "--porcelain", "--untracked-files=all"], root) ?? "")
+  const statusOut = run("git", ["status", "--porcelain", "--untracked-files=all"], root) ?? "";
+  const untrackedNow = statusOut
     .split("\n")
     .filter((l) => l.startsWith("??"))
     .map((l) => l.slice(3).trim())
@@ -58,6 +66,20 @@ export function evaluate(_payload = {}, root = DEFAULT_ROOT) {
     );
   }
 
+  if (opts?.audit !== false) {
+    const decision = floorFailure ? "deny" : leftBehind.length > 0 ? "warn" : "allow";
+    safeAudit({
+      session: sessionId,
+      shell,
+      hook: "stop-checks",
+      tool: "Stop",
+      decision,
+      reason: messages.join("; ").slice(0, 120),
+      gitHeadDirty: statusOut.length > 0,
+      durationMs: performance.now() - t0,
+    }, root);
+  }
+
   return {
     status: 0,
     output: {
@@ -71,7 +93,11 @@ export function evaluate(_payload = {}, root = DEFAULT_ROOT) {
 }
 
 async function main() {
-  const { output } = evaluate();
+  let raw = "";
+  for await (const chunk of process.stdin) raw += chunk;
+  let payload = {};
+  try { payload = raw.trim() ? JSON.parse(raw) : {}; } catch { payload = {}; }
+  const { output } = evaluate(payload);
   process.stdout.write(JSON.stringify(output));
 }
 

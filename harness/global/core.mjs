@@ -6,30 +6,27 @@
 //   3. Secret-file & protected-document mutation enforcement.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import {
-  closeSync, constants as fsConstants, existsSync, fsyncSync, mkdirSync,
-  openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync,
-} from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
-const STATE = path.join(HOME, "state");
+const harnessHome = () => process.env.AGENT_HARNESS_HOME || HOME;
+const stateDir = () => path.join(harnessHome(), "state");
 
 export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it was refused and why, and change approach.";
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";
 export const reasonFor = (why) => `Refused by the harness: ${why}. ${REFUSAL_TAIL}`;
 export const SECRET_READ = "that file holds secrets (.env, private key, credentials); ask the owner for the specific non-secret configuration instead";
 
-// --- 1. Atomic JSON Persistence ---------------------------------------------
+// --- 1. Atomic JSON Persistence & File Locking ------------------------------
 
 /** Atomically writes JSON via a sibling temp file, fsync, and POSIX rename. */
 export function writeAtomicJson(filePath, data) {
-  const dir = path.dirname(filePath);
+  const dir = path.dirname(filePath), tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`);
   mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`);
   let fd = null;
   try {
     fd = openSync(tmpPath, "w", 0o600);
@@ -43,14 +40,12 @@ export function writeAtomicJson(filePath, data) {
   }
 }
 
-export const readJsonSafe = (filePath, fallback = {}) => {
-  try { return JSON.parse(readFileSync(filePath, "utf8")); } catch { return fallback; }
-};
-
+export const readJsonSafe = (filePath, fallback = {}) => { try { return JSON.parse(readFileSync(filePath, "utf8")); } catch { return fallback; } };
 const WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
 const sleepMs = (ms) => { try { Atomics.wait(WAIT_SAB, 0, 0, ms); } catch {} };
 
-function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
+/** Acquires an exclusive `O_EXCL` lockfile with stale-lock reaping. */
+export function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
   try { mkdirSync(path.dirname(lockPath), { recursive: true }); } catch { return null; }
   const token = `${process.pid}:${Date.now()}:${randomBytes(6).toString("hex")}`, deadline = Date.now() + timeoutMs;
   while (true) {
@@ -62,40 +57,42 @@ function acquireLock(lockPath, timeoutMs = 500, staleMs = 5000) {
       if (err?.code !== "EEXIST") return null;
       try {
         if (Date.now() - statSync(lockPath).mtimeMs > staleMs) {
-          const claimPath = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
-          renameSync(lockPath, claimPath);
-          try { unlinkSync(claimPath); } catch {}
+          const claim = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+          renameSync(lockPath, claim);
+          try { unlinkSync(claim); } catch {}
           continue;
         }
-      } catch { /* lock disappeared or raced */ }
+      } catch {}
       if (Date.now() >= deadline) return null;
       sleepMs(4);
     }
   }
 }
 
+/** Runs `fn()` under an `O_EXCL` sibling lock (`<filePath>.lock`) and releases it cleanly. */
+export function withFileLock(filePath, fn, timeoutMs = 500, staleMs = 5000) {
+  const lockPath = `${filePath}.lock`, lockToken = acquireLock(lockPath, timeoutMs, staleMs);
+  try { return fn(); } finally { if (lockToken) try { if (readFileSync(lockPath, "utf8").trim() === lockToken) unlinkSync(lockPath); } catch {} }
+}
+
 export function updateJsonState(filePath, mutator, fallback = {}) {
-  const lockPath = `${filePath}.lock`, lockToken = acquireLock(lockPath);
-  try {
+  return withFileLock(filePath, () => {
     const next = mutator(readJsonSafe(filePath, fallback));
-    try { writeAtomicJson(filePath, next); } catch { /* best-effort state write */ }
+    try { writeAtomicJson(filePath, next); } catch {}
     return next;
-  } finally {
-    if (lockToken) try { if (readFileSync(lockPath, "utf8").trim() === lockToken) unlinkSync(lockPath); } catch {}
-  }
+  });
 }
 
 /** Reads non-comment repository-relative paths listed in `docs/PROTECTED.txt`. */
 export function loadProtectedPaths(root) {
-  try {
-    return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8")
-      .split(/\r?\n/).map((line) => line.replace(/#.*/, "").trim()).filter(Boolean);
-  } catch { return []; }
+  try { return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.replace(/#.*/, "").trim()).filter(Boolean); } catch { return []; }
 }
 
 // --- 2. Secrets Classification ----------------------------------------------
 
 const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
+const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?)$/i;
+const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
 
 /** True when a path, filename, or glob targets live credentials or private keys. */
 export function isSecretName(name) {
@@ -105,8 +102,23 @@ export function isSecretName(name) {
   if (!base) return false;
   if (/^\*?\.env\b/i.test(base) || /^\.env\*/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
   if (/^id_(?:\*|(?:rsa|dsa|ecdsa|ed25519)(?:\*|\..*)?)$/i.test(base) && !/\.pub$/i.test(base)) return true;
-  if (/^\.(npmrc|pypirc|netrc)$/i.test(base)) return true;
-  return /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
+  return /^\.(npmrc|pypirc|netrc)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
+}
+
+/** True when a path or glob targets known secret files, cloud/CLI credentials, or harness audit/state. */
+export function isSecretPath(raw) {
+  const cleaned = String(raw ?? "").trim().replace(/^["']|["']$/g, "");
+  if (!cleaned || cleaned.startsWith("-")) return false;
+  if (isSecretName(cleaned)) return true;
+  const norm = expandHomePath(cleaned.replace(/\\/g, "/")).replace(/\/+$/, "");
+  const customHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
+  if (customHome.length > 4 && (cleaned.startsWith("~") || path.posix.isAbsolute(norm))) {
+    const abs = path.resolve(norm).replace(/\\/g, "/");
+    if (abs === customHome || abs.startsWith(`${customHome}/`)) return true;
+  }
+  const base = path.posix.basename(norm);
+  if (/\.json$/i.test(base) && SAFE_ENV_SUFFIX.test(base.slice(0, -5))) return false;
+  return SECRET_PATH_RE.test(norm);
 }
 
 /**
@@ -117,8 +129,7 @@ export function extractReadCandidates(toolName, input = {}) {
   const name = String(toolName ?? ""), candidates = [];
   for (const [k, v] of Object.entries(input ?? {})) {
     if (k === "Query" || k === "query") continue;
-    if (k.toLowerCase() === "pattern" && name !== "Glob" && name !== "find_by_name" &&
-        typeof v === "string" && !v.includes("/") && !v.includes("*") && !v.includes("\\")) continue;
+    if (k.toLowerCase() === "pattern" && name !== "Glob" && name !== "find_by_name" && typeof v === "string" && !/[/*\\]/.test(v)) continue;
     for (const item of typeof v === "string" ? [v] : Array.isArray(v) ? v : []) {
       if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
     }
@@ -128,47 +139,59 @@ export function extractReadCandidates(toolName, input = {}) {
 
 // --- 3. Quote-Aware Shell Tokenizer & Recursive Unwrapper -------------------
 
-/** Advances quote/escape state across shell scanners (`single`, `double`, `ansiC`). */
 function consumeQuoteOrEscape(str, i, q) {
   const c = str[i];
-  if (q.ansiC) {
-    if (c === "\\" && i + 1 < str.length) return 2;
-    if (c === "'") q.ansiC = false;
-    return 1;
-  }
+  if (q.ansiC) { if (c === "\\" && i + 1 < str.length) return 2; if (c === "'") q.ansiC = false; return 1; }
   if (q.single) { if (c === "'") q.single = false; return 1; }
   if (c === "\\" && i + 1 < str.length) return 2;
-  if (q.double) { if (c === '"') q.double = false; else return 0; return 1; }
+  if (q.double) { if (c === '"') { q.double = false; return 1; } return 0; }
   if (c === "$" && str[i + 1] === "'") { q.ansiC = true; return 2; }
   if (c === "'") { q.single = true; return 1; }
   if (c === '"') { q.double = true; return 1; }
   return 0;
 }
 
-/** Strip terminated unquoted heredoc bodies (`<< EOF ... EOF`) tracking quotes across lines. */
-export function stripHeredocs(command) {
-  const lines = String(command ?? "").split(/\r?\n/), out = [], pending = [];
-  let heldBody = [];
-  const q = { single: false, double: false, ansiC: false };
+function assignHeredocOwners(kept, lineHeredocs) {
+  const listRanges = [];
+  splitTopLevel(kept, "list", listRanges);
+  for (const hd of lineHeredocs) {
+    const lr = listRanges.find(([s, e]) => hd.keptPos >= s && hd.keptPos <= e) ?? [0, kept.length];
+    const rawPipe = kept.slice(lr[0], lr[1]), pipeRanges = [];
+    hd.pipeText = rawPipe.trim();
+    splitTopLevel(rawPipe, "pipe", pipeRanges);
+    const sr = pipeRanges.find(([s, e]) => hd.keptPos - lr[0] >= s && hd.keptPos - lr[0] <= e);
+    hd.stageText = sr ? rawPipe.slice(sr[0], sr[1]).trim() : hd.pipeText;
+  }
+}
 
+/** Strip terminated unquoted heredoc bodies (`<< EOF ... EOF`) tracking quotes across lines, optionally recording bodies. */
+export function stripHeredocs(command, heredocsOut = null) {
+  const lines = String(command ?? "").split(/\r?\n/), out = [], pending = [], q = { single: false, double: false, ansiC: false };
+  let heldBody = [];
   for (const line of lines) {
     if (pending.length > 0) {
       heldBody.push(line);
-      const norm = pending[0].stripTabs ? line.replace(/^\t+/, "") : line;
-      if (norm === pending[0].tag) { pending.shift(); if (pending.length === 0) heldBody = []; }
+      const cur = pending[0];
+      if ((cur.stripTabs ? line.replace(/^\t+/, "") : line) === cur.tag) {
+        if (heredocsOut) heredocsOut.push({ tag: cur.tag, quoted: cur.quoted, body: cur.bodyLines.join("\n"), pipeText: cur.pipeText, stageText: cur.stageText });
+        pending.shift();
+        if (pending.length === 0) heldBody = [];
+      } else cur.bodyLines.push(line);
       continue;
     }
     let kept = "";
+    const lineHeredocs = [];
     for (let i = 0; i < line.length; i++) {
       const step = consumeQuoteOrEscape(line, i, q);
       if (step > 0) { kept += line.slice(i, i + step); i += step - 1; continue; }
       if (!q.double && line[i] === "#") { kept += line.slice(i); break; }
       if (!q.double && line[i] === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
         const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line.slice(i));
-        if (m) { pending.push({ tag: m[3], stripTabs: m[1] === "-" }); i += m[0].length - 1; continue; }
+        if (m) { const hd = { tag: m[3], stripTabs: m[1] === "-", quoted: Boolean(m[2]), bodyLines: [], keptPos: kept.length, pipeText: "", stageText: "" }; pending.push(hd); lineHeredocs.push(hd); i += m[0].length - 1; continue; }
       }
       kept += line[i];
     }
+    if (heredocsOut && lineHeredocs.length > 0) assignHeredocOwners(kept, lineHeredocs);
     out.push(kept);
   }
   if (pending.length > 0 && heldBody.length > 0) out.push(...heldBody);
@@ -185,8 +208,8 @@ export function extractBalancedSubshells(text) {
       const iq = { single: false, double: false, ansiC: false };
       let depth = 1, j = i + 2;
       for (; j < str.length && depth > 0; j++) {
-        const innerStep = consumeQuoteOrEscape(str, j, iq);
-        if (innerStep > 0) { j += innerStep - 1; continue; }
+        const s = consumeQuoteOrEscape(str, j, iq);
+        if (s > 0) { j += s - 1; continue; }
         if (!iq.double) { if (str[j] === "(") depth++; else if (str[j] === ")") depth--; }
       }
       if (depth === 0) { const inner = str.slice(i + 2, j - 1).trim(); if (inner) results.push(inner); }
@@ -195,7 +218,6 @@ export function extractBalancedSubshells(text) {
   return results;
 }
 
-/** Extracts backtick command substitutions outside single/`$'...'` quotes, unescaping nested `` \\` `` pairs. */
 function extractBackticks(text) {
   const results = [], str = String(text ?? ""), q = { single: false, double: false, ansiC: false };
   for (let i = 0; i < str.length; i++) {
@@ -204,10 +226,7 @@ function extractBackticks(text) {
     if (str[i] !== "`") continue;
     let j = i + 1, buf = "";
     for (; j < str.length; j++) {
-      if (str[j] === "\\" && j + 1 < str.length) {
-        buf += (str[j + 1] === "`" || str[j + 1] === "\\" || str[j + 1] === "$") ? str[++j] : str[j];
-        continue;
-      }
+      if (str[j] === "\\" && j + 1 < str.length) { buf += (str[j + 1] === "`" || str[j + 1] === "\\" || str[j + 1] === "$") ? str[++j] : str[j]; continue; }
       if (str[j] === "`") break;
       buf += str[j];
     }
@@ -217,26 +236,17 @@ function extractBackticks(text) {
   return results;
 }
 
-const PIPE_CODEC_BINS = new Set(["base64", "xxd", "openssl", "rev", "gzip"]);
-const SHELL_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const PIPE_CODEC_BINS = new Set(["base64", "xxd", "openssl", "rev", "gzip"]), NET_FETCH_BINS = new Set(["curl", "wget"]);
+const SHELL_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh"]), ENV_DECL_BINS = new Set(["export", "local", "declare", "readonly", "typeset"]);
 const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
 const JS_EVAL_BINS = new Set(["node", "nodejs", "bun", "deno", "perl", "ruby", "tsx"]);
 const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", ...JS_EVAL_BINS, "pwsh", "powershell"]);
 const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice"]);
 const WRAPPER_VALUE_FLAGS = new Set(["sudo:-u", "sudo:-g", "env:-u", "env:-C", "nice:-n", "exec:-a"]);
-const ENV_DECL_BINS = new Set(["export", "local", "declare", "readonly", "typeset"]);
-const TRUSTED_REPO_SCRIPTS = new Set([
-  "scripts/rules-check.ts", "scripts/floor-guard.mjs", "scripts/harness-metrics.mjs", "scripts/session-compact.mjs",
-  "scripts/ab-benchmark.mjs", "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs",
-]);
-const SAFE_RUNTIME_VARS = new Set(["HOME", "PWD", "TMPDIR"]);
-const READER_MUTATOR_BINS = new Set([
-  "cat", "head", "tail", "less", "more", "sed", "awk", "cut", "dd", "base64", "xxd", "od", "strings", "curl", "wget",
-  "gc", "get-content", "bat", "tac", "nl", "fold", "rev", "cp", "mv", "rm", "unlink", "shred", "truncate",
-  "install", "ln", "tee", "chmod", "chown", "touch", "mkdir", "rmdir", "remove-item", "ri", "del", "rd", "tar", "unzip", "zip",
-]);
-const XARGS_VALUE_FLAGS = new Set(["-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-s", "-a"]);
-const COPY_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix"]);
+const DANGEROUS_ENV_VARS = new Set(["HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS"]);
+const TRUSTED_REPO_SCRIPTS = new Set(["scripts/rules-check.ts", "scripts/floor-guard.mjs", "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs", "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs"]);
+const SAFE_RUNTIME_VARS = new Set(["HOME", "PWD", "TMPDIR"]), XARGS_VALUE_FLAGS = new Set(["-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-s", "-a"]), COPY_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix"]);
+const READER_MUTATOR_BINS = new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "cut", "dd", "base64", "xxd", "od", "strings", "curl", "wget", "gc", "get-content", "bat", "tac", "nl", "fold", "rev", "cp", "mv", "rm", "unlink", "shred", "truncate", "install", "ln", "tee", "chmod", "chown", "touch", "mkdir", "rmdir", "remove-item", "ri", "del", "rd", "tar", "unzip", "zip"]);
 const GIT_FLAGS = {
   global: new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]),
   commit: new Set(["-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--pathspec-from-file"]),
@@ -244,79 +254,54 @@ const GIT_FLAGS = {
   switch: new Set(["--conflict", "--recurse-submodules"]),
 };
 
-/** Splits top-level shell text outside quotes/compound groups (`mode`: "all" | "list" | "pipe"). */
-function splitTopLevel(text, mode = "all") {
-  const str = String(text ?? "");
-  const parts = [];
+function splitTopLevel(text, mode = "all", rangesOut = null) {
+  const str = String(text ?? ""), parts = [], q = { single: false, double: false, ansiC: false };
   let start = 0, parenDepth = 0, braceDepth = 0;
-  const q = { single: false, double: false, ansiC: false };
-  const splitList = mode !== "pipe";
-  const splitPipe = mode !== "list";
-
+  const splitList = mode !== "pipe", splitPipe = mode !== "list";
+  const pushSlice = (end) => { const seg = str.slice(start, end).trim(); if (seg) { parts.push(seg); if (rangesOut) rangesOut.push([start, end]); } };
   for (let i = 0; i < str.length; i++) {
     const step = consumeQuoteOrEscape(str, i, q);
     if (step > 0) { i += step - 1; continue; }
     if (q.double) continue;
-
     const c = str[i];
     if (c === "(") { parenDepth++; continue; }
     if (c === ")" && parenDepth > 0) { parenDepth--; continue; }
     if (c === "{" && (i === 0 || /[\s;|&(\n]/.test(str[i - 1])) && /[\s\n]/.test(str[i + 1] ?? "")) { braceDepth++; continue; }
     if (c === "}" && braceDepth > 0 && /[\s;\n]/.test(str[i - 1] ?? "")) { braceDepth--; continue; }
     if (parenDepth > 0 || braceDepth > 0) continue;
-
     let sepWidth = 0;
     if (splitList && (c === ";" || c === "\n" || c === "\r")) sepWidth = 1;
     else if (splitList && ((c === "&" && str[i + 1] === "&") || (c === "|" && str[i + 1] === "|"))) sepWidth = 2;
     else if (splitPipe && c === "|" && str[i + 1] !== "|" && str[i - 1] !== "|" && str[i - 1] !== ">") sepWidth = str[i + 1] === "&" ? 2 : 1;
     else if (splitList && c === "&" && str[i - 1] !== ">" && str[i - 1] !== "<" && str[i - 1] !== "|" && str[i + 1] !== ">") sepWidth = 1;
-    if (sepWidth > 0) {
-      const seg = str.slice(start, i).trim();
-      if (seg) parts.push(seg);
-      i += sepWidth - 1;
-      start = i + 1;
-    }
+    if (sepWidth > 0) { pushSlice(i); i += sepWidth - 1; start = i + 1; }
   }
-  const tail = str.slice(start).trim();
-  if (tail) parts.push(tail);
+  pushSlice(str.length);
   return parts;
 }
 
 /** Splits a shell string by top-level `;`, `\n`, `&`, `&&`, `||`, `|` outside quotes and compound groups. */
 export const splitShellPipeline = (text) => splitTopLevel(text, "all");
 
-/**
- * Tokenizes a shell command segment into unquoted words, collapsing adjacent quotes,
- * decoding ANSI-C `$'...'` escapes (octal `\0`-`\377`, hex `\xHH`, Unicode `\uXXXX`),
- * optionally substituting local `envMap` vars, and tracking unresolved `$VAR` references.
- */
+const ANSI_ESC = { n: "\n", t: "\t", r: "\r" };
+
+/** Tokenizes a shell segment into unquoted words, decoding ANSI-C `$'...'` escapes and substituting `envMap`. */
 export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, envUnresolved = null) {
-  const str = String(segment ?? "");
-  const tokens = [];
-  let cur = "", hasToken = false, inSingle = false, inDouble = false;
-  let curUnresolved = new Set();
-
-  const flush = () => {
-    if (!hasToken) return;
-    tokens.push(cur);
-    if (unresolvedOut) unresolvedOut.push(curUnresolved);
-    cur = ""; curUnresolved = new Set(); hasToken = false;
-  };
-
+  const str = String(segment ?? ""), tokens = [];
+  let cur = "", hasToken = false, inSingle = false, inDouble = false, curUnresolved = new Set();
+  const flush = () => { if (!hasToken) return; tokens.push(cur); if (unresolvedOut) unresolvedOut.push(curUnresolved); cur = ""; curUnresolved = new Set(); hasToken = false; };
   const consumeVarAt = (idx) => {
     if (str[idx] !== "$") return 0;
     const m = /^\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|^([A-Za-z_][A-Za-z0-9_]*)/.exec(str.slice(idx + 1));
     if (!m) return 0;
     const name = m[1] || m[3], mod = m[2] ?? "";
-    const canSub = envMap?.has(name) && (!mod || (/^:?[-=]/.test(mod) && Boolean(envMap.get(name))));
-    if (canSub) {
+    if (envMap?.has(name) && (!mod || (/^:?[-=]/.test(mod) && Boolean(envMap.get(name))))) {
       cur += envMap.get(name);
       if (envUnresolved?.has(name)) for (const u of envUnresolved.get(name)) curUnresolved.add(u);
     } else { cur += `$${m[0]}`; curUnresolved.add(name); }
     hasToken = true;
     return m[0].length;
   };
-
   for (let i = 0; i < str.length; i++) {
     const c = str[i];
     if (inSingle) { if (c === "'") inSingle = false; else cur += c; hasToken = true; continue; }
@@ -332,9 +317,7 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
       for (i += 2; i < str.length && str[i] !== "'"; i++) {
         if (str[i] === "\\" && i + 1 < str.length) {
           const esc = str[++i];
-          if (esc === "n") cur += "\n";
-          else if (esc === "t") cur += "\t";
-          else if (esc === "r") cur += "\r";
+          if (ANSI_ESC[esc]) cur += ANSI_ESC[esc];
           else if (esc === "x" && /^[0-9a-fA-F]{2}/.test(str.slice(i + 1, i + 3))) { cur += String.fromCharCode(parseInt(str.slice(i + 1, i + 3), 16)); i += 2; }
           else if (esc === "u" && /^[0-9a-fA-F]{4}/.test(str.slice(i + 1, i + 5))) { cur += String.fromCodePoint(parseInt(str.slice(i + 1, i + 5), 16)); i += 4; }
           else if (/^[0-7]/.test(esc)) { const oct = /^[0-7]{1,3}/.exec(str.slice(i, i + 3))[0]; cur += String.fromCharCode(parseInt(oct, 8) & 0xff); i += oct.length - 1; }
@@ -347,15 +330,9 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
     if (c === '"') { inDouble = true; hasToken = true; continue; }
     if (/\s/.test(c)) { flush(); continue; }
     if (c === ">" || c === "<") {
-      if (hasToken && /^[012&]$/.test(cur)) {
-        cur += c; if (c === ">" && (str[i + 1] === ">" || str[i + 1] === "|")) cur += str[++i]; flush();
-      } else {
-        flush();
-        let op = c;
-        if (c === ">" && (str[i + 1] === ">" || str[i + 1] === "|")) op += str[++i];
-        tokens.push(op);
-        if (unresolvedOut) unresolvedOut.push(new Set());
-      }
+      const extra = c === ">" && (str[i + 1] === ">" || str[i + 1] === "|") ? str[++i] : "";
+      if (hasToken && /^[012&]$/.test(cur)) { cur += c + extra; flush(); }
+      else { flush(); tokens.push(c + extra); if (unresolvedOut) unresolvedOut.push(new Set()); }
       continue;
     }
     const adv = consumeVarAt(i);
@@ -368,7 +345,6 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
 
 const baseBin = (tok) => path.posix.basename(String(tok ?? "").replace(/\\/g, "/")).toLowerCase();
 
-/** Strips leading env assignments, negation `!`, and wrapper commands (`sudo`, `exec`, `env`, `command`, `nohup`, `time`). */
 function unwrapCommandTokens(tokens) {
   let idx = 0, envSplitCmd = null;
   while (idx < tokens.length) {
@@ -388,8 +364,7 @@ function unwrapCommandTokens(tokens) {
 }
 
 function extractCompoundBody(part) {
-  const opener = part[0];
-  const closer = opener === "(" ? ")" : opener === "{" && /^\{\s/.test(part) ? "}" : null;
+  const opener = part[0], closer = opener === "(" ? ")" : opener === "{" && /^\{\s/.test(part) ? "}" : null;
   if (!closer || part.startsWith("((")) return null;
   let depth = 0, inS = false, inD = false;
   for (let i = 0; i < part.length; i++) {
@@ -412,56 +387,50 @@ function extractNestedCommands({ bin, args, envSplitCmd }) {
   const nested = envSplitCmd ? [envSplitCmd] : [];
   if (SHELL_BINS.has(bin)) {
     for (let i = 0; i < args.length; i++) {
-      const a = args[i];
+      const a = args[i], att = /^-[a-zA-Z]*c(.+)$/.exec(a);
       if (/^-[a-zA-Z]*c$/.test(a)) { const cmdArg = args[i + 1] === "--" ? args[i + 2] : args[i + 1]; if (cmdArg) nested.push(cmdArg); break; }
-      const attached = /^-[a-zA-Z]*c(.+)$/.exec(a);
-      if (attached) { nested.push(attached[1]); break; }
+      if (att) { nested.push(att[1]); break; }
     }
-  } else if (bin === "eval" && args.length > 0) {
-    nested.push(args.join(" "));
-  } else if (bin === "xargs" && args.length > 0) {
+  } else if (bin === "eval" && args.length > 0) nested.push(args.join(" "));
+  else if (bin === "xargs" && args.length > 0) {
     let i = 0;
     while (i < args.length && args[i].startsWith("-")) i += XARGS_VALUE_FLAGS.has(args[i]) ? 2 : 1;
     if (i < args.length) nested.push(args.slice(i).join(" "));
   } else if (bin === "find") {
-    const exIdx = args.findIndex((a) => a === "-exec" || a === "-execdir");
-    if (exIdx !== -1) {
-      const endIdx = args.findIndex((a, idx) => idx > exIdx && (a === ";" || a === "+"));
-      const slice = args.slice(exIdx + 1, endIdx === -1 ? undefined : endIdx);
+    const ex = args.findIndex((a) => a === "-exec" || a === "-execdir");
+    if (ex !== -1) {
+      const end = args.findIndex((a, idx) => idx > ex && (a === ";" || a === "+"));
+      const slice = args.slice(ex + 1, end === -1 ? undefined : end);
       if (slice.length > 0) nested.push(slice.join(" "));
     }
   }
   return nested;
 }
 
-function recordLocalEnv(tokens, unwrapped, unresolvedList, envMap, envUnresolved) {
+function recordLocalEnv(tokens, { bin, args, argOffset }, unresolvedList, envMap, envUnresolved) {
   const setVar = (tok, tokIdx) => {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
     if (!m) return;
     envMap.set(m[1], m[2]);
     const u = unresolvedList?.[tokIdx];
-    if (u?.size > 0) envUnresolved.set(m[1], new Set(u));
-    else envUnresolved.delete(m[1]);
+    if (u?.size > 0) envUnresolved.set(m[1], new Set(u)); else envUnresolved.delete(m[1]);
   };
-  const { bin, args, argOffset } = unwrapped;
   if (!bin) tokens.forEach((tok, idx) => setVar(tok, idx));
   else if (ENV_DECL_BINS.has(bin)) args.forEach((a, i) => { if (!a.startsWith("-")) setVar(a, argOffset + i); });
   else if (bin === "unset") args.forEach((a) => { if (!a.startsWith("-")) { envMap.delete(a); envUnresolved.delete(a); } });
-  else if (SHELL_BINS.has(bin) || bin === "eval" || bin === "env") {
-    for (let i = 0; i < argOffset - 1; i++) setVar(tokens[i], i);
-  }
+  else if (SHELL_BINS.has(bin) || bin === "eval" || bin === "env") for (let i = 0; i < argOffset - 1; i++) setVar(tokens[i], i);
 }
 
-/** Walks extracted command segments in DFS execution order with optional local `envMap` tracking. */
-function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline = null, onPart = null } = {}) {
-  const clean = stripHeredocs(command), visiting = new Set();
+function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline = null, onPart = null, onHeredoc = null } = {}) {
+  const visiting = new Set();
   let count = 0, stopped = null;
-
   function walkUnit(unit) {
     if (!unit || stopped !== null || visiting.has(unit) || count >= 150) return;
     visiting.add(unit);
     try {
-      for (const pipeline of splitTopLevel(unit, "list")) {
+      const heredocs = onHeredoc ? [] : null;
+      const clean = unit.includes("<<") ? stripHeredocs(unit, heredocs) : unit;
+      for (const pipeline of splitTopLevel(clean, "list")) {
         if (stopped !== null || count >= 150) return;
         const stages = splitTopLevel(pipeline, "pipe");
         if (onPipeline && stages.length >= 2) { const hit = onPipeline(stages); if (hit) { stopped = hit; return; } }
@@ -476,17 +445,26 @@ function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline
           const unresolvedList = envMap ? [] : null, tokens = tokenizeShellArgs(part, envMap, unresolvedList, envUnresolved);
           const unwrapped = unwrapCommandTokens(tokens);
           if (envMap) recordLocalEnv(tokens, unwrapped, unresolvedList, envMap, envUnresolved);
+          let skipChildren = false;
           if (onPart) {
             const res = onPart({ part, tokens, unwrapped, unresolvedList });
-            if (res?.stopSubtree) continue;
-            if (res?.result !== undefined && res?.result !== null) { stopped = res.result; return; }
+            if (res?.stopSubtree) skipChildren = true;
+            else if (res?.result !== undefined && res?.result !== null) { stopped = res.result; return; }
           }
-          for (const child of extractNestedCommands(unwrapped)) walkUnit(child);
+          if (!skipChildren) for (const child of extractNestedCommands(unwrapped)) walkUnit(child);
+        }
+      }
+      if (stopped === null && heredocs?.length) {
+        const binsOf = (txt) => segments(txt).map((s) => unwrapCommandTokens(tokenizeShellArgs(s, envMap)).bin).filter(Boolean);
+        for (const hd of heredocs) {
+          if (stopped !== null) return;
+          const hit = onHeredoc(hd, { stageBins: binsOf(hd.stageText), pipeBins: splitTopLevel(hd.pipeText, "pipe").flatMap(binsOf), walk: walkUnit });
+          if (hit) { stopped = hit; return; }
         }
       }
     } finally { visiting.delete(unit); }
   }
-  walkUnit(clean);
+  walkUnit(command);
   return stopped;
 }
 
@@ -502,23 +480,31 @@ export function segments(command) {
 
 // --- 4. Protected Path Matching & Git / FS Guard Rules ----------------------
 
-const normalizeRelative = (raw) => {
-  const s = String(raw ?? "").replace(/\\/g, "/");
-  return s === "/" ? "/" : s.replace(/\/+$/, "");
-};
+const normalizeRelative = (raw) => { const s = String(raw ?? "").replace(/\\/g, "/"); return s === "/" ? "/" : s.replace(/\/+$/, ""); };
+const GIT_INTERNAL_RE = /^\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?)$/i;
 
-function matchesProtectedPath(token, target, root = null) {
+function resolveRelToken(token, root = null) {
   const raw = String(token ?? "").trim();
-  if (!raw || raw.startsWith("-") || raw.includes("*")) return false;
+  if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
   const norm = raw.replace(/\\/g, "/");
-  const targetLow = target.toLowerCase();
-  if (root) return path.relative(root, path.resolve(root, norm)).split(path.sep).join("/").toLowerCase() === targetLow;
-  if (path.posix.isAbsolute(norm)) return false;
-  return path.posix.normalize(norm).replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase() === targetLow;
+  if (root) return path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
+  return path.posix.isAbsolute(norm) ? null : path.posix.normalize(norm).replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
-const findProtectedHit = (tok, protectedList, root) =>
-  protectedList.find((target) => matchesProtectedPath(tok, target, root)) ?? null;
+function isProtectedGitPath(token, root = null) {
+  const rel = resolveRelToken(token, root);
+  if (rel && GIT_INTERNAL_RE.test(rel.replace(/\/+$/, ""))) return rel.replace(/\/+$/, "");
+  const raw = String(token ?? "").trim();
+  if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
+  const m = /(?:^|\/)(\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?))$/i.exec(raw.replace(/\\/g, "/").replace(/\/+$/, ""));
+  return m ? m[1] : null;
+}
+
+const matchesProtectedPath = (token, target, root = null) => {
+  const rel = resolveRelToken(token, root);
+  return rel ? rel.replace(/\/+$/, "").toLowerCase() === target.toLowerCase() : false;
+};
+const findProtectedHit = (tok, protectedList, root) => protectedList.find((t) => matchesProtectedPath(tok, t, root)) ?? null;
 
 function parseCopyTargets(args) {
   let targetDir = null;
@@ -526,67 +512,45 @@ function parseCopyTargets(args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") { positional.push(...args.slice(i + 1)); break; }
-    if (a.startsWith("--target-directory=")) { targetDir = a.slice("--target-directory=".length); continue; }
-    if (a === "-t" || a === "--target-directory") { targetDir = args[++i] ?? null; continue; }
-    if (/^-[^-]*t/.test(a)) { const tIdx = a.indexOf("t"); targetDir = tIdx < a.length - 1 ? a.slice(tIdx + 1) : (args[++i] ?? null); continue; }
-    if (COPY_VALUE_FLAGS.has(a)) { i++; continue; }
-    if (!a.startsWith("-")) positional.push(a);
+    if (a.startsWith("--target-directory=")) targetDir = a.slice("--target-directory=".length);
+    else if (a === "-t" || a === "--target-directory") targetDir = args[++i] ?? null;
+    else if (/^-[^-]*t/.test(a)) { const t = a.indexOf("t"); targetDir = t < a.length - 1 ? a.slice(t + 1) : (args[++i] ?? null); }
+    else if (COPY_VALUE_FLAGS.has(a)) i++;
+    else if (!a.startsWith("-")) positional.push(a);
   }
   return { targetDir, positional };
 }
 
 function isInlineEvalCommand(bin, args) {
-  if (SHELL_BINS.has(bin) || bin === "python" || bin === "python3") {
-    return args.some((a) => !a.startsWith("--") && /^-[a-zA-Z]*c/.test(a));
-  }
-  if (JS_EVAL_BINS.has(bin)) {
-    return args.some((a) => (!a.startsWith("--") && /^-[a-zA-Z]*[epE]/.test(a)) || a === "--eval" || a.startsWith("--eval=") || a === "--print" || a === "eval");
-  }
+  const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
+  if (SHELL_BINS.has(bin) || bin === "python" || bin === "python3") return pre.some((a) => !a.startsWith("--") && /^-[a-zA-Z]*c/.test(a));
+  if (JS_EVAL_BINS.has(bin)) return pre.some((a) => (!a.startsWith("--") && /^-[a-zA-Z]*[epE]/.test(a)) || a === "--eval" || a.startsWith("--eval=") || a === "--print" || a === "eval");
   return false;
 }
 
 function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
-  if (protectedList.length === 0) return null;
-  const hitOf = (tok) => findProtectedHit(tok, protectedList, root);
-  const firstPositionalHit = (arr, skipFlag = null) => {
-    for (let i = 0; i < arr.length; i++) {
-      if (skipFlag && arr[i] === skipFlag) { i++; continue; }
-      if (!arr[i].startsWith("-")) { const hit = hitOf(arr[i]); if (hit) return hit; }
-    }
+  const hitOf = (tok) => findProtectedHit(tok, protectedList, root) || isProtectedGitPath(tok, root);
+  const firstPosHit = (arr, skip = null) => {
+    for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
     return null;
   };
-  for (let i = 0; i < tokens.length - 1; i++) {
-    if (/^(?:[012&]?>(?:>|\|)?)$/.test(tokens[i])) { const hit = hitOf(tokens[i + 1]); if (hit) return hit; }
-  }
+  for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?)$/.test(tokens[i])) { const h = hitOf(tokens[i + 1]); if (h) return h; }
   const { bin, args } = unwrapped;
   if (!bin) return null;
-  if (bin === "tee") return firstPositionalHit(args);
+  if (bin === "tee" || bin === "chmod" || bin === "chown" || bin === "touch") return firstPosHit(args);
   if (bin === "dd") return args.filter((a) => a.startsWith("of=")).map((a) => hitOf(a.slice(3))).find(Boolean) ?? null;
-
-  const targetJoinedHit = (dir, sources) => {
-    const d = normalizeRelative(dir);
-    return sources.map((src) => hitOf(d === "." ? baseBin(src) : `${d}/${baseBin(src)}`)).find(Boolean) ?? null;
-  };
+  const joinedHit = (dir, srcs) => { const d = normalizeRelative(dir); return srcs.map((s) => hitOf(d === "." ? baseBin(s) : `${d}/${baseBin(s)}`)).find(Boolean) ?? null; };
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
-    if (bin === "mv") { const hit = positional.map(hitOf).find(Boolean); if (hit) return hit; }
-    if (targetDir) return hitOf(targetDir) || targetJoinedHit(targetDir, positional);
-    if (positional.length >= 2) {
-      const dst = positional[positional.length - 1];
-      return (bin === "mv" ? null : hitOf(dst)) || targetJoinedHit(dst, positional.slice(0, -1));
-    }
+    if (bin === "mv") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
+    if (targetDir) return hitOf(targetDir) || joinedHit(targetDir, positional);
+    if (positional.length >= 2) { const dst = positional[positional.length - 1]; return (bin === "mv" ? null : hitOf(dst)) || joinedHit(dst, positional.slice(0, -1)); }
     return bin === "ln" && positional.length === 1 ? hitOf(baseBin(positional[0])) : null;
   }
   if (bin === "rm" || bin === "unlink" || bin === "shred" || bin === "truncate") {
-    return firstPositionalHit(args, bin === "truncate" ? "-s" : null) || (bin === "truncate" ? firstPositionalHit(args, "--size") : null);
+    return firstPosHit(args, bin === "truncate" ? "-s" : null) || (bin === "truncate" ? firstPosHit(args, "--size") : null);
   }
-  if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) return firstPositionalHit(args);
-  if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) {
-    const code = args.join(" ");
-    if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open\s*\(|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes)\b/.test(code)) {
-      return protectedList.find((t) => new RegExp(`["'\`](\\./)?${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`, "i").test(code)) ?? null;
-    }
-  }
+  if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) return firstPosHit(args);
   return null;
 }
 
@@ -605,6 +569,14 @@ function normalizeGitSubcommand({ bin, args }) {
 
 const isTreeWildcard = (w) => w === ":/" || new Set([".", "..", "*"]).has(w.replace(/\\/g, "/").replace(/\/+$/, ""));
 
+const GIT_SIMPLE_RULES = [
+  ["reset", (r) => r.includes("--hard"), "`git reset --hard` discards uncommitted work irreversibly"],
+  ["merge", (r) => r.includes("--no-verify"), "`git merge --no-verify` bypasses verification hooks"],
+  ["clean", (r) => r.some((w) => /^-[a-z]*f/.test(w) || w === "--force"), "`git clean -f` deletes untracked files irreversibly"],
+  ["stash", (r) => r.some((w) => w === "drop" || w === "clear"), "`git stash drop/clear` permanently discards stashed changes"],
+  ["add", (r) => r.some((w) => /^-[a-z]*a/.test(w) || w === "--all" || isTreeWildcard(w)), "`git add .` / `-A` stages secrets and stray files; stage files by name"],
+];
+
 function checkGitCommand(parsedGit, protectedList, root) {
   for (const kv of parsedGit.overrides) {
     const eq = kv.indexOf("=");
@@ -614,29 +586,23 @@ function checkGitCommand(parsedGit, protectedList, root) {
   }
   const git = parsedGit.args;
   if (git.length === 0) return null;
-  const sub = git[0]?.toLowerCase(), rest = git.slice(1), restLower = rest.map((w) => w.toLowerCase()), hasShortForce = (w) => /^-[a-z]*f/.test(w);
-
-  if (sub === "reset" && restLower.includes("--hard")) return "`git reset --hard` discards uncommitted work irreversibly";
-  if (sub === "merge" && restLower.includes("--no-verify")) return "`git merge --no-verify` bypasses verification hooks";
-  if (sub === "clean" && restLower.some((w) => hasShortForce(w) || w === "--force")) return "`git clean -f` deletes untracked files irreversibly";
-  if (sub === "stash" && restLower.some((w) => w === "drop" || w === "clear")) return "`git stash drop/clear` permanently discards stashed changes";
-  if (sub === "add" && restLower.some((w) => /^-[a-z]*a/.test(w) || w === "--all" || isTreeWildcard(w))) return "`git add .` / `-A` stages secrets and stray files; stage files by name";
+  const sub = git[0]?.toLowerCase(), rest = git.slice(1), restLower = rest.map((w) => w.toLowerCase());
+  for (const [name, pred, msg] of GIT_SIMPLE_RULES) if (sub === name && pred(restLower)) return msg;
   if (sub === "push") {
     if (restLower.includes("--no-verify")) return "`--no-verify` bypasses verification hooks";
-    if (restLower.some((w) => hasShortForce(w) || w.startsWith("--force") || /^\+[^+]/.test(w))) return "a force-push rewrites shared history";
+    if (restLower.some((w) => /^-[a-z]*f/.test(w) || w.startsWith("--force") || /^\+[^+]/.test(w))) return "a force-push rewrites shared history";
   }
   if (sub === "commit") {
     for (let i = 0; i < rest.length && rest[i] !== "--"; i++) {
       const a = rest[i];
       if (GIT_FLAGS.commit.has(a)) { i++; continue; }
       if (a === "--no-verify") return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)";
-      if (/^-[a-zA-Z0-9]+$/.test(a)) {
-        for (const ch of a.slice(1)) { if ("mFCct".includes(ch)) break; if (ch === "n") return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)"; }
-      }
+      if (/^-[a-zA-Z0-9]+$/.test(a)) for (const ch of a.slice(1)) { if ("mFCct".includes(ch)) break; if (ch === "n") return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)"; }
     }
   }
-  if (sub === "branch" && (rest.includes("-D") || restLower.some((w) => /^-[a-z]*d[a-z]*f|^-[a-z]*f[a-z]*d/.test(w)) ||
-      (restLower.some((w) => w === "-d" || w === "--delete") && restLower.some((w) => w === "-f" || w === "--force")))) return "`git branch -D` deletes an unmerged branch";
+  if (sub === "branch" && (rest.includes("-D") || restLower.some((w) => /^-[a-z]*d[a-z]*f|^-[a-z]*f[a-z]*d/.test(w)) || (restLower.some((w) => w === "-d" || w === "--delete") && restLower.some((w) => w === "-f" || w === "--force")))) {
+    return "`git branch -D` deletes an unmerged branch";
+  }
   if (sub === "config" && restLower.includes("core.hookspath")) {
     if (restLower.some((w) => w.startsWith("--unset") || w === "--remove-section")) return "unsetting `core.hooksPath` disables the repository pre-commit guard";
     if (!restLower.some((w) => w === "--get" || w === "--get-all" || w === "-l" || w === "--list")) {
@@ -679,11 +645,7 @@ function checkRmCommand(bin, args) {
   if (!/^(rm|remove-item|ri|del|rd|rmdir)$/.test(bin)) return null;
   let recursive = false;
   const targets = [];
-  for (const a of args) {
-    const low = a.toLowerCase();
-    if (low === "--recursive" || low === "-recurse" || low === "/s" || /^-[a-z]*r[a-z]*$/.test(low)) recursive = true;
-    else if (!low.startsWith("-") || low === "-") targets.push(a);
-  }
+  for (const a of args) { const low = a.toLowerCase(); if (low === "--recursive" || low === "-recurse" || low === "/s" || /^-[a-z]*r[a-z]*$/.test(low)) recursive = true; else if (!low.startsWith("-") || low === "-") targets.push(a); }
   if (!recursive) return null;
   for (const t of targets) {
     let norm = t.replace(/\\/g, "/");
@@ -700,20 +662,74 @@ function checkFindDelete(args) {
   const searchPaths = [];
   for (const a of args) { if (a.startsWith("-") || a === "(" || a === "!") break; searchPaths.push(a); }
   const tmpPrefix = os.tmpdir().replace(/\\/g, "/").replace(/\/+$/, "") + "/";
-  const allSafeTmp = searchPaths.length > 0 && searchPaths.every((p) => {
-    const norm = path.posix.normalize(p.replace(/\\/g, "/"));
-    return (norm.startsWith("/tmp/") && norm.length > 5) || (norm.startsWith(tmpPrefix) && norm.length > tmpPrefix.length);
-  });
-  return allSafeTmp ? null : "`find ... -delete` performs unreviewed bulk file deletion outside `/tmp`";
+  const allSafe = searchPaths.length > 0 && searchPaths.every((p) => { const n = path.posix.normalize(p.replace(/\\/g, "/")); return (n.startsWith("/tmp/") && n.length > 5) || (n.startsWith(tmpPrefix) && n.length > tmpPrefix.length); });
+  return allSafe ? null : "`find ... -delete` performs unreviewed bulk file deletion outside `/tmp`";
 }
 
-const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]);
-const SQL_NON_EXEC_BINS = new Set(["git", "echo", "printf", "grep", "rg"]);
+const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]), SQL_NON_EXEC_BINS = new Set(["git", "echo", "printf", "grep", "rg"]);
+const PRELOAD_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--preload", "--env-file", "--env-file-if-exists"]);
+const INTERP_VALUE_FLAGS = new Set([...PRELOAD_FLAGS, "--input-type", "--conditions", "-C", "--inspect", "--inspect-brk", "--max-old-space-size", "-m", "-W", "-X", "-o", "+o"]);
+const NODE_TEST_VALUE_FLAGS = new Set(["--test-name-pattern", "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-shard", "--test-timeout"]);
+const INLINE_RUNTIME_RE = /(['"`]\s*[+.]\s*|\s*[+.]\s*['"`]|\$\{|\[\s*['"`]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3}|\b(?:fs|node:fs|child_process|node:child_process|os|sys|pathlib|shutil|subprocess|socket|urllib|requests|http|https|net|dgram|tls|vm|worker_threads|module|builtins|io|codecs|glob|process\.env|process\.mainModule|environ|getenv|require|import|__import__|open|readFile|readFileSync|writeFile|writeFileSync|appendFile|readdir|stat|lstat|unlink|rmSync|mkdir|rename|copyFile|spawn|exec|execSync|execFile|fork|fetch|eval|Function|compile|getattr|globals|locals|vars|chr|ord|fromCharCode|fromCodePoint|atob|btoa|Buffer\.from|base64|fromhex|decode|encode|read_text|read_bytes|write_text|write_bytes|system|qx|File|IO|Dir|ENV|Net|Socket|Deno|Bun)\b)/;
 
 function isSecretArg(tok) {
   const eq = tok.indexOf("="), at = tok.indexOf("@");
   const rhs = tok.startsWith("-") ? (eq !== -1 ? tok.slice(eq + 1) : at !== -1 ? tok.slice(at + 1) : "") : (eq !== -1 ? tok.slice(eq + 1) : tok);
-  return rhs ? isSecretName(rhs.startsWith("@") ? rhs.slice(1) : rhs) : false;
+  return rhs ? isSecretPath(rhs.startsWith("@") ? rhs.slice(1) : rhs) : false;
+}
+
+function checkDangerousEnv(tokens, { bin, args, argOffset }) {
+  const list = [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args.filter((a) => !a.startsWith("-")) : [])];
+  for (const tok of list) { const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok); if (m && DANGEROUS_ENV_VARS.has(m[1])) return `setting \`${m[1]}\` bypasses sandbox or preloads untrusted code`; }
+  return null;
+}
+
+function validateSandboxPathArg(flag, val, protectedList, root) {
+  if (!val) return `${flag} requires a workspace-relative path`;
+  if (/\$(?!\{?HOME\b\}?)[A-Za-z_]/i.test(val)) return `${flag} cannot use unresolved variable '${val}'`;
+  const expanded = expandHomePath(val.replace(/\\/g, "/").replace(/\$\{?HOME\}?/g, os.homedir().replace(/\\/g, "/")));
+  const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, expanded), rel = path.relative(baseRoot, abs).split(path.sep).join("/");
+  if (rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) return `${flag} path '${val}' escapes workspace root`;
+  if (flag !== "--root" && (!rel || rel === ".")) return `${flag} path '${val}' exposes entire workspace root`;
+  if (/^\.git(?:\/|$)/i.test(rel)) return `${flag} path '${val}' exposes protected .git internals`;
+  if (isSecretPath(val) || isSecretPath(abs)) return `${flag} path '${val}' exposes secret credentials`;
+  return flag === "--rw" && (findProtectedHit(val, protectedList, baseRoot) || protectedList.some((p) => p.replace(/^\.\//, "").toLowerCase().startsWith(rel.toLowerCase() + "/"))) ? `--rw path '${val}' exposes protected file` : null;
+}
+
+function findSandboxScriptIndex(bin, args) {
+  if ((bin !== "node" && bin !== "nodejs") || isInlineEvalCommand(bin, args)) return -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--test") return -1;
+    if (INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) i++;
+    else if (a === "--" || !a.startsWith("-")) { const j = a === "--" ? i + 1 : i; return /(?:^|[\\/])sandbox-run\.mjs$/i.test(String(args[j] ?? "")) ? j : -1; }
+  }
+  return -1;
+}
+
+function checkSandboxRunnerFlags(bin, args, protectedList, root) {
+  const sbxIdx = bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox" ? (args[2] === "--" ? 2 : 1) : findSandboxScriptIndex(bin, args);
+  if (sbxIdx === -1) return null;
+  for (let i = sbxIdx + 1; i < args.length; i++) {
+    const a = args[i], eq = /^--(root|ro|rw)=(.*)$/.exec(a);
+    if (a === "--") break;
+    if (a === "--allow-unsandboxed") return "`--allow-unsandboxed` disables OS sandbox confinement";
+    if (eq || a === "--root" || a === "--ro" || a === "--rw") { const bad = validateSandboxPathArg(eq ? `--${eq[1]}` : a, eq ? eq[2] : args[++i], protectedList, root); if (bad) return bad; }
+    else if (!a.startsWith("-")) break;
+  }
+  return null;
+}
+
+function checkInlineCodeRefusal(code, protectedList, root) {
+  const quoted = [...code.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)].map((m) => m[2]);
+  if (quoted.some(isSecretPath)) return SECRET_READ;
+  if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open(?=\s*\()|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes)\b/.test(code)) {
+    const hit = protectedList.find((t) => new RegExp(`["'\`](\\./)?${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`, "i").test(code));
+    if (hit) return `${hit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`;
+    const gitHit = quoted.map((q) => isProtectedGitPath(q, root)).find(Boolean);
+    if (gitHit) return `${gitHit} is protected (.git internals cannot be modified from the shell)`;
+  }
+  return null;
 }
 
 /**
@@ -724,10 +740,8 @@ function isSecretArg(tok) {
 export function refusalFor(command, options = {}) {
   const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
   const envMap = new Map(), envUnresolved = new Map();
-
   return visitCommand(command, {
-    envMap,
-    envUnresolved,
+    envMap, envUnresolved,
     onPipeline: (stages) => {
       let sawCodec = false;
       for (const stage of stages) {
@@ -739,32 +753,31 @@ export function refusalFor(command, options = {}) {
     },
     onPart: ({ part, tokens, unwrapped }) => {
       if (tokens.length === 0) return null;
-      const protectedHit = checkProtectedMutation(tokens, unwrapped, protectedList, root);
-      if (protectedHit) return { result: `${protectedHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
+      const envWhy = checkDangerousEnv(tokens, unwrapped);
+      if (envWhy) return { result: envWhy };
+      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root);
+      if (protHit) return { result: `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
       const git = normalizeGitSubcommand(unwrapped);
       if (git) { const gitWhy = checkGitCommand(git, protectedList, root); if (gitWhy) return { result: gitWhy }; }
       const { bin, args } = unwrapped;
-      const rmWhy = checkRmCommand(bin, args);
-      if (rmWhy) return { result: rmWhy };
-      if (bin === "find") { const findWhy = checkFindDelete(args); if (findWhy) return { result: findWhy }; }
-      if (!SQL_NON_EXEC_BINS.has(bin) && /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(part)) {
+      const earlyWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root) || checkRmCommand(bin, args) || (bin === "find" ? checkFindDelete(args) : null);
+      if (earlyWhy) return { result: earlyWhy };
+      if (extractNestedCommands(unwrapped).length === 0 && !SQL_NON_EXEC_BINS.has(bin) &&
+          /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(part)) {
         return { result: "a destructive database reset, drop, or unbounded delete" };
       }
       if ((bin === "docker" || bin === "docker-compose") && /docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(part.toLowerCase())) {
         return { result: "removing Docker volumes destroys stored data" };
       }
-      for (let i = 0; i < tokens.length - 1; i++) {
-        if (tokens[i] === "<" && isSecretName(tokens[i + 1])) return { result: SECRET_READ };
-      }
-      if (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some(isSecretArg)) return { result: SECRET_READ };
-      if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) {
-        for (const a of args) {
-          for (const m of a.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
-            if (isSecretName(m[2])) return { result: SECRET_READ };
-          }
-        }
-      }
+      for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretPath(tokens[i + 1])) return { result: SECRET_READ };
+      const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
+      if (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && isSecretArg(a))) return { result: SECRET_READ };
+      if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
       return null;
+    },
+    onHeredoc: (hd, { pipeBins, walk }) => {
+      if (pipeBins.some((b) => SHELL_BINS.has(b) || b === "eval")) { walk(hd.body); return null; }
+      return pipeBins.some((b) => SCRIPT_INTERPRETER_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
     },
   });
 }
@@ -776,40 +789,36 @@ export function refusalFor(command, options = {}) {
  */
 export function writeRefusalFor(target, root, { hasDecision = false } = {}) {
   if (!target) return null;
-  const baseRoot = root ? path.resolve(root) : process.cwd();
-  const absTarget = path.resolve(baseRoot, String(target).replace(/\\/g, "/"));
-  const absBase = path.posix.basename(absTarget.replace(/\\/g, "/"));
-  const brainRoot = path.resolve(os.homedir(), ".gemini", "antigravity", "brain");
-  const brainRelRaw = path.relative(brainRoot, absTarget), brainRel = brainRelRaw.split(path.sep).join("/");
-  if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretName(absBase)) {
-    return null;
-  }
+  const baseRoot = root ? path.resolve(root) : process.cwd(), absTarget = path.resolve(baseRoot, String(target).replace(/\\/g, "/"));
+  const brainRelRaw = path.relative(path.resolve(os.homedir(), ".gemini", "antigravity", "brain"), absTarget);
+  const brainRel = brainRelRaw.split(path.sep).join("/");
+  if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretPath(absTarget)) return null;
   const relRaw = path.relative(baseRoot, absTarget), rel = relRaw.split(path.sep).join("/");
-  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) {
-    return `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`;
-  }
-  if (/^\.git\/(?:hooks(?:\/|$)|config$|info(?:\/|$))/i.test(rel)) {
-    return `Blocked: modifying ${rel} is refused (git hooks and config are protected).`;
-  }
-  if (isSecretName(absBase)) {
-    return `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`;
-  }
+  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) return `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`;
+  if (GIT_INTERNAL_RE.test(rel)) return `Blocked: modifying ${rel} is refused (git hooks and config are protected).`;
+  if (isSecretPath(absTarget) || isSecretPath(rel)) return `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`;
   if (rel.toLowerCase() !== "docs/decisions.md" && loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase())) {
-    const approved = typeof hasDecision === "function" ? hasDecision() : hasDecision;
-    if (!approved) return `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`;
+    if (!(typeof hasDecision === "function" ? hasDecision() : hasDecision)) return `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`;
   }
   return null;
 }
 
-const INTERP_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file", "--inspect", "--inspect-brk", "--max-old-space-size", "-m", "-W", "-X", "-o", "+o"]);
-
-function normalizeRepoScriptPath(scriptPath, root) {
+const normalizeRepoScriptPath = (scriptPath, root) => {
   const norm = String(scriptPath ?? "").replace(/\\/g, "/");
-  if (root && path.posix.isAbsolute(norm)) return path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
-  return norm.replace(/^\.\//, "");
+  return root && path.posix.isAbsolute(norm) ? path.relative(root, path.resolve(root, norm)).split(path.sep).join("/") : norm.replace(/^\.\//, "");
+};
+
+function hasPreloadFlag(bin, args) {
+  if (!JS_EVAL_BINS.has(bin)) return false;
+  for (const a of args) {
+    if (a === "--") break;
+    if (PRELOAD_FLAGS.has(a) || /^--(?:require|import|loader|experimental-loader|preload|env-file(?:-if-exists)?)=/i.test(a) || ((bin === "node" || bin === "nodejs") && /^-r.+/.test(a) && !a.startsWith("--"))) return true;
+  }
+  return false;
 }
 
-export function findExternalScriptArg(bin, args, rawBin = "") {
+/** Finds an external script path executed directly or via an interpreter (including out-of-workspace `node --test`). */
+export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
   if (!SCRIPT_INTERPRETER_BINS.has(bin)) {
     if (!rawBin) return null;
     const normBin = String(rawBin).replace(/\\/g, "/");
@@ -817,35 +826,38 @@ export function findExternalScriptArg(bin, args, rawBin = "") {
       /\.(?:py|sh|bash|zsh|ksh|mjs|cjs|js|ts|ps1|rb|pl)$/i.test(normBin) ? rawBin : null;
   }
   if (isInlineEvalCommand(bin, args)) return null;
-  const isNode = bin === "node" || bin === "nodejs";
-  const start = (bin === "deno" || bin === "bun") && args[0] === "run" ? 1 : 0;
-  for (let i = start; i < args.length; i++) {
+  const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
+  const isNode = bin === "node" || bin === "nodejs", hasNodeTest = isNode && pre.includes("--test");
+  const baseRoot = root ? path.resolve(root) : process.cwd(), positionals = [];
+  for (let i = (bin === "deno" || bin === "bun") && args[0] === "run" ? 1 : 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--") { const next = args[i + 1]; return next && next !== "-" ? next : null; }
-    if (a === "--version" || a === "-V" || a === "--help" || a === "-h" || (isNode && (a === "-v" || a === "--test" || a === "--check"))) return null;
+    if (a === "--") { if (hasNodeTest) { positionals.push(...args.slice(i + 1).filter((x) => x !== "-")); break; } const n = args[i + 1]; return n && n !== "-" ? n : null; }
+    if (a === "--version" || a === "-V" || a === "--help" || a === "-h" || (isNode && (a === "-v" || a === "--check"))) return null;
+    if (isNode && a === "--test") continue;
     if ((bin === "deno" || bin === "bun") && i === 0 && a === "test") return null;
-    if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(a) || INTERP_VALUE_FLAGS.has(a)) { i++; continue; }
-    if (!a.startsWith("-")) return a === "-" ? null : a;
+    if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(a) || INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) { i++; continue; }
+    if (!a.startsWith("-")) { if (!hasNodeTest) return a === "-" ? null : a; if (a !== "-") positionals.push(a); }
   }
-  return null;
+  if (!hasNodeTest) return null;
+  const baseInTmp = /^\/(?:var\/)?tmp(?:\/|$)/.test(baseRoot.replace(/\\/g, "/"));
+  return positionals.find((p) => {
+    const norm = expandHomePath(p.replace(/\\/g, "/")), rel = path.relative(baseRoot, path.resolve(baseRoot, norm)).split(path.sep).join("/");
+    return rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel) || (!baseInTmp && /^\/(?:var\/)?tmp(?:\/|$)/.test(norm));
+  }) ?? null;
 }
 
-function isSandboxInvocation(bin, args, root) {
+function isSandboxInvocation(bin, args, root = null) {
   if (bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox") return true;
-  if (bin === "node" || bin === "nodejs") {
-    const script = findExternalScriptArg(bin, args);
-    if (script && (normalizeRepoScriptPath(script, root) === "scripts/sandbox-run.mjs" || path.posix.basename(String(script).replace(/\\/g, "/")) === "sandbox-run.mjs")) return true;
-  }
-  return false;
+  const idx = hasPreloadFlag(bin, args) ? -1 : findSandboxScriptIndex(bin, args);
+  if (idx === -1) return false;
+  const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, expandHomePath(String(args[idx]).replace(/\\/g, "/")));
+  const eq = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  return eq(abs, path.resolve(baseRoot, "scripts", "sandbox-run.mjs")) || eq(abs, path.resolve(harnessHome(), "sandbox-run.mjs"));
 }
 
 function hasProcSub(text) {
   const str = String(text ?? ""), q = { single: false, double: false, ansiC: false };
-  for (let i = 0; i < str.length - 1; i++) {
-    const step = consumeQuoteOrEscape(str, i, q);
-    if (step > 0) { i += step - 1; continue; }
-    if (!q.double && (str[i] === "<" || str[i] === ">") && str[i + 1] === "(") return true;
-  }
+  for (let i = 0; i < str.length - 1; i++) { const s = consumeQuoteOrEscape(str, i, q); if (s > 0) { i += s - 1; continue; } if (!q.double && (str[i] === "<" || str[i] === ">") && str[i + 1] === "(") return true; }
   return false;
 }
 
@@ -858,58 +870,57 @@ export function sandboxRequirementFor(command, options = {}) {
   const trimmed = String(command ?? "").trim();
   if (!trimmed) return null;
   const root = options.root ?? null, sandboxScript = options.sandboxScript || "scripts/sandbox-run.mjs";
-  const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed);
-  const envMap = new Map(), envUnresolved = new Map();
+  const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
+  const wrap = (reason, argOffset = 1) => ({
+    reason,
+    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} --no-net-if-supported -- ${trimmed}` : `node ${sandboxScript} --no-net-if-supported -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+  });
+  const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
 
   return visitCommand(trimmed, {
     envMap, envUnresolved,
+    onPipeline: (stages) => {
+      let sawNet = false;
+      for (const stage of stages) {
+        const bins = segments(stage).map((s) => unwrapCommandTokens(tokenizeShellArgs(s, envMap)).bin).filter(Boolean);
+        if (sawNet && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) return wrap("piping remote download into an interpreter requires OS sandbox confinement", 0);
+        if (bins.some((b) => NET_FETCH_BINS.has(b))) sawNet = true;
+      }
+      return null;
+    },
     onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
       const { bin, rawBin, args, argOffset } = unwrapped;
       if (!bin) return null;
       if (isSandboxInvocation(bin, args, root)) return { stopSubtree: true };
-      const wrap = (reason) => ({
-        reason,
-        wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} -- ${trimmed}` : `node ${sandboxScript} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
-      });
-      const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
-
-      if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement") };
-      if ((bin === "source" || bin === ".") && args[0] && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(args[0], root))) {
-        return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`) };
-      }
+      if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
+      if ((bin === "source" || bin === ".") && args[0] && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(args[0], root))) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
+      if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
+      if (SCRIPT_INTERPRETER_BINS.has(bin) && tokens.some((t, i) => /^0?<$/.test(t) && tokens[i + 1] !== "/dev/null")) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
       if (bin === "eval" || isInlineEvalCommand(bin, args)) {
-        const hasShellSub = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0;
-        if (hasShellSub || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`) };
+        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0 || INLINE_RUNTIME_RE.test(args.join(" "));
+        if (dyn || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`, argOffset) };
       }
-      const scriptArg = findExternalScriptArg(bin, args, rawBin);
-      if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`) };
-      for (let i = 0; i < tokens.length - 1; i++) {
-        if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) {
-          const bad = firstBadVar(unresolvedList?.[i + 1]);
-          if (bad) return { result: wrap(`redirection with unresolved runtime '$${bad}' requires OS sandbox confinement`) };
-        }
-      }
-      if (READER_MUTATOR_BINS.has(bin)) {
-        for (let i = 0; i < args.length; i++) {
-          const bad = firstBadVar(unresolvedList?.[argOffset + i]);
-          if (bad) return { result: wrap(`passing unresolved runtime '$${bad}' to '${bin}' requires OS sandbox confinement`) };
-        }
-      }
+      const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
+      if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
+      for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
+      if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
       return null;
+    },
+    onHeredoc: (hd, { pipeBins }) => {
+      const st = unwrapCommandTokens(tokenizeShellArgs(hd.stageText, envMap));
+      if (isSandboxInvocation(st.bin, st.args, root)) return null;
+      return pipeBins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) || b === "eval") ? wrap("interpreter heredoc requires OS sandbox confinement", 0) : null;
     },
   });
 }
 
 // --- 5. Workspace Key, Seen Tracker & Handoff -------------------------------
 
-export const keyOf = (ws) => {
-  const p = path.resolve(ws).replace(/\\/g, "/");
-  return createHash("sha256").update(process.platform === "win32" ? p.toLowerCase() : p).digest("hex").slice(0, 16);
-};
+export const keyOf = (ws) => { const p = path.resolve(ws).replace(/\\/g, "/"); return createHash("sha256").update(process.platform === "win32" ? p.toLowerCase() : p).digest("hex").slice(0, 16); };
 
 export function firstCall(sessionId, hook = "start") {
   if (!sessionId) return true;
-  const file = path.join(STATE, `seen-${hook}.json`), seen = readJsonSafe(file, []);
+  const file = path.join(stateDir(), `seen-${hook}.json`), seen = readJsonSafe(file, []);
   if (Array.isArray(seen) && seen.includes(sessionId)) return false;
   updateJsonState(file, (prev) => { const list = Array.isArray(prev) ? prev : []; return list.includes(sessionId) ? list : [...list, sessionId].slice(-200); });
   return true;
@@ -927,8 +938,9 @@ export function gitLine(ws) {
 export function handoff(input, ws) {
   const script = path.join(HERE, "handoff.mjs");
   if (!existsSync(script)) return null;
-  mkdirSync(STATE, { recursive: true });
-  const pointer = path.join(STATE, `handoff-${keyOf(ws)}.json`);
+  const dir = stateDir();
+  mkdirSync(dir, { recursive: true });
+  const pointer = path.join(dir, `handoff-${keyOf(ws)}.json`);
   const r = spawnSync(process.execPath, [script], {
     cwd: ws, input: JSON.stringify(input), encoding: "utf8", timeout: 12000,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ws, AGENT_HARNESS_HANDOFF_POINTER: pointer, ZAPKA_HANDOFF_POINTER: pointer },

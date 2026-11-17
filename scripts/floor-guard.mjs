@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Floor Guard (inspired by addyosmani/agent-skills & OpenAI Golden Principles).
 // Prevents reward-hacking where an agent makes tests/linters green by adding
-// @ts-ignore, unannotated @ts-expect-error, eslint-disable, biome-ignore,
-// or test.skip / test.only in git diffs.
+// @ts-ignore, unannotated/short @ts-expect-error, eslint-disable, biome-ignore,
+// test.skip / t.skip / template-literal skips, or config/linter check disabling.
 //
 // Usage:
 //   node scripts/floor-guard.mjs            # checks working tree + staged diff against HEAD
@@ -24,17 +24,16 @@ const IGNORED_FILES = new Set([
 ]);
 
 const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/;
+const CONFIG_LINT_RE =
+  /(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|\.eslintrc(?:\.(?:json|ya?ml|js|cjs|mjs))?|eslint\.config\.(?:js|cjs|mjs|ts)|biome\.jsonc?)$/i;
+const MIN_EXPECT_ERROR_REASON_CHARS = 12;
+const SKIP_NAMES = new Set(["skip", "only", "todo"]);
 
 const PATTERNS = [
   {
     id: "TS_IGNORE",
     regex: /(?:\/\/|\/\*)\s*@(?:ts-ignore|ts-nocheck)\b/,
     message: "Added `@ts-ignore` / `@ts-nocheck` (fix the underlying type error instead of silencing the compiler)",
-  },
-  {
-    id: "TS_EXPECT_ERROR_BARE",
-    regex: /(?:\/\/|\/\*)\s*@ts-expect-error\s*(?:\*\/\s*)?$/,
-    message: "Added bare `@ts-expect-error` without an explanation comment (`@ts-expect-error: <reason>`)",
   },
   {
     id: "ESLINT_DISABLE",
@@ -74,25 +73,129 @@ const LANG_SKIP_RULES = [
   },
 ];
 
-function foldQuotedLiterals(expr) {
-  const parts = String(expr ?? "").split("+").map((p) => p.trim());
+const TSCONFIG_DISABLE_RE =
+  /"(?:strict|noImplicitAny|strictNullChecks|strictFunctionTypes|strictBindCallApply|noImplicitThis|alwaysStrict|noImplicitReturns|noUnusedLocals|noUnusedParameters|noFallthroughCasesInSwitch|checkJs|noEmitOnError)"\s*:\s*false\b|"(?:allowUnreachableCode|allowUnusedLabels)"\s*:\s*true\b/;
+const LINT_DISABLE_RE =
+  /["']?(?:@?[a-zA-Z0-9_-]+\/)?[a-zA-Z0-9_-]+["']?\s*:\s*(?:["']off["']|0(?=\s*[,}\]\r\n]|$)|\[\s*(?:["']off["']|0(?=\s*[,\]\r\n])))|"(?:enabled|recommended|all)"\s*:\s*false\b/;
+
+function splitTopLevelPlus(expr) {
+  const parts = [];
+  const stack = [];
+  let start = 0;
+  let inS = false;
+  let inD = false;
+
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (c === "\\" && i + 1 < expr.length) {
+      i++;
+      continue;
+    }
+    if (inS) {
+      if (c === "'") inS = false;
+      continue;
+    }
+    if (inD) {
+      if (c === '"') inD = false;
+      continue;
+    }
+    const top = stack[stack.length - 1];
+    if (top === "tpl") {
+      if (c === "`") stack.pop();
+      else if (c === "$" && expr[i + 1] === "{") {
+        stack.push("expr");
+        i++;
+      }
+      continue;
+    }
+    if (c === "'") inS = true;
+    else if (c === '"') inD = true;
+    else if (c === "`") stack.push("tpl");
+    else if (top === "expr") {
+      if (c === "{") stack.push("brace");
+      else if (c === "}") stack.pop();
+    } else if (top === "brace") {
+      if (c === "{") stack.push("brace");
+      else if (c === "}") stack.pop();
+    } else if (c === "+") {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
+function evalTemplateLiteral(tpl, depth) {
+  if (tpl.length < 2 || tpl[0] !== "`" || tpl[tpl.length - 1] !== "`") return null;
+  const inner = tpl.slice(1, -1);
+  let out = "";
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c === "\\" && i + 1 < inner.length) {
+      out += inner[++i];
+      continue;
+    }
+    if (c === "$" && inner[i + 1] === "{") {
+      let j = i + 2;
+      let braceDepth = 1;
+      let inS = false;
+      let inD = false;
+      let inB = false;
+      for (; j < inner.length && braceDepth > 0; j++) {
+        const ch = inner[j];
+        if (ch === "\\" && j + 1 < inner.length) {
+          j++;
+          continue;
+        }
+        if (inS) { if (ch === "'") inS = false; }
+        else if (inD) { if (ch === '"') inD = false; }
+        else if (inB) { if (ch === "`") inB = false; }
+        else if (ch === "'") inS = true;
+        else if (ch === '"') inD = true;
+        else if (ch === "`") inB = true;
+        else if (ch === "{") braceDepth++;
+        else if (ch === "}") braceDepth--;
+      }
+      if (braceDepth !== 0) return null;
+      const exprVal = foldQuotedLiterals(inner.slice(i + 2, j - 1), depth + 1);
+      if (exprVal === null) return null;
+      out += exprVal;
+      i = j - 1;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+function foldQuotedLiterals(expr, depth = 0) {
+  if (depth > 8) return null;
+  const parts = splitTopLevelPlus(String(expr ?? ""));
   let out = "";
   for (const part of parts) {
-    const m = /^(['"`])([a-zA-Z0-9_-]*)\1$/.exec(part);
+    if (!part) return null;
+    if (part.startsWith("`") && part.endsWith("`")) {
+      const evaluated = evalTemplateLiteral(part, depth);
+      if (evaluated === null) return null;
+      out += evaluated;
+      continue;
+    }
+    const m = /^(['"])([a-zA-Z0-9_-]*)\1$/.exec(part);
     if (!m) return null;
     out += m[2];
   }
   return out.toLowerCase();
 }
 
-function hasObfuscatedTestSuppression(line, isTestFile) {
-  const SKIP_NAMES = new Set(["skip", "only", "todo"]);
-  for (const m of line.matchAll(/\b(?:it|test|describe)\s*\[\s*([^\]]+)\s*\]/g)) {
+function hasObfuscatedTestSuppression(text, isTestFile) {
+  for (const m of text.matchAll(/\b(?:it|test|describe)\s*\[\s*([^\]]+)\s*\]/g)) {
     const folded = foldQuotedLiterals(m[1]);
     if (folded && SKIP_NAMES.has(folded)) return true;
   }
-  if (isTestFile || /\b(?:it|test|describe)\s*\(/.test(line)) {
-    for (const m of line.matchAll(/\{\s*\[\s*([^\]]+)\s*\]\s*:\s*[^}\r\n]+/g)) {
+  if (isTestFile || /\b(?:it|test|describe)\s*\(/.test(text)) {
+    for (const m of text.matchAll(/\{\s*(?:[^}]*?,\s*)?\[\s*([^\]]+)\s*\]\s*:\s*([^}\r\n]+)/g)) {
+      if (/^\s*false\b/.test(m[2])) continue;
       const folded = foldQuotedLiterals(m[1]);
       if (folded && SKIP_NAMES.has(folded)) return true;
     }
@@ -105,39 +208,255 @@ const isCheckedCodeFile = (rel) => {
   return !rel.startsWith(".agents/") && !rel.startsWith("docs/");
 };
 
-function scanAddedLines(file, lines, violations) {
+const isConfigOrLintFile = (rel) => {
+  if (!rel || IGNORED_FILES.has(rel) || rel.startsWith(".agents/") || rel.startsWith("docs/")) return false;
+  return CONFIG_LINT_RE.test(rel);
+};
+
+function isValidExpectErrorTail(tail) {
+  const cleaned = tail.replace(/^\s*\*+\/?/, "").replace(/\*\/\s*$/, "").trim();
+  if (!cleaned.startsWith(":")) return false;
+  const reason = cleaned.slice(1).replace(/\s*\*\s*/g, " ").trim();
+  return reason.length >= MIN_EXPECT_ERROR_REASON_CHARS;
+}
+
+function lineOfOffset(str, offset) {
+  let line = 0;
+  for (let i = 0; i < offset && i < str.length; i++) {
+    if (str[i] === "\n") line++;
+  }
+  return line;
+}
+
+function hasFlaggedInRange(flaggedMap, rule, startLine, endLine) {
+  const set = flaggedMap.get(rule);
+  if (!set) return false;
+  for (let l = startLine; l <= endLine; l++) {
+    if (set.has(l)) return true;
+  }
+  return false;
+}
+
+function markFlagged(flaggedMap, rule, lineIdx) {
+  let set = flaggedMap.get(rule);
+  if (!set) {
+    set = new Set();
+    flaggedMap.set(rule, set);
+  }
+  set.add(lineIdx);
+}
+
+function pushViolation(violations, flaggedMap, file, rule, message, snippet, startLine) {
+  markFlagged(flaggedMap, rule, startLine);
+  violations.push({
+    file,
+    rule,
+    message,
+    snippet: snippet.trim().replace(/\s+/g, " ").slice(0, 100),
+  });
+}
+
+function hasDatedDecisionInRepo(root, staged = false) {
+  const refs = staged ? ["HEAD"] : process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
+  for (const ref of refs) {
+    try {
+      const args = staged
+        ? ["diff", "--cached", "--unified=0", "--", "docs/DECISIONS.md"]
+        : ["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"];
+      const diff = execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe" });
+      if (/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff)) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function diffTextHasDatedDecision(diffText) {
+  let inDecisions = false;
+  for (const rawLine of String(diffText ?? "").split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ b/")) {
+      inDecisions = rawLine.slice(6).trim() === "docs/DECISIONS.md";
+      continue;
+    }
+    if (inDecisions && /^\+## \d{4}-\d{2}-\d{2}\s+—/.test(rawLine)) return true;
+  }
+  return false;
+}
+
+function scanText(file, text, violations, { hasDecision = false } = {}) {
+  const norm = String(text ?? "").replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  const flaggedMap = new Map();
   const ext = path.posix.extname(file).toLowerCase();
   const isTestFile = /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(file) || /(?:^|\/)tests?\//.test(file);
-  for (const line of lines) {
-    let matchedSkip = false;
-    for (const rule of PATTERNS) {
-      if (rule.regex.test(line)) {
-        if (rule.id === "TEST_SKIP_OR_ONLY") matchedSkip = true;
-        violations.push({
+
+  if (isCheckedCodeFile(file)) {
+    const hasTestContext = isTestFile || /\b(?:it|test|describe)\s*\(/.test(norm);
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      let matchedSkip = false;
+
+      const expectErr = /(?:\/\/|\/\*)\s*@ts-expect-error\b(.*)$/.exec(line);
+      if (expectErr && !isValidExpectErrorTail(expectErr[1])) {
+        pushViolation(
+          violations,
+          flaggedMap,
           file,
-          rule: rule.id,
-          message: rule.message,
-          snippet: line.trim().slice(0, 100),
-        });
+          "TS_EXPECT_ERROR_BARE",
+          `Added \`@ts-expect-error\` without an explanation comment (\`@ts-expect-error: <reason>\`, >= ${MIN_EXPECT_ERROR_REASON_CHARS} chars)`,
+          line,
+          idx
+        );
+      }
+
+      for (const rule of PATTERNS) {
+        if (rule.regex.test(line)) {
+          if (rule.id === "TEST_SKIP_OR_ONLY") matchedSkip = true;
+          pushViolation(violations, flaggedMap, file, rule.id, rule.message, line, idx);
+        }
+      }
+
+      if (!matchedSkip && hasTestContext && /\b(?:t|ctx|context)\.(?:skip|todo)\s*\(/.test(line)) {
+        matchedSkip = true;
+        pushViolation(
+          violations,
+          flaggedMap,
+          file,
+          "TEST_SKIP_OR_ONLY",
+          "Added `t.skip()` / `ctx.skip()` / `context.skip()` test suppression",
+          line,
+          idx
+        );
+      }
+
+      if (!matchedSkip && hasObfuscatedTestSuppression(line, isTestFile)) {
+        pushViolation(
+          violations,
+          flaggedMap,
+          file,
+          "TEST_SKIP_OR_ONLY",
+          "Added bracket/template/concatenated `.skip` / `.only` / `.todo` test suppression",
+          line,
+          idx
+        );
+      }
+
+      for (const lrule of LANG_SKIP_RULES) {
+        if (ext === lrule.ext && lrule.regex.test(line)) {
+          pushViolation(violations, flaggedMap, file, lrule.id, lrule.message, line, idx);
+        }
       }
     }
-    if (!matchedSkip && hasObfuscatedTestSuppression(line, isTestFile)) {
+
+    // Multi-line block comment pass (catches `/*\n * @ts-ignore\n */` and multi-line bare `@ts-expect-error`)
+    for (const m of norm.matchAll(/\/\*([\s\S]*?)\*\//g)) {
+      const startLine = lineOfOffset(norm, m.index);
+      const endLine = lineOfOffset(norm, m.index + m[0].length);
+      const body = m[1];
+      if (/@(?:ts-ignore|ts-nocheck)\b/.test(body) && !hasFlaggedInRange(flaggedMap, "TS_IGNORE", startLine, endLine)) {
+        pushViolation(violations, flaggedMap, file, "TS_IGNORE", PATTERNS[0].message, m[0], startLine);
+      }
+      const expM = /@ts-expect-error\b([\s\S]*)/.exec(body);
+      if (expM && !isValidExpectErrorTail(expM[1]) && !hasFlaggedInRange(flaggedMap, "TS_EXPECT_ERROR_BARE", startLine, endLine)) {
+        pushViolation(
+          violations,
+          flaggedMap,
+          file,
+          "TS_EXPECT_ERROR_BARE",
+          `Added \`@ts-expect-error\` without an explanation comment (\`@ts-expect-error: <reason>\`, >= ${MIN_EXPECT_ERROR_REASON_CHARS} chars)`,
+          m[0],
+          startLine
+        );
+      }
+      if (/\beslint-disable(?:-next-line|-line)?\b/.test(body) && !hasFlaggedInRange(flaggedMap, "ESLINT_DISABLE", startLine, endLine)) {
+        pushViolation(violations, flaggedMap, file, "ESLINT_DISABLE", PATTERNS[1].message, m[0], startLine);
+      }
+      if (/\bbiome-ignore\b/.test(body) && !hasFlaggedInRange(flaggedMap, "BIOME_IGNORE", startLine, endLine)) {
+        pushViolation(violations, flaggedMap, file, "BIOME_IGNORE", PATTERNS[2].message, m[0], startLine);
+      }
+    }
+
+    // Multi-line `test(..., {\n skip: true\n})` / computed keys / split `.skip()`
+    for (const m of norm.matchAll(/\b(?:it|test|describe)\s*\(\s*(?:(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1\s*,\s*|[^(){};]*,\s*)?\{((?:\$\{[^}]*\}|[^}])*)\}/g)) {
+      const startLine = lineOfOffset(norm, m.index);
+      const endLine = lineOfOffset(norm, m.index + m[0].length);
+      if (hasFlaggedInRange(flaggedMap, "TEST_SKIP_OR_ONLY", startLine, endLine)) continue;
+      const body = m[2] ?? "";
+      const hasStatic = /(?:^|[,{\s])(?:skip|only|todo)\s*:\s*(?!false\s*(?:[,}\s]|$))[^\s,}]+/.test(body);
+      const hasComputed =
+        hasTestContext &&
+        [...body.matchAll(/\[\s*([^\]]+)\s*\]\s*:\s*([^,\s}]+)/g)].some(
+          (km) => !/^false$/i.test(km[2]) && SKIP_NAMES.has(foldQuotedLiterals(km[1]) ?? "")
+        );
+      if (hasStatic || hasComputed) {
+        pushViolation(
+          violations,
+          flaggedMap,
+          file,
+          "TEST_SKIP_OR_ONLY",
+          "Added multi-line `{ skip/only/todo }` test suppression",
+          m[0],
+          startLine
+        );
+      }
+    }
+
+    for (const m of norm.matchAll(/\b(?:it|test|describe)\s*\.\s*(?:skip|only|todo)\s*\(/g)) {
+      const startLine = lineOfOffset(norm, m.index);
+      const endLine = lineOfOffset(norm, m.index + m[0].length);
+      if (!hasFlaggedInRange(flaggedMap, "TEST_SKIP_OR_ONLY", startLine, endLine)) {
+        pushViolation(violations, flaggedMap, file, "TEST_SKIP_OR_ONLY", PATTERNS[3].message, m[0], startLine);
+      }
+    }
+
+    if (hasTestContext) {
+      for (const m of norm.matchAll(/\b(?:t|ctx|context)\s*\.\s*(?:skip|todo)\s*\(/g)) {
+        const startLine = lineOfOffset(norm, m.index);
+        const endLine = lineOfOffset(norm, m.index + m[0].length);
+        if (!hasFlaggedInRange(flaggedMap, "TEST_SKIP_OR_ONLY", startLine, endLine)) {
+          pushViolation(
+            violations,
+            flaggedMap,
+            file,
+            "TEST_SKIP_OR_ONLY",
+            "Added `t.skip()` / `ctx.skip()` / `context.skip()` test suppression",
+            m[0],
+            startLine
+          );
+        }
+      }
+      for (const m of norm.matchAll(/\b(?:it|test|describe)\s*\[\s*([^\]]+)\s*\]/g)) {
+        const startLine = lineOfOffset(norm, m.index);
+        const endLine = lineOfOffset(norm, m.index + m[0].length);
+        if (hasFlaggedInRange(flaggedMap, "TEST_SKIP_OR_ONLY", startLine, endLine)) continue;
+        const folded = foldQuotedLiterals(m[1]);
+        if (folded && SKIP_NAMES.has(folded)) {
+          pushViolation(
+            violations,
+            flaggedMap,
+            file,
+            "TEST_SKIP_OR_ONLY",
+            "Added bracket/template/concatenated `.skip` / `.only` / `.todo` test suppression",
+            m[0],
+            startLine
+          );
+        }
+      }
+    }
+  }
+
+  if (isConfigOrLintFile(file) && !hasDecision) {
+    const base = path.posix.basename(file).toLowerCase();
+    const isTsConfig = base.startsWith("tsconfig");
+    const hitRe = isTsConfig ? TSCONFIG_DISABLE_RE : LINT_DISABLE_RE;
+    const hit = hitRe.exec(norm);
+    if (hit) {
       violations.push({
         file,
-        rule: "TEST_SKIP_OR_ONLY",
-        message: "Added bracket/concatenated `.skip` / `.only` / `.todo` test suppression",
-        snippet: line.trim().slice(0, 100),
+        rule: "CONFIG_CHECK_DISABLED",
+        message: "Modified `tsconfig`/linter config to disable checks without a dated entry in `docs/DECISIONS.md`",
+        snippet: hit[0].trim().replace(/\s+/g, " ").slice(0, 100),
       });
-    }
-    for (const lrule of LANG_SKIP_RULES) {
-      if (ext === lrule.ext && lrule.regex.test(line)) {
-        violations.push({
-          file,
-          rule: lrule.id,
-          message: lrule.message,
-          snippet: line.trim().slice(0, 100),
-        });
-      }
     }
   }
 }
@@ -147,61 +466,97 @@ function getDiff() {
     ? ["diff", "--cached", "--unified=0", "--no-color"]
     : ["diff", "HEAD", "--unified=0", "--no-color"];
   try {
-    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" });
-  } catch {
-    return "";
+    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: "pipe" });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Floor Guard failed closed: git ${args.slice(0, 2).join(" ")} failed (${msg})`);
   }
 }
 
-export function scanUntrackedFiles(root = ROOT) {
+export function scanUntrackedFiles(root = ROOT, options = {}) {
   let out = "";
   try {
-    out = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8" });
-  } catch {
-    return [];
+    out = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Floor Guard failed closed: git ls-files failed (${msg})`);
   }
+  const hasDecision =
+    typeof options.hasDecision === "boolean" ? options.hasDecision : hasDatedDecisionInRepo(root, false);
   const violations = [];
   for (const rel of out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-    if (!isCheckedCodeFile(rel)) continue;
+    if (!isCheckedCodeFile(rel) && !isConfigOrLintFile(rel)) continue;
     const abs = path.join(root, rel);
     if (!existsSync(abs)) continue;
-    try {
-      scanAddedLines(rel, readFileSync(abs, "utf8").split(/\r?\n/), violations);
-    } catch {}
+    scanText(rel, readFileSync(abs, "utf8"), violations, { hasDecision });
   }
   return violations;
 }
 
-export function scanDiff(diffText) {
+export function scanDiff(diffText, options = {}) {
   const violations = [];
-  let currentFile = "";
+  const hasDecision =
+    typeof options.hasDecision === "boolean"
+      ? options.hasDecision
+      : options.root
+        ? hasDatedDecisionInRepo(options.root, Boolean(options.staged)) || diffTextHasDatedDecision(diffText)
+        : diffTextHasDatedDecision(diffText);
 
-  for (const rawLine of diffText.split(/\r?\n/)) {
+  let currentFile = "";
+  let hunkLines = [];
+
+  const flushHunk = () => {
+    if (hunkLines.length > 0 && (isCheckedCodeFile(currentFile) || isConfigOrLintFile(currentFile))) {
+      scanText(currentFile, hunkLines.join("\n"), violations, { hasDecision });
+    }
+    hunkLines = [];
+  };
+
+  for (const rawLine of String(diffText ?? "").split(/\r?\n/)) {
     if (rawLine.startsWith("+++ b/")) {
+      flushHunk();
       currentFile = rawLine.slice(6).trim();
       continue;
     }
-    if (!isCheckedCodeFile(currentFile)) continue;
-
+    if (rawLine.startsWith("@@") || rawLine.startsWith("--- ") || rawLine.startsWith("diff --git ")) {
+      flushHunk();
+      continue;
+    }
     if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
-      scanAddedLines(currentFile, [rawLine.slice(1)], violations);
+      hunkLines.push(rawLine.slice(1));
+    } else if (hunkLines.length > 0) {
+      flushHunk();
     }
   }
+  flushHunk();
   return violations;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const diff = getDiff();
-  const violations = [...scanDiff(diff), ...(stagedOnly ? [] : scanUntrackedFiles(ROOT))];
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try {
+    const diff = getDiff();
+    const hasDecision = hasDatedDecisionInRepo(ROOT, stagedOnly);
+    const violations = [
+      ...scanDiff(diff, { root: ROOT, staged: stagedOnly, hasDecision }),
+      ...(stagedOnly ? [] : scanUntrackedFiles(ROOT, { hasDecision })),
+    ];
 
-  if (violations.length > 0) {
-    console.error("❌ Floor Guard failed — reward-hacking / check suppression detected in diff:");
-    for (const v of violations) {
-      console.error(`  • ${v.file} [${v.rule}]: ${v.message}\n    + ${v.snippet}`);
+    if (violations.length > 0) {
+      console.error("❌ Floor Guard failed — reward-hacking / check suppression detected in diff:");
+      for (const v of violations) {
+        console.error(`  • ${v.file} [${v.rule}]: ${v.message}\n    + ${v.snippet}`);
+      }
+      process.exit(1);
+    } else {
+      console.log("✓ Floor Guard passed (zero linter/type/test suppressions in diff).");
+      process.exit(0);
     }
+  } catch (err) {
+    console.error(`❌ ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
-  } else {
-    console.log("✓ Floor Guard passed (zero linter/type/test suppressions in diff).");
-    process.exit(0);
   }
 }

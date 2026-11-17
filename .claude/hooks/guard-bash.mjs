@@ -4,6 +4,7 @@
 // in-process invocation by `agy-adapter.mjs`.
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
 import {
   FAIL_CLOSED_REASON,
   loadProtectedPaths,
@@ -23,21 +24,44 @@ const denyOutput = (reason) => ({
   },
 });
 
+const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
+const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
+
 /**
  * Pure synchronous evaluator for both in-process adapter dispatch and CLI execution.
  * Returns `{ status: 0, output: object }`.
  */
-export function evaluate(payload, root = DEFAULT_ROOT) {
+export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
+  const t0 = performance.now();
+  const shouldAudit = opts?.audit !== false;
+  const sessionId = payload?.session_id || payload?.conversationId || "default";
+  const shell = payload?.shell || "claude-code";
+  const tool = String(payload?.tool_name || "Bash");
   const command = String(payload?.tool_input?.command ?? "");
-  if (!command.trim()) return { status: 0, output: {} };
+  if (!command.trim()) {
+    if (shouldAudit) safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "allow", durationMs: performance.now() - t0 }, root);
+    return { status: 0, output: {} };
+  }
 
   const protectedPaths = loadProtectedPaths(root);
   const why = refusalFor(command, { protectedPaths, root });
-  if (why) return { status: 0, output: denyOutput(reasonFor(why)) };
+  if (why) {
+    let reason = reasonFor(why);
+    if (shouldAudit) {
+      const anomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "deny" });
+      if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
+      safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, root);
+    }
+    return { status: 0, output: denyOutput(reason) };
+  }
 
   if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
     const req = sandboxRequirementFor(command, { root, protectedPaths });
     if (req) {
+      if (shouldAudit) {
+        safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "sandbox" });
+        safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, root);
+      }
       return {
         status: 0,
         output: {
@@ -52,10 +76,15 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
     }
   }
 
+  if (shouldAudit) {
+    safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "allow" });
+    safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "allow", command, durationMs: performance.now() - t0 }, root);
+  }
   return { status: 0, output: {} };
 }
 
 function failClosed() {
+  safeAudit({ hook: "guard-bash", shell: "claude-code", tool: "Bash", decision: "deny", reason: FAIL_CLOSED_REASON }, DEFAULT_ROOT);
   process.stdout.write(JSON.stringify(denyOutput(FAIL_CLOSED_REASON)));
   process.exitCode = 2;
 }

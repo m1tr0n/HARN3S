@@ -3,15 +3,29 @@
 // unless a dated entry (`## YYYY-MM-DD — ...`) exists in docs/DECISIONS.md.
 // Exports `evaluate(payload, root)` for zero-spawn in-process execution.
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
 import { FAIL_CLOSED_REASON, writeRefusalFor } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 const DECISIONS = "docs/DECISIONS.md";
 
+const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
+const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
+
 export function decisionsEntryAdded(root = DEFAULT_ROOT) {
+  const decPath = path.join(root, DECISIONS);
+  if (!existsSync(decPath)) return false;
+  let text = "";
+  try {
+    text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
+  } catch {
+    return false;
+  }
+  const sections = text.split(/^(?=## )/m);
   const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
   for (const ref of refs) {
     let diff = "";
@@ -23,7 +37,13 @@ export function decisionsEntryAdded(root = DEFAULT_ROOT) {
     } catch {
       continue;
     }
-    if (/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff)) return true;
+    const addedHeadings = [...diff.matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim());
+    if (addedHeadings.length === 0) continue;
+    const valid = addedHeadings.some((h) => {
+      const sec = sections.find((s) => s.split("\n")[0].trim() === h);
+      return sec && /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec);
+    });
+    if (valid) return true;
   }
   return false;
 }
@@ -32,21 +52,37 @@ export function decisionsEntryAdded(root = DEFAULT_ROOT) {
  * Pure synchronous evaluator for both in-process adapter dispatch and CLI execution.
  * Returns `{ status: 0 | 2, output: object, stderr?: string }`.
  */
-export function evaluate(payload, root = DEFAULT_ROOT) {
+export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
+  const t0 = performance.now();
+  const shouldAudit = opts?.audit !== false;
+  const sessionId = payload?.session_id || payload?.conversationId || "default";
+  const shell = payload?.shell || "claude-code";
+  const tool = String(payload?.tool_name ?? payload?.toolCall?.name ?? "Write");
   const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
   const target = input.file_path ?? input.TargetFile ?? input.Path ?? input.path;
-  if (!target) return { status: 0, output: {} };
+  if (!target) {
+    if (shouldAudit) safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "allow", durationMs: performance.now() - t0 }, root);
+    return { status: 0, output: {} };
+  }
 
   let why;
   try {
     why = writeRefusalFor(target, root, { hasDecision: () => decisionsEntryAdded(root) });
   } catch {
+    if (shouldAudit) safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "deny", reason: FAIL_CLOSED_REASON, targetRel: target, durationMs: performance.now() - t0 }, root);
     return { status: 2, output: {}, stderr: FAIL_CLOSED_REASON };
   }
-  if (!why) return { status: 0, output: {} };
+  if (!why) {
+    if (shouldAudit) {
+      safeAnomaly(root, sessionId, { hook: "guard-docs", tool, decision: "allow", targetRel: target });
+      safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "allow", targetRel: target, durationMs: performance.now() - t0 }, root);
+    }
+    return { status: 0, output: {} };
+  }
 
+  let reason = why;
   if (why.includes("is protected (docs/PROTECTED.txt)")) {
-    const reason = [
+    reason = [
       why,
       "",
       "MODEL-RULES §6 — a protected file changes only with an explicit diff, the",
@@ -58,13 +94,17 @@ export function evaluate(payload, root = DEFAULT_ROOT) {
       "",
       "The write is allowed as soon as the dated entry exists in docs/DECISIONS.md.",
     ].join("\n");
-    return { status: 2, output: {}, stderr: reason };
   }
-
-  return { status: 2, output: {}, stderr: why };
+  if (shouldAudit) {
+    const anomaly = safeAnomaly(root, sessionId, { hook: "guard-docs", tool, decision: "deny", targetRel: target });
+    if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
+    safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "deny", reason: why, targetRel: target, durationMs: performance.now() - t0 }, root);
+  }
+  return { status: 2, output: {}, stderr: reason };
 }
 
 function failClosed() {
+  safeAudit({ hook: "guard-docs", shell: "claude-code", tool: "Write", decision: "deny", reason: FAIL_CLOSED_REASON }, DEFAULT_ROOT);
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: "PreToolUse",

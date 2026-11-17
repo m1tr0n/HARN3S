@@ -283,8 +283,7 @@ const LEGIT_GENERATORS = [
   },
   {
     name: "safe-git-sql-prose",
-    // Keep SQL prose out of `bash -c` outer segment where outer `bin` is `bash`; compound groups unwrap cleanly.
-    opts: { allowCompound: true, allowBashC: false },
+    opts: { allowCompound: true, allowBashC: true },
     build(rng) {
       const msg = pick(rng, [
         '"fix drop table bug"',

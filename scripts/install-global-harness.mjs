@@ -6,7 +6,7 @@
 //   node scripts/install-global-harness.mjs --uninstall
 //
 // What it writes, and nothing else:
-//   ~/.agent-harness/core.mjs, agy-global.mjs, claude-global.mjs, handoff.mjs, VERSION
+//   ~/.agent-harness/core.mjs, audit.mjs, agy-global.mjs, claude-global.mjs, handoff.mjs, sandbox-run.mjs, VERSION
 //                                   (copies from this repository)
 //   ~/.gemini/config/hooks.json   — adds or replaces ONE group, "agent-harness-global";
 //                                   every other group is kept; a backup is made first
@@ -40,6 +40,7 @@ const CLAUDE_SKILL_DST = path.join(path.dirname(CLAUDE_SETTINGS), "skills", "por
 export const GROUP = "agent-harness-global";
 const FILES = [
   ["harness/global/core.mjs", "core.mjs"],
+  ["harness/global/audit.mjs", "audit.mjs"],
   ["harness/global/agy-global.mjs", "agy-global.mjs"],
   ["harness/global/claude-global.mjs", "claude-global.mjs"],
   [".claude/hooks/handoff.mjs", "handoff.mjs"],

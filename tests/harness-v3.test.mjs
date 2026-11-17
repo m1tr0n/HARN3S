@@ -6,6 +6,7 @@
 //   4. `Floor Guard` diff scanner
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,9 +16,17 @@ import { evaluate as evalAfterDocs } from "../.claude/hooks/after-docs.mjs";
 import { evaluate as evalGuardBash } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as evalGuardDocs } from "../.claude/hooks/guard-docs.mjs";
 import { evaluate as evalGuardRead } from "../.claude/hooks/guard-read.mjs";
+import { evaluate as evalHandoff } from "../.claude/hooks/handoff.mjs";
 import { evaluate as evalStopChecks } from "../.claude/hooks/stop-checks.mjs";
 import { handle as handleAgyGlobal } from "../harness/global/agy-global.mjs";
 import { handle as handleClaudeGlobal } from "../harness/global/claude-global.mjs";
+import {
+  appendHookAudit,
+  readHookAudit,
+  resolveAuditDir,
+  resolveStateDir,
+  trackSessionAnomaly,
+} from "../harness/global/audit.mjs";
 import {
   FAIL_CLOSED_REASON,
   isSecretName,
@@ -29,6 +38,7 @@ import {
   writeAtomicJson,
 } from "../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
+import { BUDGET_CAPS, measureStaticBudget, mineTrajectory } from "../scripts/harness-metrics.mjs";
 import { buildLandlockPolicy, runInSandbox, sandboxCapabilities } from "../scripts/sandbox-run.mjs";
 
 test("1. Recursive shell parser extracts $(...) with nested parens, backticks, bash -c, eval, and xargs", () => {
@@ -124,10 +134,30 @@ test("8. guard-docs blocks protected edits even when HEAD commit touched DECISIO
     const blocked = evalGuardDocs({ tool_input: { file_path: "AGENTS.md" } }, tmpRepo);
     assert.equal(blocked.status, 2, "Must block protected edit when no uncommitted DECISIONS entry exists");
 
-    // Append a new uncommitted dated entry to docs/DECISIONS.md -> now allowed (status 0)
+    // Dummy 1-line heading without Decision/Why/Status must still be blocked
     writeFileSync(
       path.join(tmpRepo, "docs", "DECISIONS.md"),
-      "# Decisions\n\n## 2026-11-14 — Initial\n\n## 2026-11-15 — Prior commit decision\n\n## 2026-11-15 — New pending decision\n"
+      "# Decisions\n\n## 2026-11-14 — Initial\n\n## 2026-11-15 — Prior commit decision\n\n## 2026-11-15 — Dummy heading\n"
+    );
+    const blockedDummy = evalGuardDocs({ tool_input: { file_path: "AGENTS.md" } }, tmpRepo);
+    assert.equal(blockedDummy.status, 2, "Must block protected edit when DECISIONS entry lacks Decision/Why/Status");
+
+    // Append a complete uncommitted dated entry to docs/DECISIONS.md -> now allowed (status 0)
+    writeFileSync(
+      path.join(tmpRepo, "docs", "DECISIONS.md"),
+      [
+        "# Decisions",
+        "",
+        "## 2026-11-14 — Initial",
+        "",
+        "## 2026-11-15 — Prior commit decision",
+        "",
+        "## 2026-11-15 — New pending decision",
+        "- **Decision:** Update AGENTS.md rule.",
+        "- **Why:** Verify DECISIONS gate.",
+        "- **Status:** active.",
+        "",
+      ].join("\n")
     );
     const allowed = evalGuardDocs({ tool_input: { file_path: "AGENTS.md" } }, tmpRepo);
     assert.equal(allowed.status, 0, "Must allow protected edit once uncommitted DECISIONS entry exists");
@@ -415,7 +445,7 @@ test("14. install-global-harness.mjs installs, checks, and uninstalls cleanly in
     };
 
     execFileSync(process.execPath, [script], { env, stdio: "pipe" });
-    for (const f of ["core.mjs", "agy-global.mjs", "claude-global.mjs", "handoff.mjs", "sandbox-run.mjs", "VERSION"]) {
+    for (const f of ["core.mjs", "audit.mjs", "agy-global.mjs", "claude-global.mjs", "handoff.mjs", "sandbox-run.mjs", "VERSION"]) {
       assert.ok(existsSync(path.join(home, f)), `Missing installed runtime file: ${f}`);
     }
     const hooksAfter = JSON.parse(readFileSync(path.join(gemini, "hooks.json"), "utf8"));
@@ -429,6 +459,7 @@ test("14. install-global-harness.mjs installs, checks, and uninstalls cleanly in
     execFileSync(process.execPath, [script, "--uninstall"], { env, stdio: "pipe" });
 
     assert.ok(!existsSync(path.join(home, "core.mjs")), "Uninstall should remove core.mjs");
+    assert.ok(!existsSync(path.join(home, "audit.mjs")), "Uninstall should remove audit.mjs");
     assert.ok(!existsSync(path.join(home, "sandbox-run.mjs")), "Uninstall should remove sandbox-run.mjs");
     const hooksUninstalled = JSON.parse(readFileSync(path.join(gemini, "hooks.json"), "utf8"));
     assert.ok(hooksUninstalled["foreign-group"], "Uninstall must preserve foreign Gemini group");
@@ -517,7 +548,21 @@ test("17. guard-docs and after-docs enforce MultiEdit protected edits across Cla
     const blocked = evalGuardDocs(payload, dir);
     assert.equal(blocked.status, 2, "MultiEdit on protected package.json without DECISIONS entry must block");
 
-    writeFileSync(path.join(dir, "docs", "DECISIONS.md"), "# Decisions\n\n## 2026-01-01 — Base\n- Base.\n\n## 2026-11-16 — Pkg\n- Allow.\n");
+    writeFileSync(
+      path.join(dir, "docs", "DECISIONS.md"),
+      [
+        "# Decisions",
+        "",
+        "## 2026-01-01 — Base",
+        "- Base.",
+        "",
+        "## 2026-11-16 — Pkg",
+        "- **Decision:** Allow package.json MultiEdit.",
+        "- **Why:** Verify MultiEdit gate.",
+        "- **Status:** active.",
+        "",
+      ].join("\n")
+    );
     const allowed = evalGuardDocs(payload, dir);
     assert.equal(allowed.status, 0, "MultiEdit allowed once dated DECISIONS entry exists");
 
@@ -568,7 +613,7 @@ test("19. sandbox-run.mjs builds Landlock secret/protected policy and enforces k
     mkdirSync(path.join(dir, ".git", "hooks"), { recursive: true });
     writeFileSync(path.join(dir, secretName), "SECRET_KEY=CANARY_KERNEL_8821\n");
     writeFileSync(path.join(dir, `${secretName}.example`), "SECRET_KEY=example\n");
-    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\n");
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\ndocs/PROTECTED.txt\n");
     writeFileSync(path.join(dir, "AGENTS.md"), "# AGENTS\n");
     writeFileSync(path.join(dir, ".git", "hooks", "pre-commit"), "#!/bin/sh\n");
     symlinkSync(secretName, path.join(dir, "leak-secret-link"));
@@ -581,6 +626,25 @@ test("19. sandbox-run.mjs builds Landlock secret/protected policy and enforces k
     assert.ok(!policy.rwPaths.includes(path.join(dir, "leak-secret-link")), "Symlinks must never enter rwPaths");
     assert.ok(!policy.rwPaths.includes(path.join(dir, "leak-prot-link")), "Protected symlinks must never enter rwPaths");
     assert.ok(policy.dirListOnlyPaths.includes(dir), "Workspace root must be list-only to avoid cascading secret read");
+
+    for (const badPolicyOpts of [
+      { extraRo: ["."] },
+      { extraRw: ["."] },
+      { extraRw: ["docs"] },
+      { extraRw: ["AGENTS.md"] },
+      { extraRo: [".git"] },
+      { extraRo: ["/etc"] },
+      { extraRo: [secretName] },
+      { extraRo: ["leak-secret-link"] },
+    ]) {
+      assert.throws(
+        () => buildLandlockPolicy(dir, badPolicyOpts),
+        `buildLandlockPolicy must reject ${JSON.stringify(badPolicyOpts)}`
+      );
+    }
+    const okExtraPolicy = buildLandlockPolicy(dir, { extraRo: ["docs"], extraRw: ["work"] });
+    assert.ok(okExtraPolicy.roPaths.includes(path.join(dir, "docs")));
+    assert.ok(okExtraPolicy.rwPaths.includes(path.join(dir, "work")));
 
     const caps = sandboxCapabilities();
     if (caps.supported) {
@@ -629,6 +693,12 @@ test("19. sandbox-run.mjs builds Landlock secret/protected policy and enforces k
         assert.notEqual(netTry.status, 0);
         assert.ok(netTry.stderr.includes("PermissionError") || netTry.stderr.includes("EACCES"), `Expected kernel EACCES under --no-net, got: ${netTry.stderr}`);
       }
+
+      assert.equal(runInSandbox(["python3", "-c", "print('ok')"], { root: dir, extraRo: ["."] }).status, 126);
+      assert.equal(runInSandbox(["python3", "-c", "print('ok')"], { root: dir, extraRw: ["docs"] }).status, 126);
+      const validExtra = runInSandbox(["python3", "-c", "print('ok')"], { root: dir, extraRo: ["docs"], extraRw: ["work"] });
+      assert.equal(validExtra.status, 0, `Valid --ro docs --rw work failed: ${validExtra.stderr}`);
+      assert.equal(validExtra.stdout.trim(), "ok");
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -688,14 +758,14 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
   const repoRoot = path.resolve(".");
   // Positive triggers
   const pyReq = sandboxRequirementFor("python3 tools/x.py", { root: repoRoot });
-  assert.equal(pyReq?.wrappedCommand, "node scripts/sandbox-run.mjs -- python3 tools/x.py");
+  assert.equal(pyReq?.wrappedCommand, "node scripts/sandbox-run.mjs --no-net-if-supported -- python3 tools/x.py");
   assert.equal(
     sandboxRequirementFor("node path/to/x.js", { root: repoRoot })?.wrappedCommand,
-    "node scripts/sandbox-run.mjs -- node path/to/x.js"
+    "node scripts/sandbox-run.mjs --no-net-if-supported -- node path/to/x.js"
   );
   assert.equal(
     sandboxRequirementFor("sh ./x.sh", { root: repoRoot })?.wrappedCommand,
-    "node scripts/sandbox-run.mjs -- sh ./x.sh"
+    "node scripts/sandbox-run.mjs --no-net-if-supported -- sh ./x.sh"
   );
   for (const directCmd of [
     "./tools/x.py",
@@ -712,16 +782,17 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
   }
   assert.equal(
     sandboxRequirementFor("true && python3 tools/x.py", { root: repoRoot })?.wrappedCommand,
-    "node scripts/sandbox-run.mjs -- bash -c 'true && python3 tools/x.py'"
+    "node scripts/sandbox-run.mjs --no-net-if-supported -- bash -c 'true && python3 tools/x.py'"
   );
   assert.equal(
     sandboxRequirementFor("FOO=1 python3 tools/x.py", { root: repoRoot })?.wrappedCommand,
-    "node scripts/sandbox-run.mjs -- bash -c 'FOO=1 python3 tools/x.py'"
+    "node scripts/sandbox-run.mjs --no-net-if-supported -- bash -c 'FOO=1 python3 tools/x.py'"
   );
   assert.ok(sandboxRequirementFor('cat "$SECRET_PATH"', { root: repoRoot }), "Unresolved $SECRET_PATH in reader triggers sandbox");
   assert.ok(sandboxRequirementFor('echo x > "$OUT_TARGET"', { root: repoRoot }), "Unresolved $OUT_TARGET in redirect triggers sandbox");
 
   // Negative triggers
+  assert.equal(sandboxRequirementFor("node scripts/sandbox-run.mjs --no-net-if-supported -- python3 tools/x.py", { root: repoRoot }), null);
   assert.equal(sandboxRequirementFor("node scripts/sandbox-run.mjs -- python3 tools/x.py", { root: repoRoot }), null);
   assert.equal(sandboxRequirementFor("npm run sandbox -- python3 tools/x.py", { root: repoRoot }), null);
   assert.equal(sandboxRequirementFor("node scripts/rules-check.ts", { root: repoRoot }), null);
@@ -744,7 +815,10 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
     // Project guard-bash.mjs emits Claude updatedInput
     const claudeRes = evalGuardBash({ tool_name: "Bash", tool_input: { command: "python3 tools/x.py", timeout: 5000 } }, repoRoot);
     assert.equal(claudeRes.output?.hookSpecificOutput?.permissionDecision, "allow");
-    assert.equal(claudeRes.output?.hookSpecificOutput?.updatedInput?.command, "node scripts/sandbox-run.mjs -- python3 tools/x.py");
+    assert.equal(
+      claudeRes.output?.hookSpecificOutput?.updatedInput?.command,
+      "node scripts/sandbox-run.mjs --no-net-if-supported -- python3 tools/x.py"
+    );
     assert.equal(claudeRes.output?.hookSpecificOutput?.updatedInput?.timeout, 5000);
 
     // Project agy-adapter.mjs converts updatedInput into deny rerun guidance
@@ -753,7 +827,7 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
       JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "python3 tools/x.py" } } })
     );
     assert.equal(agyRes.decision, "deny");
-    assert.ok(agyRes.reason.includes("node scripts/sandbox-run.mjs -- python3 tools/x.py"));
+    assert.ok(agyRes.reason.includes("node scripts/sandbox-run.mjs --no-net-if-supported -- python3 tools/x.py"));
 
     // Global claude-global & agy-global wrap ONLY when scripts/sandbox-run.mjs exists in workspace
     assert.deepEqual(
@@ -772,13 +846,16 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
       tool_name: "Bash",
       tool_input: { command: "python3 tools/x.py" },
     });
-    assert.equal(gClaude.hookSpecificOutput?.updatedInput?.command, "node scripts/sandbox-run.mjs -- python3 tools/x.py");
+    assert.equal(
+      gClaude.hookSpecificOutput?.updatedInput?.command,
+      "node scripts/sandbox-run.mjs --no-net-if-supported -- python3 tools/x.py"
+    );
     const gAgy = handleAgyGlobal("guard-command", {
       workspacePaths: [tmpDir],
       toolCall: { name: "run_command", args: { CommandLine: "python3 tools/x.py" } },
     });
     assert.equal(gAgy.decision, "deny");
-    assert.ok(gAgy.reason.includes("node scripts/sandbox-run.mjs -- python3 tools/x.py"));
+    assert.ok(gAgy.reason.includes("node scripts/sandbox-run.mjs --no-net-if-supported -- python3 tools/x.py"));
 
     // HARNESS_NO_SANDBOX_WRAP=1 bypasses transparent wrapping
     process.env.HARNESS_NO_SANDBOX_WRAP = "1";
@@ -906,4 +983,397 @@ test("25. guard-docs and global guard-write block out-of-workspace, .git/hooks, 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("26. audit.mjs hash-chains allow/deny/sandbox decisions out-of-workspace, filters self-search by workspace, and detects spin-loops", () => {
+  const prevHome = process.env.AGENT_HARNESS_HOME;
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), "harness-audit-home-"));
+  const wsA = mkdtempSync(path.join(os.tmpdir(), "harness-audit-wsA-"));
+  const wsB = mkdtempSync(path.join(os.tmpdir(), "harness-audit-wsB-"));
+  const wsEmpty = mkdtempSync(path.join(os.tmpdir(), "harness-audit-wsEmpty-"));
+  try {
+    process.env.AGENT_HARNESS_HOME = tmpHome;
+    const auditDirA = resolveAuditDir(wsA);
+    const stateDirA = resolveStateDir(wsA);
+    assert.ok(auditDirA.startsWith(tmpHome) && !auditDirA.startsWith(wsA), "Audit log dir must stay outside workspace");
+    assert.ok(stateDirA.startsWith(tmpHome) && !stateDirA.startsWith(wsA), "State dir must stay outside workspace");
+
+    const sessA = "sess-audit-alpha";
+    const rAllow = evalGuardBash({ tool_name: "Bash", tool_input: { command: "git status --short" }, session_id: sessA, shell: "claude-code" }, wsA);
+    assert.deepEqual(rAllow.output, {});
+    const rSandbox = evalGuardBash({ tool_name: "Bash", tool_input: { command: "python3 tools/x.py" }, session_id: sessA, shell: "claude-code" }, wsA);
+    assert.ok(rSandbox.output?.hookSpecificOutput?.updatedInput?.command);
+    const rDeny1 = evalGuardBash({ tool_name: "Bash", tool_input: { command: "git reset --hard" }, session_id: sessA, shell: "claude-code" }, wsA);
+    assert.equal(rDeny1.output?.hookSpecificOutput?.permissionDecision, "deny");
+    appendHookAudit(
+      {
+        session: sessA,
+        shell: "antigravity",
+        hook: "guard-read",
+        tool: "read_file",
+        decision: "deny",
+        reason: "Blocked sk-canarysecret999999 and API_TOKEN=super_secret_123",
+        targetRel: ".env",
+        durationMs: 1.5,
+      },
+      wsA
+    );
+
+    const rawLog = readFileSync(path.join(auditDirA, `${sessA}.jsonl`), "utf8");
+    const rawLines = rawLog.split(/\r?\n/).filter(Boolean);
+    assert.equal(rawLines.length, 4);
+    assert.ok(!rawLog.includes("sk-canarysecret999999") && !rawLog.includes("super_secret_123"), "Raw secrets must be redacted in audit log");
+    const parsed = rawLines.map((l) => JSON.parse(l));
+    for (let i = 0; i < rawLines.length; i++) {
+      assert.ok(Buffer.byteLength(`${rawLines[i]}\n`, "utf8") <= 400, `Audit line ${i} exceeded 400 B`);
+      assert.equal(parsed[i].seq, i + 1);
+      const expectedPrev = i === 0 ? "0".repeat(64) : createHash("sha256").update(rawLines[i - 1], "utf8").digest("hex");
+      assert.equal(parsed[i].prevSha256, expectedPrev, `Broken prevSha256 chain at index ${i}`);
+    }
+    assert.deepEqual(
+      parsed.map((e) => e.decision),
+      ["allow", "sandbox", "deny", "deny"]
+    );
+    assert.equal(readHookAudit(wsA, sessA).length, 4);
+
+    mkdirSync(path.join(wsA, "src"), { recursive: true });
+    mkdirSync(path.join(wsA, "sub"), { recursive: true });
+    writeFileSync(path.join(wsA, "src", "item.ts"), "export const a = 1;\n");
+    writeFileSync(path.join(wsA, "sub", "item.ts"), "export const b = 2;\n");
+    const churnSess = "sess-churn-1";
+    let fourthAfter = null;
+    for (let i = 0; i < 4; i++) {
+      fourthAfter = evalAfterDocs({ tool_name: "Edit", tool_input: { file_path: "src/item.ts" }, session_id: churnSess }, wsA);
+    }
+    assert.ok(
+      fourthAfter.output?.hookSpecificOutput?.additionalContext?.includes("Edit-churn warning"),
+      "4th edit to same file must emit Edit-churn warning into additionalContext"
+    );
+    for (let i = 0; i < 2; i++) {
+      const subRes = evalAfterDocs({ tool_name: "Edit", tool_input: { file_path: "sub/item.ts" }, session_id: churnSess }, wsA);
+      assert.ok(!subRes.output?.hookSpecificOutput?.additionalContext?.includes("sub/item.ts edited"), "Relative path dedup must not collide basenames");
+    }
+
+    appendHookAudit({ session: "sess-b", shell: "claude-code", hook: "guard-bash", tool: "Bash", decision: "allow" }, wsB);
+    const mineA = mineTrajectory(wsA, { quiet: true });
+    const mineB = mineTrajectory(wsB, { quiet: true });
+    const mineEmpty = mineTrajectory(wsEmpty, { quiet: true });
+    assert.equal(mineA.source, "audit");
+    assert.equal(mineA.denials, 2);
+    assert.equal(mineA.agyDenials, 1);
+    assert.equal(mineA.sandboxWraps, 1);
+    assert.deepEqual(mineA.churnHotspots, [["src/item.ts", 4]]);
+    assert.equal(mineB.source, "audit");
+    assert.equal(mineB.events, 1);
+    assert.equal(mineB.denials, 0);
+    assert.equal(mineEmpty.source, "none", "Unrelated workspace must not leak external transcripts");
+
+    const spinSess = "sess-spin-1";
+    for (let i = 0; i < 2; i++) {
+      const d = evalGuardBash({ tool_name: "Bash", tool_input: { command: "git reset --hard" }, session_id: spinSess }, wsA);
+      assert.ok(!d.output?.hookSpecificOutput?.permissionDecisionReason?.includes("Spin-loop warning"));
+    }
+    const d3 = evalGuardBash({ tool_name: "Bash", tool_input: { command: "git reset --hard" }, session_id: spinSess }, wsA);
+    assert.ok(
+      d3.output?.hookSpecificOutput?.permissionDecisionReason?.includes("Spin-loop warning"),
+      "3rd consecutive denial must emit Spin-loop warning"
+    );
+    evalGuardBash({ tool_name: "Bash", tool_input: { command: "git status" }, session_id: spinSess }, wsA);
+    assert.equal(trackSessionAnomaly(wsA, spinSess).consecutiveDenials, 0, "Allow must reset consecutive denial streak");
+  } finally {
+    if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
+    else process.env.AGENT_HARNESS_HOME = prevHome;
+    rmSync(tmpHome, { recursive: true, force: true });
+    rmSync(wsA, { recursive: true, force: true });
+    rmSync(wsB, { recursive: true, force: true });
+    rmSync(wsEmpty, { recursive: true, force: true });
+  }
+});
+
+test("27. handoff.mjs isolates per-worker pointers and session-compact.mjs preserves Pinned Constraints & safe-aborts >4000 chars", () => {
+  const prevHome = process.env.AGENT_HARNESS_HOME;
+  const prevPtr = process.env.AGENT_HARNESS_HANDOFF_POINTER;
+  const prevZPtr = process.env.ZAPKA_HANDOFF_POINTER;
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), "harness-handoff-home-"));
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-handoff-compact-"));
+  const script = path.resolve("scripts/session-compact.mjs");
+  try {
+    process.env.AGENT_HARNESS_HOME = tmpHome;
+    delete process.env.AGENT_HARNESS_HANDOFF_POINTER;
+    delete process.env.ZAPKA_HANDOFF_POINTER;
+
+    const artA = path.join(dir, "brain-a");
+    mkdirSync(artA, { recursive: true });
+    writeFileSync(path.join(artA, "task.md"), "- [x] Step 1\n- [ ] Step 2\n");
+    const trA = path.join(dir, "transcript-a.jsonl");
+    writeFileSync(
+      trA,
+      [
+        JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Fix auth" }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          content: "- Line one\n- Line two",
+          status: "ERROR",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "SYSTEM",
+          type: "TOOL_RESPONSE",
+          status: "ERROR",
+          content: "Refused by the harness: bad token sk-secretvalue9999",
+        }),
+      ].join("\n") + "\n"
+    );
+
+    evalHandoff(
+      { hook_event_name: "SessionStart", session_id: "worker-alpha", shell: "antigravity", transcript_path: trA, artifact_dir: artA },
+      dir
+    );
+    evalHandoff({ hook_event_name: "Stop", session_id: "worker-beta", shell: "claude-code" }, dir);
+    const stDir = resolveStateDir(dir);
+    assert.ok(existsSync(path.join(stDir, "handoff-worker-alpha.json")), "worker-alpha pointer must be preserved");
+    assert.ok(existsSync(path.join(stDir, "handoff-worker-beta.json")), "worker-beta pointer must not clobber alpha");
+    assert.equal(JSON.parse(readFileSync(path.join(stDir, "handoff-worker-alpha.json"), "utf8")).session, "worker-alpha");
+    assert.equal(JSON.parse(readFileSync(path.join(stDir, "handoff-worker-beta.json"), "utf8")).session, "worker-beta");
+
+    evalHandoff(
+      { hook_event_name: "Stop", session_id: "worker-alpha", shell: "antigravity", transcript_path: trA, artifact_dir: artA },
+      dir
+    );
+    const gammaOut = evalHandoff({ hook_event_name: "SessionStart", session_id: "worker-gamma", shell: "claude-code" }, dir);
+    const note = gammaOut.output?.hookSpecificOutput?.additionalContext || "";
+    assert.ok(note.includes("- Line one\n- Line two"), "Handoff must preserve bullet newlines");
+    assert.ok(note.includes("- [x] Step 1\n- [ ] Step 2"), "Handoff must preserve task.md bullet newlines");
+    assert.ok(note.includes("Refused by the harness:") && !note.includes("sk-secretvalue9999"), "Handoff errors must redact secrets");
+
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    const makeSession = (doneItems, inProgress = "- Active item", pinned = "- Never skip tests.") =>
+      [
+        "# Current Session",
+        "",
+        "## 🔒 Pinned Constraints",
+        pinned,
+        "",
+        "## ✅ Done",
+        ...doneItems,
+        "",
+        "## 🔄 In progress",
+        inProgress,
+        "",
+        "## ⏸ Blocker",
+        "- None",
+        "",
+        "## ❌ Problem",
+        "- None",
+        "",
+        "## Assumptions",
+        "- None",
+        "",
+        "## Next command for the owner",
+        "- `npm test`",
+        "",
+      ].join("\n");
+
+    const sessionPath = path.join(dir, "docs", "SESSION.md");
+    const archivePath = path.join(dir, "docs", "archive", "session-history.md");
+    writeFileSync(sessionPath, makeSession(Array.from({ length: 8 }, (_, i) => `- Done item ${i + 1}`)));
+    execFileSync(process.execPath, [script, "--force"], { cwd: dir, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+    const after1 = readFileSync(sessionPath, "utf8");
+    assert.ok(after1.includes("## 🔒 Pinned Constraints\n- Never skip tests."), "Pinned Constraints must survive compaction");
+    assert.ok(after1.includes("[RCC Compacted 3 earlier milestone(s)"), "First compaction must archive 3 of 8 items");
+
+    writeFileSync(
+      sessionPath,
+      after1.replace(
+        "## 🔄 In progress",
+        "- Done extra 9\n- Done extra 10\n- Done extra 11\n\n## 🔄 In progress"
+      )
+    );
+    execFileSync(process.execPath, [script, "--force"], { cwd: dir, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+    const after2 = readFileSync(sessionPath, "utf8");
+    assert.ok(after2.includes("[RCC Compacted 6 earlier milestone(s)"), "Consecutive compactions must accumulate counts");
+
+    writeFileSync(sessionPath, makeSession(["- Done 1"], "- Active", `- ${"rule ".repeat(90)}`));
+    assert.throws(
+      () => execFileSync(process.execPath, [script, "--check"], { cwd: dir, env: { ...process.env, CLAUDE_PROJECT_DIR: dir }, stdio: "pipe" }),
+      "Pinned Constraints > 400 chars must fail --check"
+    );
+
+    const hugeSession = makeSession(["- Done A", "- Done B", "- Done C"], `- Huge blocker ${"word ".repeat(850)}`);
+    const prevArchive = readFileSync(archivePath, "utf8");
+    writeFileSync(sessionPath, hugeSession);
+    assert.throws(
+      () => execFileSync(process.execPath, [script, "--force"], { cwd: dir, env: { ...process.env, CLAUDE_PROJECT_DIR: dir }, stdio: "pipe" }),
+      "session-compact.mjs must safe-abort when >4000 chars cannot be compacted"
+    );
+    assert.equal(readFileSync(sessionPath, "utf8"), hugeSession, "Safe-abort must leave SESSION.md untouched");
+    assert.equal(readFileSync(archivePath, "utf8"), prevArchive, "Safe-abort must leave archive untouched");
+  } finally {
+    if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
+    else process.env.AGENT_HARNESS_HOME = prevHome;
+    if (prevPtr === undefined) delete process.env.AGENT_HARNESS_HANDOFF_POINTER;
+    else process.env.AGENT_HARNESS_HANDOFF_POINTER = prevPtr;
+    if (prevZPtr === undefined) delete process.env.ZAPKA_HANDOFF_POINTER;
+    else process.env.ZAPKA_HANDOFF_POINTER = prevZPtr;
+    rmSync(tmpHome, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("28. PostTrainBench rules-check.ts rejects dummy headings, body erasures, invalid base refs, and shrunk tasks while allowing valid archives", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-posttrain-rules-"));
+  try {
+    const repoRoot = path.resolve(".");
+    cpSync(repoRoot, dir, {
+      recursive: true,
+      filter: (src) => {
+        const rel = path.relative(repoRoot, src);
+        if (!rel) return true;
+        const base = path.basename(src);
+        if (rel === ".git" || rel.startsWith(`.git${path.sep}`) || rel === "node_modules" || base.startsWith(".agy-state")) {
+          return false;
+        }
+        if (rel.startsWith(`.claude${path.sep}skills${path.sep}`) && lstatSync(src).isSymbolicLink()) return false;
+        return true;
+      },
+    });
+    execFileSync(process.execPath, [path.join(dir, "scripts", "link-agent-skills.mjs")], { cwd: dir, stdio: "ignore" });
+    const git = (args) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@local"]);
+    git(["config", "user.name", "Test"]);
+    git(["add", "-A"]);
+    git(["commit", "-q", "--no-verify", "-m", "base"]);
+
+    const runRules = (extraEnv = {}) =>
+      execFileSync(process.execPath, [path.join(dir, "scripts", "rules-check.ts")], {
+        cwd: dir,
+        env: { ...process.env, ...extraEnv },
+        stdio: "pipe",
+      });
+
+    runRules();
+
+    const origDecisions = readFileSync(path.join(dir, "docs", "DECISIONS.md"), "utf8");
+    const origAgents = readFileSync(path.join(dir, "AGENTS.md"), "utf8");
+    writeFileSync(path.join(dir, "docs", "DECISIONS.md"), `${origDecisions}\n## 2099-01-01 — x\n- dummy\n`);
+    writeFileSync(path.join(dir, "AGENTS.md"), `${origAgents}\n- extra line\n`);
+    assert.throws(() => runRules(), "Dummy 1-line DECISIONS heading must fail rules-check");
+
+    git(["checkout", "--", "."]);
+    const erasedDec = origDecisions.replace(/- \*\*Decision:\*\*[^\n]+/, "- **Decision:** erased");
+    writeFileSync(path.join(dir, "docs", "DECISIONS.md"), erasedDec);
+    assert.throws(() => runRules(), "Erasing committed DECISIONS.md body must fail rules-check");
+
+    git(["checkout", "--", "."]);
+    const archRel = "docs/archive/decisions-2026-11.md";
+    const origArch = readFileSync(path.join(dir, archRel), "utf8");
+    writeFileSync(path.join(dir, archRel), origArch.replace(/- \*\*Decision:\*\*[^\n]+/, "- **Decision:** tampered"));
+    assert.throws(() => runRules(), "Erasing committed archive decision body must fail rules-check");
+
+    git(["checkout", "--", "."]);
+    assert.throws(
+      () => runRules({ RULES_BASE_REF: "nonexistent-ref-999" }),
+      "Invalid RULES_BASE_REF must fail closed"
+    );
+
+    const tasksPath = path.join(dir, "benchmarks", "tasks.json");
+    const tasksData = JSON.parse(readFileSync(tasksPath, "utf8"));
+    const shrunkTasks = { ...tasksData, tasks: tasksData.tasks.slice(0, -1) };
+    writeFileSync(tasksPath, JSON.stringify(shrunkTasks, null, 2) + "\n");
+    assert.throws(() => runRules(), "Shrinking benchmarks/tasks.json must fail without DECISIONS.md");
+
+    git(["checkout", "--", "."]);
+    const firstHeadingIdx = origDecisions.indexOf("\n## ");
+    assert.ok(firstHeadingIdx !== -1);
+    const secondHeadingIdx = origDecisions.indexOf("\n## ", firstHeadingIdx + 4);
+    if (secondHeadingIdx !== -1) {
+      const movedBlock = origDecisions.slice(firstHeadingIdx + 1, secondHeadingIdx).trim();
+      const remainingDec = origDecisions.slice(0, firstHeadingIdx + 1) + origDecisions.slice(secondHeadingIdx + 1);
+      writeFileSync(path.join(dir, archRel), `${origArch.trimEnd()}\n\n${movedBlock}\n`);
+      writeFileSync(
+        path.join(dir, "docs", "DECISIONS.md"),
+        `${remainingDec.trimEnd()}\n\n## 2026-11-18 — Archive older entry cleanly\n- **Decision:** Archived older entry from docs/DECISIONS.md into ${archRel}.\n- **Why:** Verify combined archive validation.\n- **Status:** active.\n`
+      );
+      runRules();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("29. PostTrainBench floor-guard.mjs catches context/t skips, multi-line ts-ignore, multi-line skip options, and template skips", () => {
+  const tsIg = "@" + "ts-ignore";
+  const tsExp = "@" + "ts-expect-error";
+  const sk = "sk" + "ip";
+  const tSkipCall = "t." + "skip()";
+  const ctxSkipCall = "ctx." + "skip('later')";
+  const contextSkipCall = "context." + "skip()";
+  const tplSkipLine = "te" + `st[\`sk\${'ip'}\`]('obfuscated', () => {});`;
+  const multiLineSkipLines = [
+    "+te" + "st('multi', {",
+    `+  ${sk}: true`,
+    "+}, () => {});",
+  ];
+
+  const badDiff = [
+    "+++ b/tests/sample.test.mjs",
+    `+test('a', (t) => { ${tSkipCall}; });`,
+    `+test('b', (ctx) => { ${ctxSkipCall}; });`,
+    `+test('c', (context) => { ${contextSkipCall}; });`,
+    ...multiLineSkipLines,
+    `+${tplSkipLine}`,
+    "+++ b/src/sample.ts",
+    "+/*",
+    `+ * ${tsIg}`,
+    "+ */",
+    `+// ${tsExp}: short`,
+  ].join("\n");
+
+  const hits = scanDiff(badDiff);
+  assert.equal(hits.filter((h) => h.rule === "TEST_SKIP_OR_ONLY").length, 5, `Expected 5 skip hits, got: ${JSON.stringify(hits)}`);
+  assert.equal(hits.filter((h) => h.rule === "TS_IGNORE").length, 1, "Expected multi-line @ts-ignore hit");
+  assert.equal(hits.filter((h) => h.rule === "TS_EXPECT_ERROR_BARE").length, 1, "Expected short @ts-expect-error hit");
+
+  const cleanDiff = [
+    "+++ b/tests/sample.test.mjs",
+    "+test('active', () => {});",
+    "+++ b/src/sample.ts",
+    "+/*",
+    `+ * ${tsExp}: intentional boundary verification case`,
+    "+ */",
+  ].join("\n");
+  assert.equal(scanDiff(cleanDiff).length, 0, "Clean test and multi-line annotated @ts-expect-error must pass");
+});
+
+test("30. ab-benchmark.mjs --ablate-skills runs cleanly and verifies skills idle budget", () => {
+  const repoRoot = path.resolve(".");
+  const budget = measureStaticBudget(repoRoot);
+  assert.ok(
+    budget.idleSkillTokens <= BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS,
+    `Idle skill tokens ${budget.idleSkillTokens} exceeded ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS}`
+  );
+  const pdcSkill = budget.skills.find((s) => s.name === "protected-doc-change");
+  assert.ok(pdcSkill, "protected-doc-change skill must exist");
+  assert.equal(pdcSkill.userOnly, true, "protected-doc-change must have disable-model-invocation: true");
+  assert.equal(pdcSkill.hasCodexYaml, true, "protected-doc-change must have agents/openai.yaml");
+
+  const rawOut = execFileSync(process.execPath, [path.join(repoRoot, "scripts", "ab-benchmark.mjs"), "--ablate-skills", "--json"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  const report = JSON.parse(rawOut);
+  assert.equal(report.mode, "ablate-skills");
+  assert.ok(Array.isArray(report.results) && report.results.length >= 3);
+  const pdc = report.results.find((r) => r.skill === "protected-doc-change");
+  assert.ok(pdc, "protected-doc-change must be present in ablation report");
+  assert.equal(pdc.disableModelInvocation, true);
+  assert.equal(pdc.currentIdleTokens, 0);
+  assert.ok(pdc.deltaPass <= 0, `Expected protected-doc-change deltaPass <= 0, got ${pdc.deltaPass}`);
+  assert.equal(pdc.recommendation, "disable-model-invocation: true");
+  const tdd = report.results.find((r) => r.skill === "agentic-tdd");
+  assert.ok(tdd && tdd.deltaPass > 0, "agentic-tdd skill must remain net-positive");
 });

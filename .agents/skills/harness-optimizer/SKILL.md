@@ -21,7 +21,7 @@ npm run self-search
 (`node scripts/harness-metrics.mjs`)
 
 Review the three sections of output:
-1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify that always-on files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `docs/SESSION.md`) stay under ~1,200 tokens total and every individual file is well under Antigravity's 24,000-byte limit.
+1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify that always-on static rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 1,100` tokens total, and that `docs/DECISIONS.md`, `docs/SESSION.md` (`<= 4,000` chars), and every individual rule file stay well under Antigravity's 24,000-byte limit.
 2. **Progressive Disclosure Audit:** Verify orchestrator skills carry `disable-model-invocation: true` and `agents/openai.yaml`.
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
 

@@ -5,7 +5,7 @@
 //     env scrubbing, per-run isolated TMPDIR, secret vaulting, and chmod 0o444 + SHA-256 protected lock).
 //
 // Usage:
-//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
+//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +16,7 @@ import { pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const { findExternalScriptArg, isSecretName, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs } = await import(CORE_URL);
+const { findExternalScriptArg, isSecretName, isSecretPath, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs } = await import(CORE_URL);
 
 const SYSTEM_RO_PATHS = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/snap", "/proc", "/sys", "/dev"];
 
@@ -214,12 +214,74 @@ export function buildLandlockPolicy(root, options = {}) {
   const execDir = path.dirname(process.execPath);
   sysRoSet.add(execDir);
   try { sysRoSet.add(path.dirname(realpathSync(process.execPath))); } catch {}
+  for (const dir of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, "node");
+    if (!existsSync(candidate)) continue;
+    try {
+      const real = realpathSync(candidate);
+      if (!isSecretPath(candidate) && !isSecretPath(real)) {
+        sysRoSet.add(candidate);
+        sysRoSet.add(real);
+      }
+    } catch {}
+  }
+  function hasNestedSecretOrSymlink(absDir) {
+    try {
+      const stack = [absDir];
+      while (stack.length) {
+        const cur = stack.pop();
+        for (const child of readdirSync(cur, { withFileTypes: true })) {
+          const childAbs = path.join(cur, child.name);
+          const childRel = path.relative(wsRoot, childAbs).split(path.sep).join("/");
+          if (child.isSymbolicLink() || isSecretPath(childRel) || isSecretName(child.name)) return true;
+          if (child.isDirectory() && child.name !== "node_modules" && child.name !== ".git") stack.push(childAbs);
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  function resolveExtraPath(raw, flag) {
+    const rawStr = String(raw ?? "");
+    const abs = path.resolve(wsRoot, rawStr);
+    const rel = path.relative(wsRoot, abs).split(path.sep).join("/");
+    const relLow = rel.toLowerCase();
+    if (!rel || rel === ".") {
+      throw new Error(`${flag} path '${rawStr || "."}' resolves to workspace root`);
+    }
+    if (rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) {
+      throw new Error(`${flag} path '${rawStr}' escapes workspace root`);
+    }
+    if (/^\.git(?:\/|$)/i.test(rel)) {
+      throw new Error(`${flag} path '${rawStr}' exposes protected .git internals`);
+    }
+    if (isSecretPath(rawStr) || isSecretPath(rel) || isSecretName(path.basename(abs))) {
+      throw new Error(`${flag} path '${rawStr}' exposes secret credentials`);
+    }
+    if (existsSync(abs)) {
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) throw new Error(`${flag} path '${rawStr}' must not be a symlink`);
+      if (st.isDirectory() && hasNestedSecretOrSymlink(abs)) {
+        throw new Error(`${flag} directory '${rawStr}' contains secret files or symlinks`);
+      }
+    }
+    if (
+      flag === "--rw" &&
+      (protectedLower.has(relLow) ||
+        protectedAncestors.has(relLow) ||
+        protectedList.some((p) => relLow.startsWith(`${p.toLowerCase()}/`)))
+    ) {
+      throw new Error(`${flag} path '${rawStr}' exposes protected path`);
+    }
+    return abs;
+  }
+
   const roSet = new Set();
-  for (const r of options.extraRo || []) roSet.add(path.resolve(r));
+  for (const r of options.extraRo || []) roSet.add(resolveExtraPath(r, "--ro"));
 
   const rwSet = new Set(["/dev/null"]);
   if (options.tmpDir) rwSet.add(path.resolve(options.tmpDir));
-  for (const r of options.extraRw || []) rwSet.add(path.resolve(r));
+  for (const r of options.extraRw || []) rwSet.add(resolveExtraPath(r, "--rw"));
 
   const dirListOnlySet = new Set();
   let secretExcludedCount = 0;
@@ -239,7 +301,7 @@ export function buildLandlockPolicy(root, options = {}) {
       const abs = path.join(absDir, entry.name);
       const relLow = rel.toLowerCase();
 
-      if (isSecretName(entry.name)) {
+      if (isSecretPath(rel) || isSecretName(entry.name)) {
         secretExcludedCount++;
         continue;
       }
@@ -257,21 +319,8 @@ export function buildLandlockPolicy(root, options = {}) {
         } else if (protectedAncestors.has(relLow) || entry.name === ".git") {
           classifyDir(abs, rel);
         } else {
-          // Descend if any nested entry matches secret names or contains symlinks
-          let mustSplitDir = false;
-          try {
-            const stack = [abs];
-            while (stack.length && !mustSplitDir) {
-              const cur = stack.pop();
-              for (const child of readdirSync(cur, { withFileTypes: true })) {
-                if (child.isSymbolicLink() || isSecretName(child.name)) { mustSplitDir = true; break; }
-                if (child.isDirectory() && child.name !== "node_modules" && child.name !== ".git") {
-                  stack.push(path.join(cur, child.name));
-                }
-              }
-            }
-          } catch {}
-          if (mustSplitDir) classifyDir(abs, rel);
+          // Descend if any nested entry matches secret paths/names or contains symlinks
+          if (hasNestedSecretOrSymlink(abs)) classifyDir(abs, rel);
           else rwSet.add(abs);
         }
       } else {
@@ -294,7 +343,8 @@ export function buildLandlockPolicy(root, options = {}) {
   };
 }
 
-const SECRET_ENV_KEY_RE = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY)(?:_|$)|^AWS_/i;
+const SECRET_ENV_KEY_RE =
+  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY|PAT|DSN)(?:_|$)|^AWS_|^(?:[A-Z0-9_]+_)?(?:DATABASE_URL|POSTGRES(?:QL)?_URL|REDIS_URL|MONGO(?:DB)?_UR[IL])|^(?:SSH_AUTH_SOCK|GPG_AGENT_INFO|NODE_OPTIONS|BASH_ENV|ENV|PYTHONPATH|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|GIT_ASKPASS|GIT_SSH_COMMAND|(?:HTTPS?|ALL)_PROXY)$/i;
 const OBFUSCATED_DECODE_PIPE_RE = /\b(?:base64\b[^;\r\n|]*(?:-[a-zA-Z]*[dD]|--decode)|xxd\b[^;\r\n|]*-[a-zA-Z]*r|openssl\b[^;\r\n|]*(?:enc|base64)[^;\r\n|]*-[a-zA-Z]*d|gzip\b[^;\r\n|]*-[a-zA-Z]*d|gunzip|rev)\b[^;\r\n]*\|[^;\r\n]*\b(?:(?:ba|z|da|k)?sh|pwsh|powershell|python3?|node|bun|deno|perl|ruby|eval)\b|\b(?:(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c|eval)\b[^;\r\n]*\$\([^)]*\b(?:base64\b[^;\r\n)]*(?:-[a-zA-Z]*[dD]|--decode)|xxd\b[^;\r\n)]*-[a-zA-Z]*r)\b/i;
 const INTERPRETER_RE = /^(python(?:\d+(?:\.\d+)*)?|node|bun|deno|sh|bash|zsh|dash|ksh|pwsh|powershell)$/;
 const SCRIPT_EXT_RE = /\.(py|js|mjs|cjs|ts|mts|sh|bash|zsh|ps1|psm1)$/i;
@@ -321,6 +371,9 @@ function collectFilesInDir(absDir, relPrefix, outMap, root) {
       collectFilesInDir(abs, rel, outMap, root);
     } else if (entry.isFile() && !outMap.has(abs)) {
       const st = lstatSync(abs);
+      if (st.nlink > 1) {
+        throw new Error(`hardlinked protected file "${rel}" (nlink=${st.nlink}) refused`);
+      }
       outMap.set(abs, { abs, rel, mode: st.mode & 0o777, sha256: sha256File(abs) });
     }
   }
@@ -328,7 +381,14 @@ function collectFilesInDir(absDir, relPrefix, outMap, root) {
 
 function snapshotProtectedFiles(wsRoot) {
   const records = new Map();
-  const relCandidates = new Set(["docs/PROTECTED.txt", ...loadProtectedPaths(wsRoot)]);
+  const relCandidates = new Set([
+    "docs/PROTECTED.txt",
+    ".githooks",
+    ".git/hooks",
+    ".git/config",
+    ".git/info",
+    ...loadProtectedPaths(wsRoot),
+  ]);
   for (const rel of relCandidates) {
     const cleaned = rel.replace(/\\/g, "/").replace(/\/+$/, "");
     if (!cleaned) continue;
@@ -344,11 +404,12 @@ function snapshotProtectedFiles(wsRoot) {
     if (st.isDirectory()) {
       collectFilesInDir(abs, cleaned, records, wsRoot);
     } else if (st.isFile() && !records.has(abs)) {
+      if (st.nlink > 1) {
+        throw new Error(`hardlinked protected file "${cleaned}" (nlink=${st.nlink}) refused`);
+      }
       records.set(abs, { abs, rel: cleaned, mode: st.mode & 0o777, sha256: sha256File(abs) });
     }
   }
-  collectFilesInDir(path.join(wsRoot, ".githooks"), ".githooks", records, wsRoot);
-  collectFilesInDir(path.join(wsRoot, ".git", "hooks"), ".git/hooks", records, wsRoot);
   return [...records.values()];
 }
 
@@ -397,18 +458,27 @@ function collectSecretFiles(wsRoot, vaultDir) {
       if (entry.isDirectory()) {
         if (entry.name === ".git" || entry.name === "node_modules") continue;
         stack.push(abs);
-      } else if (entry.isFile() && isSecretName(entry.name)) {
+      } else if (entry.isFile()) {
+        const rel = path.relative(wsRoot, abs).split(path.sep).join("/");
+        if (!isSecretPath(rel) && !isSecretName(entry.name)) continue;
+        let st;
+        let digest;
         try {
-          const st = lstatSync(abs);
-          const rel = path.relative(wsRoot, abs).split(path.sep).join("/");
-          secrets.push({
-            abs,
-            rel,
-            vaultPath: path.join(vaultDir, `secret-${secrets.length}`),
-            mode: st.mode & 0o777,
-            sha256: sha256File(abs),
-          });
-        } catch {}
+          st = lstatSync(abs);
+          digest = sha256File(abs);
+        } catch {
+          continue;
+        }
+        if (st.nlink > 1) {
+          throw new Error(`hardlinked secret file "${rel}" (nlink=${st.nlink}) refused`);
+        }
+        secrets.push({
+          abs,
+          rel,
+          vaultPath: path.join(vaultDir, `secret-${secrets.length}`),
+          mode: st.mode & 0o777,
+          sha256: digest,
+        });
       }
     }
   }
@@ -456,8 +526,8 @@ export function withProtectedReadOnlyLock(root, fn) {
           continue;
         }
         const st = lstatSync(rec.abs);
-        if (st.isSymbolicLink() || !st.isFile()) {
-          tampered.push(`${rec.rel} (replaced with non-regular file)`);
+        if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) {
+          tampered.push(`${rec.rel} (replaced with non-regular file or hardlink)`);
           continue;
         }
         chmodSync(rec.abs, rec.mode);
@@ -530,27 +600,28 @@ function escapeRegex(s) {
 }
 
 function detectSecretInText(text, isShell) {
+  const hitSecret = (s) => isSecretPath(s) || isSecretName(s);
   for (const m of text.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,512})\1/g)) {
     const inner = m[2].trim();
     if (!inner) continue;
-    if (isSecretName(inner)) return inner;
+    if (hitSecret(inner)) return inner;
     for (const tok of inner.split(/[\s"'`();<>|&=,]+/)) {
-      if (tok && isSecretName(tok)) return tok;
+      if (tok && hitSecret(tok)) return tok;
     }
   }
   const unquoted = text.replace(/(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, " ");
   for (const m of unquoted.matchAll(/[^\s"'`();<>|&{}[\],]+(?:\/|\\)[^\s"'`();<>|&{}[\],]+/g)) {
-    if (isSecretName(m[0])) return m[0];
+    if (hitSecret(m[0])) return m[0];
   }
-  const envOrKeyRe = /(?:^|[\s(<,=;|&\[])(\.env(?:\.[A-Za-z0-9_.-]+)?|\.(?:npmrc|pypirc|netrc)|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s)>.,;|&\]])/gi;
+  const envOrKeyRe = /(?:^|[\s(<,=;|&\[])(\.env(?:\.[A-Za-z0-9_.-]+)?|\.(?:npmrc|pypirc|netrc|git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc)|credentials\.json|service-account[^\s"'`();<>|&]*\.json|[^\s"'`();<>|&]+\.tfvars(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s)>.,;|&\]])/gi;
   for (const m of unquoted.matchAll(envOrKeyRe)) {
-    if (isSecretName(m[1])) return m[1];
+    if (hitSecret(m[1])) return m[1];
   }
   const extRe = isShell
     ? /(?:^|[\s(<,=;|&])([^\s"'`();<>|&{}[\],]+\.(?:pem|p12|pfx|keystore|jks|key))(?=$|[\s)>.,;|&\]])/gi
     : /(?:^|[\s(<,=;|&])([^\s"'`();<>|&{}[\],]+\.(?:pem|p12|pfx|keystore|jks))(?=$|[\s)>.,;|&\]])/gi;
   for (const m of unquoted.matchAll(extRe)) {
-    if (isSecretName(m[1])) return m[1];
+    if (hitSecret(m[1])) return m[1];
   }
   return null;
 }
@@ -818,12 +889,12 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
         }
         if (a.startsWith("--env-file=")) {
           const envTarget = a.slice("--env-file=".length);
-          if (isSecretName(envTarget)) return { ok: false, status: 126, file: envTarget, reason: `secret env-file "${envTarget}" refused` };
+          if (isSecretPath(envTarget)) return { ok: false, status: 126, file: envTarget, reason: `secret env-file "${envTarget}" refused` };
           continue;
         }
         if (a === "--env-file" && args[i + 1]) {
           const envTarget = args[++i];
-          if (isSecretName(envTarget)) return { ok: false, status: 126, file: envTarget, reason: `secret env-file "${envTarget}" refused` };
+          if (isSecretPath(envTarget)) return { ok: false, status: 126, file: envTarget, reason: `secret env-file "${envTarget}" refused` };
           continue;
         }
         if (bin.startsWith("python") && (a === "-m" || a === "-W" || a === "-X" || a === "-Q") && args[i + 1]) {
@@ -844,7 +915,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
           scriptCandidates.push(a);
         }
         positionalSeen = true;
-      } else if (isSecretName(a)) {
+      } else if (isSecretPath(a)) {
         return { ok: false, status: 126, file: a, reason: `secret file argument "${a}" refused` };
       }
     }
@@ -856,7 +927,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
     for (const seg of segments(shellText)) {
       const toks = tokenizeShellArgs(seg);
       const u = unwrapCommandArgs(toks);
-      const subScript = findExternalScriptArg(u.bin, u.args, u.rawBin) || (u.bin === "source" || u.bin === "." ? u.args[0] : null);
+      const subScript = findExternalScriptArg(u.bin, u.args, u.rawBin, wsRoot) || (u.bin === "source" || u.bin === "." ? u.args[0] : null);
       if (subScript) scriptCandidates.push(subScript);
     }
   };
@@ -870,7 +941,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
   const seenCandidates = new Set();
   const scannedFiles = [];
   for (const cand of scriptCandidates) {
-    if (isSecretName(cand)) {
+    if (isSecretPath(cand)) {
       return { ok: false, status: 126, file: cand, reason: `secret script target "${cand}" refused` };
     }
     const normCand = cand.replace(/\\/g, "/");
@@ -883,7 +954,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
       st = lstatSync(abs);
       if (st.isSymbolicLink()) {
         const real = realpathSync(abs);
-        if (isSecretName(real)) {
+        if (isSecretPath(real)) {
           return { ok: false, status: 126, file: cand, reason: `symlink script targeting secret "${cand}" refused` };
         }
       }
@@ -916,7 +987,7 @@ function findSymlinkSecretRefusal(cmdArgs, root) {
     try {
       if (lstatSync(abs).isSymbolicLink()) {
         const real = realpathSync(abs);
-        if (isSecretName(real)) return `secret symlink target refused via ${tok}`;
+        if (isSecretPath(real)) return `secret symlink target refused via ${tok}`;
       }
     } catch {}
   }
@@ -945,6 +1016,13 @@ export function runInSandbox(cmdArgs, options = {}) {
       sandboxed: false,
     };
   }
+  const effectiveNoNet = Boolean(options.noNet) || (Boolean(options.noNetIfSupported) && caps.abi >= 4);
+  let fallbackWarning = "";
+  if (options.noNetIfSupported && !options.noNet && caps.abi < 4) {
+    const label = caps.mechanism === "userspace-confinement" ? "userspace" : (caps.mechanism || "landlock");
+    fallbackWarning = `sandbox-run: --no-net-if-supported fell back to proxy/env stripping (${label} abi=${caps.abi})\n`;
+    if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
+  }
 
   const sandboxTmp = mkdtempSync(path.join(os.tmpdir(), "harness-sandbox-"));
   const env = scrubSandboxEnv(options.env ?? process.env, sandboxTmp);
@@ -952,16 +1030,16 @@ export function runInSandbox(cmdArgs, options = {}) {
     if (caps.mechanism === "userspace-confinement") {
       const scan = scanScriptFiles(cmdArgs, root);
       if (!scan.ok) {
-        return { status: 126, stdout: "", stderr: `sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
       }
       const symHit = findSymlinkSecretRefusal(cmdArgs, root);
       if (symHit) {
-        return { status: 126, stdout: "", stderr: `sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
       }
       const protectedEntries = loadProtectedEntries(root);
       const cmdRefusal = refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: protectedEntries, root });
       if (cmdRefusal) {
-        return { status: 126, stdout: "", stderr: `sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
       }
       try {
         const res = withProtectedReadOnlyLock(root, () =>
@@ -973,10 +1051,11 @@ export function runInSandbox(cmdArgs, options = {}) {
             env,
           })
         );
+        const childErr = res.stderr ?? (res.error ? `${res.error.message}\n` : "");
         return {
           status: res.status ?? 1,
           stdout: res.stdout ?? "",
-          stderr: res.stderr ?? (res.error ? `${res.error.message}\n` : ""),
+          stderr: options.stdio === "inherit" ? childErr : `${fallbackWarning}${childErr}`,
           sandboxed: true,
           mechanism: "userspace-confinement",
           abi: 0,
@@ -985,7 +1064,7 @@ export function runInSandbox(cmdArgs, options = {}) {
         return {
           status: 126,
           stdout: "",
-          stderr: `sandbox-run: ${err?.message || "protected file tampering detected"}\n`,
+          stderr: `${fallbackWarning}sandbox-run: ${err?.message || "protected file tampering detected"}\n`,
           sandboxed: true,
           mechanism: "userspace-confinement",
           abi: 0,
@@ -994,12 +1073,24 @@ export function runInSandbox(cmdArgs, options = {}) {
     }
 
     const policyFile = path.join(sandboxTmp, ".policy.json");
-    const policy = buildLandlockPolicy(root, {
-      extraRo: options.extraRo,
-      extraRw: options.extraRw,
-      noNet: options.noNet,
-      tmpDir: sandboxTmp,
-    });
+    let policy;
+    try {
+      policy = buildLandlockPolicy(root, {
+        extraRo: options.extraRo,
+        extraRw: options.extraRw,
+        noNet: effectiveNoNet,
+        tmpDir: sandboxTmp,
+      });
+    } catch (err) {
+      return {
+        status: 126,
+        stdout: "",
+        stderr: `${fallbackWarning}sandbox-run: ${err?.message || "invalid sandbox policy"}\n`,
+        sandboxed: true,
+        mechanism: "linux-landlock",
+        abi: caps.abi,
+      };
+    }
     writeFileSync(policyFile, JSON.stringify({ ...policy, cmd: cmdArgs }), "utf8");
     const res = spawnSync("python3", ["-c", LANDLOCK_LAUNCHER_PY, policyFile], {
       cwd: root,
@@ -1011,7 +1102,7 @@ export function runInSandbox(cmdArgs, options = {}) {
     return {
       status: res.status ?? 1,
       stdout: res.stdout ?? "",
-      stderr: res.stderr ?? "",
+      stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
       sandboxed: true,
       mechanism: "linux-landlock",
       abi: caps.abi,
@@ -1025,6 +1116,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const args = process.argv.slice(2);
   let root = process.cwd();
   let noNet = false;
+  let noNetIfSupported = false;
   let allowUnsandboxed = false;
   let strictKernel = false;
   let checkOnly = false;
@@ -1037,6 +1129,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (a === "--") { cmd.push(...args.slice(i + 1)); break; }
     if (a === "--check") { checkOnly = true; continue; }
     if (a === "--no-net") { noNet = true; continue; }
+    if (a === "--no-net-if-supported") { noNetIfSupported = true; continue; }
     if (a === "--strict-kernel") { strictKernel = true; continue; }
     if (a === "--allow-unsandboxed") { allowUnsandboxed = true; continue; }
     if (a === "--root" || a === "--ro" || a === "--rw") {
@@ -1060,9 +1153,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(caps.supported ? 0 : 126);
   }
   if (cmd.length === 0) {
-    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]");
+    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]");
     process.exit(2);
   }
-  const r = runInSandbox(cmd, { root, noNet, extraRo, extraRw, allowUnsandboxed, strictKernel, stdio: "inherit" });
+  const r = runInSandbox(cmd, { root, noNet, noNetIfSupported, extraRo, extraRw, allowUnsandboxed, strictKernel, stdio: "inherit" });
+  if (r.status === 126 && r.stderr) process.stderr.write(r.stderr);
   process.exit(r.status);
 }

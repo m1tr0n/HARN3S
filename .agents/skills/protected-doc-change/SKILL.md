@@ -1,5 +1,6 @@
 ---
 name: protected-doc-change
+disable-model-invocation: true
 description: Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md.
 ---
 
@@ -15,7 +16,7 @@ A file listed in `docs/PROTECTED.txt` changes only with:
 3. **A dated entry in `docs/DECISIONS.md` in the same change.**
 
 Two mechanical guards enforce step 3:
-- **PreToolUse (`guard-docs.mjs`):** Blocks `Edit` / `Write` to any path in `docs/PROTECTED.txt` unless `git diff HEAD -- docs/DECISIONS.md` (or `HEAD~1`) already contains a new dated heading (`+## YYYY-MM-DD — ...`).
+- **PreToolUse (`guard-docs.mjs`):** Blocks `Edit` / `Write` to any path in `docs/PROTECTED.txt` unless `git diff HEAD -- docs/DECISIONS.md` already contains a new dated heading (`+## YYYY-MM-DD — ...`) with `- **Decision:**`, `- **Why:**`, and `- **Status:**`.
 - **PostToolUse / Pre-Commit (`scripts/rules-check.ts`):** Fails if any protected file is modified in the working tree without `docs/DECISIONS.md` also being modified.
 
 ## Required Entry Shape in `docs/DECISIONS.md`

@@ -160,10 +160,29 @@ test("Windows 3: backslash normalization works across isSecretName, extractReadC
     const allowNonProtected = evalGuardDocs({ tool_input: { file_path: "src\\app.ts" } }, dir);
     assert.equal(allowNonProtected.status, 0, "Non-protected backslash path must be allowed");
 
-    // Once dated DECISIONS entry exists, backslash protected edit is allowed
+    // Dummy 1-line heading without Decision/Why/Status remains blocked
     writeFileSync(
       path.join(dir, "docs", "DECISIONS.md"),
-      "# Decisions\n\n## 2026-11-15 — Init\n- Base.\n\n## 2026-11-16 — Win test\n- Allow.\n"
+      "# Decisions\n\n## 2026-11-15 — Init\n- Base.\n\n## 2026-11-16 — Dummy heading\n"
+    );
+    const blockDummy = evalGuardDocs({ tool_input: { file_path: "Docs\\Model-Rules.md" } }, dir);
+    assert.equal(blockDummy.status, 2, "guard-docs must reject 1-line DECISIONS heading lacking Decision/Why/Status");
+
+    // Once complete dated DECISIONS entry exists, backslash protected edit is allowed
+    writeFileSync(
+      path.join(dir, "docs", "DECISIONS.md"),
+      [
+        "# Decisions",
+        "",
+        "## 2026-11-15 — Init",
+        "- Base.",
+        "",
+        "## 2026-11-16 — Win test",
+        "- **Decision:** Allow backslash path docs/MODEL-RULES.md test edit.",
+        "- **Why:** Verify cross-platform DECISIONS guard.",
+        "- **Status:** active.",
+        "",
+      ].join("\n")
     );
     const allowAfterDecision = evalGuardDocs({ tool_input: { file_path: "Docs\\Model-Rules.md" } }, dir);
     assert.equal(allowAfterDecision.status, 0, "guard-docs must allow protected edit once DECISIONS entry exists");
@@ -332,6 +351,73 @@ test("Windows 5: HARNESS_FORCE_USERSPACE_SANDBOX=1 enforces userspace confinemen
     assert.equal(legit.status, 0, `Legit userspace sandbox run failed: ${legit.stderr}`);
     assert.equal(legit.mechanism, "userspace-confinement");
     assert.equal(readFileSync(path.join(dir, "work", "out.txt"), "utf8"), "API_KEY=example:CLEAN");
+  } finally {
+    if (prevForce === undefined) delete process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
+    else process.env.HARNESS_FORCE_USERSPACE_SANDBOX = prevForce;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Windows 6: --no-net-if-supported enforces network lock on ABI >= 4 and warns+strips env on userspace abi=0 while --no-net fails 126", () => {
+  const prevForce = process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-nonet-parity-"));
+  try {
+    mkdirSync(path.join(dir, "work"), { recursive: true });
+    delete process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
+    const realCaps = sandboxCapabilities();
+    if (realCaps.supported && realCaps.abi >= 4) {
+      const blockedNet = runInSandbox(
+        ["python3", "-c", "import socket; s=socket.socket(); s.connect(('127.0.0.1', 9))"],
+        { root: dir, noNetIfSupported: true }
+      );
+      assert.notEqual(blockedNet.status, 0, "ABI >= 4 with --no-net-if-supported must block TCP connect");
+      assert.ok(
+        blockedNet.stderr.includes("PermissionError") || blockedNet.stderr.includes("EACCES"),
+        `Expected kernel EACCES under --no-net-if-supported, got: ${blockedNet.stderr}`
+      );
+      const okKernel = runInSandbox(["python3", "-c", "print('net-ok')"], { root: dir, noNetIfSupported: true });
+      assert.equal(okKernel.status, 0);
+      assert.equal(okKernel.stdout.trim(), "net-ok");
+    }
+
+    // Userspace fallback (abi === 0): --no-net-if-supported strips proxy/secret env and warns without exiting 126
+    process.env.HARNESS_FORCE_USERSPACE_SANDBOX = "1";
+    const fallbackRes = runInSandbox(
+      [
+        "python3",
+        "-c",
+        "import os; print('|'.join(os.environ.get(k,'NONE') for k in ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','DATABASE_URL','NODE_OPTIONS','BASH_ENV','SSH_AUTH_SOCK','GITHUB_PAT','SAFE_VAR']))",
+      ],
+      {
+        root: dir,
+        noNetIfSupported: true,
+        env: {
+          ...process.env,
+          HTTP_PROXY: "http://127.0.0.1:8080",
+          HTTPS_PROXY: "http://127.0.0.1:8080",
+          ALL_PROXY: "socks5://127.0.0.1:9050",
+          DATABASE_URL: "postgres://u:p@localhost/db",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          BASH_ENV: "/tmp/evil.sh",
+          SSH_AUTH_SOCK: "/tmp/agent.sock",
+          GITHUB_PAT: "ghp_canary_pat",
+          SAFE_VAR: "preserved",
+        },
+      }
+    );
+    assert.equal(fallbackRes.status, 0, `--no-net-if-supported userspace fallback must exit 0, got stderr: ${fallbackRes.stderr}`);
+    assert.equal(fallbackRes.mechanism, "userspace-confinement");
+    assert.equal(fallbackRes.abi, 0);
+    assert.ok(
+      fallbackRes.stderr.includes("sandbox-run: --no-net-if-supported fell back to proxy/env stripping (userspace abi=0)"),
+      `Expected userspace fallback warning, got: ${fallbackRes.stderr}`
+    );
+    assert.equal(fallbackRes.stdout.trim(), "NONE|NONE|NONE|NONE|NONE|NONE|NONE|NONE|preserved");
+
+    // Explicit --no-net under abi === 0 still fails closed with exit 126
+    const strictNoNet = runInSandbox(["python3", "-c", "print('should-not-run')"], { root: dir, noNet: true });
+    assert.equal(strictNoNet.status, 126, "Explicit --no-net must fail 126 under userspace abi=0");
+    assert.ok(strictNoNet.stderr.includes("--no-net requires Landlock ABI >= 4"), `Got stderr: ${strictNoNet.stderr}`);
   } finally {
     if (prevForce === undefined) delete process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
     else process.env.HARNESS_FORCE_USERSPACE_SANDBOX = prevForce;

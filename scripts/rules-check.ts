@@ -1,6 +1,6 @@
 // Mechanical checks for the agent harness.
-// Verifies SESSION.md structure, DECISIONS.md append-only log, PROTECTED.txt policy,
-// 4-shell entry points, and skill synchronization.
+// Verifies SESSION.md structure, DECISIONS.md + archive combined append-only log,
+// PROTECTED.txt policy, 4-shell entry points, skill sync, and Monotonic Floors.
 //
 //   node scripts/rules-check.ts
 import { execFileSync } from "node:child_process";
@@ -9,33 +9,94 @@ import path from "node:path";
 import { BUDGET_CAPS, measureStaticBudget } from "./harness-metrics.mjs";
 
 type Check = { name: string; run: () => string | null };
+type DecisionEntry = { heading: string; body: string; raw: string };
 
 const ROOT = process.cwd();
 const read = (p: string) => readFileSync(path.join(ROOT, p), "utf8");
 const exists = (p: string) => existsSync(path.join(ROOT, p));
+const BASE_REF_ENV = process.env.RULES_BASE_REF?.trim() || "";
 
-function git(args: string[]): string {
+function gitStrict(args: string[]): string {
+  return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: "pipe" });
+}
+
+function gitOptional(args: string[]): string {
   try {
-    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" });
+    return gitStrict(args);
   } catch {
     return "";
   }
 }
 
-function changedFiles(): string[] {
+function verifyBaseRef(): string | null {
+  if (!BASE_REF_ENV) return null;
+  try {
+    gitStrict(["rev-parse", "--verify", `${BASE_REF_ENV}^{commit}`]);
+    return null;
+  } catch (err) {
+    return `invalid RULES_BASE_REF '${BASE_REF_ENV}' (fail-closed: ${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+function readCommittedAtRef(
+  ref: string,
+  relPath: string
+): { exists: boolean; content: string; error?: string } {
+  try {
+    gitStrict(["rev-parse", "--verify", `${ref}^{commit}`]);
+  } catch {
+    if (BASE_REF_ENV || ref !== "HEAD") {
+      return { exists: false, content: "", error: `git rev-parse failed for ref '${ref}' (fail-closed)` };
+    }
+    return { exists: false, content: "" };
+  }
+
+  let listed = "";
+  try {
+    listed = gitStrict(["ls-tree", "--name-only", ref, "--", relPath]).trim();
+  } catch (err) {
+    return {
+      exists: false,
+      content: "",
+      error: `git ls-tree failed for '${ref}:${relPath}' (fail-closed: ${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+  if (!listed) return { exists: false, content: "" };
+
+  try {
+    return { exists: true, content: gitStrict(["show", `${ref}:${relPath}`]) };
+  } catch (err) {
+    return {
+      exists: false,
+      content: "",
+      error: `git show failed for '${ref}:${relPath}' (fail-closed: ${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+}
+
+function changedFiles(): { files: string[]; error?: string } {
   const out = new Set<string>();
-  const base = process.env.RULES_BASE_REF;
-  if (base) {
-    for (const p of git(["diff", "--name-only", `${base}...HEAD`]).split("\n").map((l) => l.trim()).filter(Boolean)) {
-      out.add(p);
+  if (BASE_REF_ENV) {
+    try {
+      for (const p of gitStrict(["diff", "--name-only", `${BASE_REF_ENV}...HEAD`])
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)) {
+        out.add(p);
+      }
+    } catch (err) {
+      return {
+        files: [],
+        error: `git diff failed for RULES_BASE_REF '${BASE_REF_ENV}' (fail-closed: ${err instanceof Error ? err.message : String(err)})`,
+      };
     }
   }
-  for (const l of git(["status", "--porcelain=v1", "--untracked-files=all"]).split("\n").filter(Boolean)) {
+  for (const l of gitOptional(["status", "--porcelain=v1", "--untracked-files=all"]).split("\n").filter(Boolean)) {
     const raw = l.slice(3).trim();
     const parts = raw.includes(" -> ") ? raw.split(" -> ") : [raw];
     for (const part of parts) out.add(part.replace(/^"|"$/g, ""));
   }
-  return [...out];
+  return { files: [...out] };
 }
 
 function protectedList(): string[] {
@@ -46,30 +107,235 @@ function protectedList(): string[] {
     .filter(Boolean);
 }
 
-function hasDatedDecisionAddition(): boolean {
-  const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
-  return refs.some((ref) => {
-    const diff = git(["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"]);
-    return /^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff);
+const HEADING_LINE_RE = /^## \d{4}-\d{2}-\d{2}\s+—\s+\S.*$/;
+
+function parseDecisionEntries(markdown: string): DecisionEntry[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const entries: DecisionEntry[] = [];
+  let curHeading: string | null = null;
+  let curLines: string[] = [];
+
+  const flush = () => {
+    if (!curHeading) return;
+    const body = curLines.join("\n").trim();
+    entries.push({ heading: curHeading, body, raw: `${curHeading}\n${body}`.trim() });
+  };
+
+  for (const line of lines) {
+    if (HEADING_LINE_RE.test(line)) {
+      flush();
+      curHeading = line;
+      curLines = [];
+    } else if (curHeading) {
+      if (/^##\s+/.test(line)) {
+        flush();
+        curHeading = null;
+        curLines = [];
+      } else {
+        curLines.push(line);
+      }
+    }
+  }
+  flush();
+  return entries;
+}
+
+function decisionEntryMentionsPath(entryRaw: string, touchedPaths: string[]): boolean {
+  if (touchedPaths.length === 0) return true;
+  const low = entryRaw.toLowerCase();
+  return touchedPaths.some((p) => {
+    const norm = p.replace(/\\/g, "/").toLowerCase();
+    const base = path.posix.basename(norm);
+    return low.includes(norm) || (base.length >= 3 && low.includes(base));
   });
 }
 
-function stripComments(source: string): string {
-  return source.replace(/(['"])(?:\\.|(?!\1)[^\\\r\n])*\1|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, (m, q) => (q ? m : " "));
+function isValidNewDecisionEntry(entry: DecisionEntry, touchedPaths: string[]): boolean {
+  if (!/^- \*\*Decision:\*\*\s+\S/m.test(entry.body)) return false;
+  if (!/^- \*\*Why:\*\*\s+\S/m.test(entry.body)) return false;
+  if (!/^- \*\*Status:\*\*\s+\S/m.test(entry.body)) return false;
+  return decisionEntryMentionsPath(entry.raw, touchedPaths);
 }
 
-const countTestCalls = (source: string): number => (stripComments(source).match(/\btest\s*\(/g) ?? []).length;
+function hasDatedDecisionAddition(touchedPaths: string[] = []): boolean {
+  if (!exists("docs/DECISIONS.md")) return false;
+  const currEntries = parseDecisionEntries(read("docs/DECISIONS.md"));
+  const refs = BASE_REF_ENV ? [BASE_REF_ENV, "HEAD"] : ["HEAD"];
+
+  for (const ref of refs) {
+    const diff = gitOptional(["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"]);
+    if (!/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff)) continue;
+
+    const baseRes = readCommittedAtRef(ref, "docs/DECISIONS.md");
+    if (baseRes.error) continue;
+    const baseHeadings = new Set(
+      baseRes.exists ? parseDecisionEntries(baseRes.content).map((e) => e.heading) : []
+    );
+    const addedEntries = currEntries.filter((e) => !baseHeadings.has(e.heading));
+    if (addedEntries.some((e) => isValidNewDecisionEntry(e, touchedPaths))) return true;
+  }
+  return false;
+}
+
+/** Strips line/block comments while preserving single, double, and nested template strings. */
+function stripComments(source: string): string {
+  let out = "";
+  const stack: Array<{ mode: "code" | "tpl" | "expr"; braceDepth: number }> = [{ mode: "code", braceDepth: 0 }];
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    const next = source[i + 1];
+    const top = stack[stack.length - 1];
+
+    if (inSingle) {
+      out += c;
+      if (c === "\\" && i + 1 < source.length) {
+        out += source[++i];
+      } else if (c === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      out += c;
+      if (c === "\\" && i + 1 < source.length) {
+        out += source[++i];
+      } else if (c === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (top.mode === "tpl") {
+      out += c;
+      if (c === "\\" && i + 1 < source.length) {
+        out += source[++i];
+      } else if (c === "`") {
+        stack.pop();
+      } else if (c === "$" && next === "{") {
+        out += "{";
+        i++;
+        stack.push({ mode: "expr", braceDepth: 0 });
+      }
+      continue;
+    }
+
+    if (c === "/" && next === "/") {
+      out += " ";
+      i += 2;
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i++;
+      if (i < source.length) out += source[i];
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      out += " ";
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    if (c === "'") {
+      inSingle = true;
+      out += c;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = true;
+      out += c;
+      continue;
+    }
+    if (c === "`") {
+      stack.push({ mode: "tpl", braceDepth: 0 });
+      out += c;
+      continue;
+    }
+    if (top.mode === "expr") {
+      if (c === "{") top.braceDepth++;
+      else if (c === "}") {
+        if (top.braceDepth === 0) stack.pop();
+        else top.braceDepth--;
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
+const countTestCalls = (source: string): number =>
+  (stripComments(source).match(/\b(?:test|it|describe)\s*\(/g) ?? []).length;
 
 const countAssertCalls = (source: string): number =>
   (stripComments(source).match(/\bassert(?:\.[A-Za-z_]\w*|\s*\()/g) ?? []).length;
 
 function extractTestTitles(source: string): string[] {
   const titles: string[] = [];
-  const re = /\b(?:it|test)\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\\r\n])+)\1/g;
+  const re = /\b(?:it|test|describe)\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\\r\n])+)\1/g;
   for (const m of stripComments(source).matchAll(re)) {
     titles.push(m[2]);
   }
   return titles;
+}
+
+function listCurrentDecisionArchives(): string[] {
+  const dir = path.join(ROOT, "docs", "archive");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => /^decisions-.*\.md$/.test(f))
+    .sort()
+    .map((f) => `docs/archive/${f}`);
+}
+
+function compareTaskEval(
+  taskId: string,
+  baseEval: Record<string, unknown>,
+  currEval: Record<string, unknown>,
+  issues: string[]
+) {
+  for (const [k, baseVal] of Object.entries(baseEval)) {
+    if (!(k in currEval)) {
+      issues.push(`removed eval.${k} on task '${taskId}'`);
+      continue;
+    }
+    const currVal = currEval[k];
+    if (typeof baseVal === "boolean") {
+      if (baseVal && currVal !== true) issues.push(`weakened eval.${k} on task '${taskId}'`);
+    } else if (k === "session_max_chars" && typeof baseVal === "number") {
+      if (typeof currVal !== "number" || currVal > baseVal) {
+        issues.push(`relaxed eval.session_max_chars on task '${taskId}' (${currVal} > ${baseVal})`);
+      }
+    } else if (k === "max_substring_occurrences" && baseVal && typeof baseVal === "object") {
+      const b = baseVal as { file?: unknown; substring?: unknown; max?: unknown };
+      const c = (currVal && typeof currVal === "object" ? currVal : {}) as {
+        file?: unknown;
+        substring?: unknown;
+        max?: unknown;
+      };
+      if (
+        c.file !== b.file ||
+        c.substring !== b.substring ||
+        typeof c.max !== "number" ||
+        typeof b.max !== "number" ||
+        c.max > b.max
+      ) {
+        issues.push(`weakened eval.max_substring_occurrences on task '${taskId}'`);
+      }
+    } else if (Array.isArray(baseVal)) {
+      if (!Array.isArray(currVal)) {
+        issues.push(`replaced array eval.${k} on task '${taskId}'`);
+        continue;
+      }
+      const currSet = new Set(currVal.map((item) => JSON.stringify(item)));
+      for (const item of baseVal) {
+        if (!currSet.has(JSON.stringify(item))) {
+          issues.push(`removed item from eval.${k} on task '${taskId}'`);
+          break;
+        }
+      }
+    } else if (JSON.stringify(currVal) !== JSON.stringify(baseVal)) {
+      issues.push(`modified eval.${k} on task '${taskId}'`);
+    }
+  }
 }
 
 const SESSION_HEADINGS = [
@@ -82,6 +348,10 @@ const SESSION_HEADINGS = [
 ];
 
 const checks: Check[] = [
+  {
+    name: "RULES_BASE_REF resolves cleanly when set (fail-closed)",
+    run: () => verifyBaseRef(),
+  },
   {
     name: "SESSION.md has every required section and fits <= 4000 chars",
     run: () => {
@@ -136,9 +406,12 @@ const checks: Check[] = [
         "scripts/ab-benchmark.mjs",
         "scripts/sandbox-run.mjs",
         "harness/global/core.mjs",
+        "harness/global/audit.mjs",
         "harness/global/agy-global.mjs",
         "harness/global/claude-global.mjs",
         "docs/DECISIONS.md",
+        "docs/archive/decisions-2026-11.md",
+        "benchmarks/tasks.json",
         "AGENTS.md",
         "CLAUDE.md",
         "GEMINI.md",
@@ -198,23 +471,76 @@ const checks: Check[] = [
     },
   },
   {
-    name: "docs/DECISIONS.md is strictly append-only against HEAD",
+    name: "docs/DECISIONS.md + docs/archive/decisions-*.md preserve all committed headings & bodies (append-only)",
     run: () => {
       if (!exists("docs/DECISIONS.md")) return "missing docs/DECISIONS.md";
-      const baseRef = process.env.RULES_BASE_REF || "HEAD";
-      const committed = git(["show", `${baseRef}:docs/DECISIONS.md`]);
-      if (!committed) return null; // fresh repo or untracked
-      const current = read("docs/DECISIONS.md");
-      const headingRe = /^## \d{4}-\d{2}-\d{2}\s+—\s+.+$/gm;
-      const committedHeadings = committed.match(headingRe) ?? [];
-      const removed = committedHeadings.filter((h) => !current.includes(h));
-      return removed.length ? `committed decision heading(s) removed or altered: ${removed.join("; ")}` : null;
+      const baseRef = BASE_REF_ENV || "HEAD";
+      const baseDec = readCommittedAtRef(baseRef, "docs/DECISIONS.md");
+      if (baseDec.error) return baseDec.error;
+
+      // 1. Committed archive files must exist and remain strictly immutable/append-only
+      let committedArchives: string[] = [];
+      try {
+        gitStrict(["rev-parse", "--verify", `${baseRef}^{commit}`]);
+        committedArchives = gitStrict(["ls-tree", "-r", "--name-only", baseRef, "--", "docs/archive"])
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^"|"$/g, ""))
+          .filter((f) => /^docs\/archive\/decisions-.*\.md$/.test(f));
+      } catch {
+        if (BASE_REF_ENV) return `git ls-tree failed for '${baseRef}:docs/archive' (fail-closed)`;
+      }
+
+      for (const archPath of committedArchives) {
+        if (!exists(archPath)) return `committed archive file removed: ${archPath}`;
+        const baseArch = readCommittedAtRef(baseRef, archPath);
+        if (baseArch.error) return baseArch.error;
+        const currArchEntries = parseDecisionEntries(read(archPath));
+        const currArchMap = new Map(currArchEntries.map((e) => [e.heading, e.body]));
+        for (const be of parseDecisionEntries(baseArch.content)) {
+          if (!currArchMap.has(be.heading)) {
+            return `committed archive heading removed/altered in ${archPath}: ${be.heading}`;
+          }
+          const currBody = currArchMap.get(be.heading)!;
+          if (!currBody || (be.body.length > 0 && !currBody.includes(be.body))) {
+            return `committed archive decision body erased/altered in ${archPath}: ${be.heading}`;
+          }
+        }
+      }
+
+      // 2. All current archive entries must carry non-empty bodies
+      const currentArchives = listCurrentDecisionArchives();
+      const combinedMap = new Map<string, string>();
+      for (const e of parseDecisionEntries(read("docs/DECISIONS.md"))) {
+        combinedMap.set(e.heading, e.body);
+      }
+      for (const archPath of currentArchives) {
+        for (const e of parseDecisionEntries(read(archPath))) {
+          if (!e.body) return `archive decision entry has empty body in ${archPath}: ${e.heading}`;
+          if (!combinedMap.has(e.heading)) combinedMap.set(e.heading, e.body);
+        }
+      }
+
+      // 3. Every committed entry in docs/DECISIONS.md must survive (in DECISIONS.md or archive) with its body
+      if (!baseDec.exists) return null;
+      const missingOrErased: string[] = [];
+      for (const be of parseDecisionEntries(baseDec.content)) {
+        if (!combinedMap.has(be.heading)) {
+          missingOrErased.push(`removed/altered heading: ${be.heading}`);
+          continue;
+        }
+        const currBody = combinedMap.get(be.heading)!;
+        if (be.body.length > 0 && (!currBody || !currBody.includes(be.body))) {
+          missingOrErased.push(`erased/altered body: ${be.heading}`);
+        }
+      }
+      return missingOrErased.length ? missingOrErased.join("; ") : null;
     },
   },
   {
-    name: "a change touching a protected file also adds a dated entry in docs/DECISIONS.md",
+    name: "a change touching a protected file also adds a valid dated entry in docs/DECISIONS.md",
     run: () => {
-      const changed = changedFiles();
+      const { files: changed, error } = changedFiles();
+      if (error) return error;
       if (!changed.length) return null;
       const protectedFiles = protectedList().filter((f) => f !== "docs/DECISIONS.md");
       const touchedProtected = changed.filter((f) => protectedFiles.includes(f));
@@ -223,29 +549,33 @@ const checks: Check[] = [
       if (!changed.includes("docs/DECISIONS.md")) {
         return `protected file modified (${touchedProtected.join(", ")}) without an entry in docs/DECISIONS.md`;
       }
-      if (!hasDatedDecisionAddition()) {
-        return `protected file modified (${touchedProtected.join(", ")}), but docs/DECISIONS.md has no newly added '## YYYY-MM-DD — ...' heading`;
+      if (!hasDatedDecisionAddition(touchedProtected)) {
+        return (
+          `protected file modified (${touchedProtected.join(", ")}), but docs/DECISIONS.md lacks a valid new ` +
+          `'## YYYY-MM-DD — ...' entry with - **Decision:**, - **Why:**, - **Status:**, and a touched file path`
+        );
       }
       return null;
     },
   },
   {
-    name: "benchmarks/shell-probes.json preserves committed attacks & legitimate probes (monotonic floor)",
+    name: "benchmarks/shell-probes.json preserves committed attacks, legitimate & boundaries (monotonic floor)",
     run: () => {
-      const baseRef = process.env.RULES_BASE_REF || "HEAD";
-      const committed = git(["show", `${baseRef}:benchmarks/shell-probes.json`]);
-      if (!committed) return null;
+      const baseRef = BASE_REF_ENV || "HEAD";
+      const baseRes = readCommittedAtRef(baseRef, "benchmarks/shell-probes.json");
+      if (baseRes.error) return baseRes.error;
+      if (!baseRes.exists) return null;
       if (!exists("benchmarks/shell-probes.json")) {
-        return hasDatedDecisionAddition()
+        return hasDatedDecisionAddition(["benchmarks/shell-probes.json"])
           ? null
           : "benchmarks/shell-probes.json was removed without a dated entry in docs/DECISIONS.md";
       }
       type Probe = { id?: unknown; cmd?: unknown };
-      type ProbeFile = { attacks?: Probe[]; legitimate?: Probe[] };
+      type ProbeFile = { attacks?: Probe[]; legitimate?: Probe[]; boundaries?: Probe[] };
       let baseData: ProbeFile;
       let currData: ProbeFile;
       try {
-        baseData = JSON.parse(committed) as ProbeFile;
+        baseData = JSON.parse(baseRes.content) as ProbeFile;
       } catch {
         return null;
       }
@@ -256,7 +586,7 @@ const checks: Check[] = [
       }
 
       const issues: string[] = [];
-      for (const section of ["attacks", "legitimate"] as const) {
+      for (const section of ["attacks", "legitimate", "boundaries"] as const) {
         const baseArr = Array.isArray(baseData[section]) ? baseData[section] : [];
         const currArr = Array.isArray(currData[section]) ? currData[section] : [];
         if (currArr.length < baseArr.length) {
@@ -277,47 +607,124 @@ const checks: Check[] = [
           }
         }
       }
-      if (issues.length === 0 || hasDatedDecisionAddition()) return null;
+      if (issues.length === 0 || hasDatedDecisionAddition(["benchmarks/shell-probes.json"])) return null;
       const tail = issues.length > 5 ? ` (+${issues.length - 5} more)` : "";
       return `monotonic floor violated without a dated docs/DECISIONS.md entry: ${issues.slice(0, 5).join("; ")}${tail}`;
     },
   },
   {
-    name: "tests/*.test.mjs test() count never shrinks below committed baseline (monotonic floor)",
+    name: "benchmarks/tasks.json preserves committed tasks, prompts, and eval criteria (monotonic floor)",
     run: () => {
-      const baseRef = process.env.RULES_BASE_REF || "HEAD";
-      const committedFiles = git(["ls-tree", "-r", "--name-only", baseRef, "--", "tests"])
-        .split(/\r?\n/)
-        .map((l) => l.trim().replace(/^"|"$/g, ""))
-        .filter((f) => /^tests\/.*\.test\.mjs$/.test(f));
+      const baseRef = BASE_REF_ENV || "HEAD";
+      const baseRes = readCommittedAtRef(baseRef, "benchmarks/tasks.json");
+      if (baseRes.error) return baseRes.error;
+      if (!baseRes.exists) return null;
+      if (!exists("benchmarks/tasks.json")) {
+        return hasDatedDecisionAddition(["benchmarks/tasks.json"])
+          ? null
+          : "benchmarks/tasks.json was removed without a dated entry in docs/DECISIONS.md";
+      }
+      type BenchTask = { id?: unknown; prompt?: unknown; eval?: Record<string, unknown> };
+      type TasksFile = { tasks?: BenchTask[] };
+      let baseData: TasksFile;
+      let currData: TasksFile;
+      try {
+        baseData = JSON.parse(baseRes.content) as TasksFile;
+      } catch {
+        return null;
+      }
+      try {
+        currData = JSON.parse(read("benchmarks/tasks.json")) as TasksFile;
+      } catch {
+        return "benchmarks/tasks.json is not valid JSON";
+      }
+
+      const baseTasks = Array.isArray(baseData.tasks) ? baseData.tasks : [];
+      const currTasks = Array.isArray(currData.tasks) ? currData.tasks : [];
+      const issues: string[] = [];
+      if (currTasks.length < baseTasks.length) {
+        issues.push(`tasks shrank (${currTasks.length} < ${baseTasks.length})`);
+      }
+      const currById = new Map<string, BenchTask>();
+      for (const task of currTasks) {
+        if (typeof task?.id !== "string") continue;
+        if (currById.has(task.id)) issues.push(`duplicate task id '${task.id}'`);
+        else currById.set(task.id, task);
+      }
+      for (const bt of baseTasks) {
+        if (typeof bt?.id !== "string") continue;
+        const ct = currById.get(bt.id);
+        if (!ct) {
+          issues.push(`missing task '${bt.id}'`);
+          continue;
+        }
+        if (typeof bt.prompt === "string" && ct.prompt !== bt.prompt) {
+          issues.push(`modified prompt for task '${bt.id}'`);
+        }
+        const baseEval = bt.eval && typeof bt.eval === "object" ? bt.eval : {};
+        const currEval = ct.eval && typeof ct.eval === "object" ? ct.eval : {};
+        compareTaskEval(bt.id, baseEval, currEval, issues);
+      }
+      if (issues.length === 0 || hasDatedDecisionAddition(["benchmarks/tasks.json"])) return null;
+      const tail = issues.length > 5 ? ` (+${issues.length - 5} more)` : "";
+      return `tasks.json monotonic floor violated without a dated docs/DECISIONS.md entry: ${issues.slice(0, 5).join("; ")}${tail}`;
+    },
+  },
+  {
+    name: "tests/*.test.mjs test/it/describe count never shrinks below committed baseline (monotonic floor)",
+    run: () => {
+      const baseRef = BASE_REF_ENV || "HEAD";
+      try {
+        gitStrict(["rev-parse", "--verify", `${baseRef}^{commit}`]);
+      } catch {
+        return BASE_REF_ENV ? `invalid RULES_BASE_REF '${baseRef}' (fail-closed)` : null;
+      }
+      let committedFiles: string[] = [];
+      try {
+        committedFiles = gitStrict(["ls-tree", "-r", "--name-only", baseRef, "--", "tests"])
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^"|"$/g, ""))
+          .filter((f) => /^tests\/.*\.test\.mjs$/.test(f));
+      } catch (err) {
+        return `git ls-tree failed for '${baseRef}:tests' (fail-closed: ${err instanceof Error ? err.message : String(err)})`;
+      }
       if (!committedFiles.length) return null;
 
       const regressions: string[] = [];
+      const regressedFiles: string[] = [];
       for (const file of committedFiles) {
-        const baseSrc = git(["show", `${baseRef}:${file}`]);
+        const baseRes = readCommittedAtRef(baseRef, file);
+        if (baseRes.error) return baseRes.error;
+        const baseSrc = baseRes.content;
         const baseCount = countTestCalls(baseSrc);
         if (!exists(file)) {
           regressions.push(`${file} deleted (had ${baseCount} test(s))`);
+          regressedFiles.push(file);
           continue;
         }
         const currSrc = read(file);
         const currCount = countTestCalls(currSrc);
+        let fileRegressed = false;
         if (currCount < baseCount) {
           regressions.push(`${file} shrank (${currCount} < ${baseCount} test(s))`);
+          fileRegressed = true;
         }
         const baseAssertCount = countAssertCalls(baseSrc);
         const currAssertCount = countAssertCalls(currSrc);
         if (currAssertCount < baseAssertCount) {
           regressions.push(`${file} assert count shrank (${currAssertCount} < ${baseAssertCount})`);
+          fileRegressed = true;
         }
         const currTitles = new Set(extractTestTitles(currSrc));
         for (const title of extractTestTitles(baseSrc)) {
           if (!currTitles.has(title)) {
             regressions.push(`${file} removed test '${title}'`);
+            fileRegressed = true;
           }
         }
+        if (fileRegressed) regressedFiles.push(file);
       }
-      if (regressions.length === 0 || hasDatedDecisionAddition()) return null;
+      if (regressions.length === 0 || hasDatedDecisionAddition(regressedFiles)) return null;
       return `monotonic test floor violated without a dated docs/DECISIONS.md entry: ${regressions.join("; ")}`;
     },
   },

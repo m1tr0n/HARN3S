@@ -3,13 +3,15 @@
 //
 // 1. Static Context Budget Audit:
 //    - Measures byte and estimated token footprint of always-on rules (AGENTS.md, CLAUDE.md,
-//      GEMINI.md, docs/MODEL-RULES.md, docs/SESSION.md) against Antigravity's 24 KB file cap
-//      and 20,000-token defaultRulesBudget, plus UC Berkeley HarnessTax (<800 token BaseHarness goal).
+//      GEMINI.md, docs/MODEL-RULES.md, .cursor/rules/*.mdc, .claude/rules/*.md) plus
+//      docs/SESSION.md, docs/DECISIONS.md, and agents/*.md against 24 KB & token ceilings.
 //    - Audits all skills in .agents/skills/ for progressive disclosure (`disable-model-invocation`
-//      and Codex `agents/openai.yaml`).
+//      in YAML frontmatter and Codex `agents/openai.yaml`).
 // 2. Empirical Trajectory Mining:
-//    - Reads the latest live session transcript (Antigravity brain transcript.jsonl or Claude Code JSONL)
-//      to detect hook refusals, edit-churn hotspots (>=4 edits to the same file), and retry spirals.
+//    - Reads `~/.agent-harness/audit/<keyOf(ROOT)>/*.jsonl` first (falling back to workspace-matched
+//      `transcript_full.jsonl` / `transcript.jsonl` filtered by `cwd` / `workspacePaths`),
+//      deduplicating edit churn by workspace-relative path and counting `updatedInput` wraps &
+//      `agy-adapter` denials.
 //
 // Usage:
 //   node scripts/harness-metrics.mjs [--strict]
@@ -17,6 +19,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { keyOf } from "../harness/global/core.mjs";
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const strict = process.argv.includes("--strict");
@@ -36,7 +39,15 @@ export const STATIC_RULE_FILES = Object.freeze([
   ".cursor/rules/harness.mdc",
 ]);
 
+const EDIT_TOOL_RE =
+  /^(Write|Edit|MultiEdit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$/i;
+
 export const estimateTokens = (text) => Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+
+function extractFrontmatter(content) {
+  const m = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  return m ? m[1] : "";
+}
 
 function inspectTextFile(root, rel) {
   const abs = path.join(root, rel);
@@ -45,6 +56,7 @@ function inspectTextFile(root, rel) {
   const bytes = Buffer.byteLength(content, "utf8");
   return {
     rel,
+    content,
     lines: content.split(/\r?\n/).length,
     chars: content.length,
     bytes,
@@ -52,19 +64,51 @@ function inspectTextFile(root, rel) {
   };
 }
 
+function listFilesByExt(root, relDir, ext) {
+  const dir = path.join(root, relDir);
+  if (!existsSync(dir)) return [];
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(ext))
+      .sort()
+      .map((f) => `${relDir}/${f}`);
+  } catch {
+    return [];
+  }
+}
+
 export function measureStaticBudget(root = ROOT) {
   const failures = [];
   const staticFiles = [];
+  const seenRuleFiles = new Set();
   let staticTokens = 0;
 
-  for (const rel of STATIC_RULE_FILES) {
+  const checkRuleFile = (rel, { alwaysOn = true } = {}) => {
+    if (seenRuleFiles.has(rel)) return;
+    seenRuleFiles.add(rel);
     const info = inspectTextFile(root, rel);
-    if (!info) continue;
-    staticFiles.push(info);
-    staticTokens += info.tokens;
-    if (info.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
-      failures.push(`${rel} is ${info.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
+    if (!info) return;
+    const { content, ...summary } = info;
+    if (alwaysOn) {
+      staticFiles.push(summary);
+      staticTokens += summary.tokens;
     }
+    if (summary.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
+      failures.push(`${rel} is ${summary.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
+    }
+  };
+
+  for (const rel of STATIC_RULE_FILES) {
+    checkRuleFile(rel, { alwaysOn: true });
+  }
+  for (const rel of listFilesByExt(root, ".cursor/rules", ".mdc")) {
+    const abs = path.join(root, rel);
+    const fm = existsSync(abs) ? extractFrontmatter(readFileSync(abs, "utf8")) : "";
+    const alwaysOn = !/^alwaysApply:\s*false\s*$/m.test(fm);
+    checkRuleFile(rel, { alwaysOn });
+  }
+  for (const rel of listFilesByExt(root, ".claude/rules", ".md")) {
+    checkRuleFile(rel, { alwaysOn: true });
   }
 
   if (staticTokens > BUDGET_CAPS.STATIC_RULES_MAX_TOKENS) {
@@ -73,9 +117,28 @@ export function measureStaticBudget(root = ROOT) {
     );
   }
 
-  const sessionFile = inspectTextFile(root, "docs/SESSION.md");
+  const sessionFileRaw = inspectTextFile(root, "docs/SESSION.md");
+  const sessionFile = sessionFileRaw ? (({ content: _c, ...rest }) => rest)(sessionFileRaw) : null;
   if (sessionFile && sessionFile.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
     failures.push(`docs/SESSION.md is ${sessionFile.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
+  }
+
+  const decisionsFileRaw = inspectTextFile(root, "docs/DECISIONS.md");
+  const decisionsFile = decisionsFileRaw ? (({ content: _c, ...rest }) => rest)(decisionsFileRaw) : null;
+  if (decisionsFile && decisionsFile.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
+    failures.push(`docs/DECISIONS.md is ${decisionsFile.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
+  }
+
+  const agentFiles = [];
+  for (const rel of listFilesByExt(root, "agents", ".md")) {
+    const infoRaw = inspectTextFile(root, rel);
+    if (!infoRaw) continue;
+    const { content: _c, ...info } = infoRaw;
+    const overBudget = info.bytes > BUDGET_CAPS.SINGLE_SKILL_MAX_BYTES;
+    if (overBudget) {
+      failures.push(`${rel} is ${info.bytes} B (cap ${BUDGET_CAPS.SINGLE_SKILL_MAX_BYTES} B)`);
+    }
+    agentFiles.push({ ...info, overBudget });
   }
 
   const skills = [];
@@ -87,9 +150,10 @@ export function measureStaticBudget(root = ROOT) {
       if (!existsSync(skillFile)) continue;
       const content = readFileSync(skillFile, "utf8");
       const bytes = Buffer.byteLength(content, "utf8");
-      const userOnly = /disable-model-invocation:\s*true/.test(content);
+      const frontmatter = extractFrontmatter(content);
+      const userOnly = /^disable-model-invocation:\s*true\s*$/m.test(frontmatter);
       const hasCodexYaml = existsSync(path.join(skillsDir, name, "agents", "openai.yaml"));
-      const descMatch = content.match(/description:\s*(.+)/);
+      const descMatch = frontmatter.match(/^description:\s*(.+)$/m);
       const descTokens = descMatch ? estimateTokens(descMatch[1]) : 20;
       if (!userOnly) idleSkillTokens += descTokens;
       const overBudget = bytes > BUDGET_CAPS.SINGLE_SKILL_MAX_BYTES;
@@ -106,7 +170,17 @@ export function measureStaticBudget(root = ROOT) {
     );
   }
 
-  return { staticFiles, staticTokens, sessionFile, skills, idleSkillTokens, failures, violations: failures.length };
+  return {
+    staticFiles,
+    staticTokens,
+    sessionFile,
+    decisionsFile,
+    agentFiles,
+    skills,
+    idleSkillTokens,
+    failures,
+    violations: failures.length,
+  };
 }
 
 function auditStaticBudget(root = ROOT) {
@@ -114,35 +188,148 @@ function auditStaticBudget(root = ROOT) {
   console.log("=== 1. Static Context Budget Audit (HarnessTax & Antigravity Limits) ===");
   for (const f of report.staticFiles) {
     const status = f.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES ? "❌ OVER 24KB CAP" : "✓";
-    console.log(`  ${status} ${f.rel.padEnd(26)} ${String(f.lines).padStart(4)} lines | ${String(f.bytes).padStart(6)} B | ~${String(f.tokens).padStart(4)} tokens`);
+    console.log(
+      `  ${status} ${f.rel.padEnd(28)} ${String(f.lines).padStart(4)} lines | ${String(f.bytes).padStart(6)} B | ~${String(f.tokens).padStart(4)} tokens`
+    );
   }
   const budgetMark = report.staticTokens <= BUDGET_CAPS.STATIC_RULES_MAX_TOKENS ? "✓" : "❌";
-  console.log(`  ${budgetMark} Static Always-On Rules Total: ~${report.staticTokens} tokens (Hard cap: ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS}; AGY cap: 20,000)`);
+  console.log(
+    `  ${budgetMark} Static Always-On Rules Total: ~${report.staticTokens} tokens (Hard cap: ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS}; AGY cap: 20,000)`
+  );
   if (report.sessionFile) {
     const sf = report.sessionFile;
-    console.log(`  • docs/SESSION.md (dynamic)   ${String(sf.lines).padStart(4)} lines | ${String(sf.bytes).padStart(6)} B | ~${String(sf.tokens).padStart(4)} tokens (4,000-char handoff cap)\n`);
-  } else {
-    console.log();
+    const mark = sf.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES ? "❌" : "•";
+    console.log(
+      `  ${mark} docs/SESSION.md (dynamic)   ${String(sf.lines).padStart(4)} lines | ${String(sf.bytes).padStart(6)} B | ~${String(sf.tokens).padStart(4)} tokens (4,000-char handoff cap)`
+    );
   }
+  if (report.decisionsFile) {
+    const df = report.decisionsFile;
+    const mark = df.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES ? "❌" : "✓";
+    console.log(
+      `  ${mark} docs/DECISIONS.md (log)       ${String(df.lines).padStart(4)} lines | ${String(df.bytes).padStart(6)} B | ~${String(df.tokens).padStart(4)} tokens (cap: 24,000 B)`
+    );
+  }
+  for (const af of report.agentFiles) {
+    console.log(
+      `  ${af.overBudget ? "❌" : "✓"} ${af.rel.padEnd(28)} ${String(af.lines).padStart(4)} lines | ${String(af.bytes).padStart(6)} B | ~${String(af.tokens).padStart(4)} tokens (critic/agent cap: ${BUDGET_CAPS.SINGLE_SKILL_MAX_BYTES} B)`
+    );
+  }
+  console.log();
 
   console.log("=== 2. Skills Progressive Disclosure Audit (.agents/skills/*) ===");
   for (const s of report.skills) {
     const modeTag = s.userOnly ? "[user-invoked: 0 idle tok]" : `[model-invoked: ~${s.descTokens} tok]`;
     const codexTag = s.hasCodexYaml ? "codex:✓" : "codex:missing";
-    console.log(`  ${s.overBudget ? "❌" : "✓"} ${s.name.padEnd(22)} ${String(s.bytes).padStart(5)} B | ${modeTag.padEnd(28)} | ${codexTag}`);
+    console.log(
+      `  ${s.overBudget ? "❌" : "✓"} ${s.name.padEnd(22)} ${String(s.bytes).padStart(5)} B | ${modeTag.padEnd(28)} | ${codexTag}`
+    );
   }
   const idleMark = report.idleSkillTokens <= BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS ? "✓" : "❌";
-  console.log(`  ${idleMark} Idle Skill Catalog Footprint: ~${report.idleSkillTokens} tokens (Hard cap: ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS})\n`);
+  console.log(
+    `  ${idleMark} Idle Skill Catalog Footprint: ~${report.idleSkillTokens} tokens (Hard cap: ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS})\n`
+  );
   return report.violations;
 }
 
-function findLatestTranscript() {
+const unquotePath = (raw) => String(raw ?? "").trim().replace(/^["']|["']$/g, "");
+
+function toWorkspaceRel(rawTarget, root) {
+  const norm = unquotePath(rawTarget).replace(/\\/g, "/");
+  if (!norm) return "";
+  const absRoot = path.resolve(root);
+  const abs = path.resolve(absRoot, norm);
+  const rel = path.relative(absRoot, abs).split(path.sep).join("/");
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel) && !path.posix.isAbsolute(rel)) return rel;
+  return norm;
+}
+
+function pathMatchesRoot(candidatePath, resolvedRoot) {
+  const cleaned = unquotePath(candidatePath);
+  if (!cleaned) return false;
+  const resolvedCand = path.resolve(cleaned);
+  if (resolvedCand === resolvedRoot) return true;
+  const sep = path.sep;
+  return resolvedCand.startsWith(resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`);
+}
+
+function transcriptMatchesWorkspace(filePath, resolvedRoot) {
+  let lines;
+  try {
+    lines = readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean);
+  } catch {
+    return false;
+  }
+  let sawExplicitWorkspaceField = false;
+  let explicitMatch = false;
+  let implicitMatch = false;
+
+  for (const line of lines) {
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof step.cwd === "string" && step.cwd.trim()) {
+      sawExplicitWorkspaceField = true;
+      if (pathMatchesRoot(step.cwd, resolvedRoot)) explicitMatch = true;
+    }
+    if (Array.isArray(step.workspacePaths) && step.workspacePaths.length > 0) {
+      sawExplicitWorkspaceField = true;
+      if (step.workspacePaths.some((w) => pathMatchesRoot(w, resolvedRoot))) explicitMatch = true;
+    }
+    if (explicitMatch) return true;
+
+    const calls = step.tool_calls || step.message?.content?.filter?.((c) => c.type === "tool_use") || [];
+    for (const c of calls) {
+      const args = c.arguments || c.input || c.args || {};
+      for (const k of ["Path", "file_path", "TargetFile", "path", "SearchPath", "DirectoryPath", "TargetDirectory"]) {
+        const cleaned = unquotePath(args[k]);
+        if (cleaned && path.isAbsolute(cleaned) && pathMatchesRoot(cleaned, resolvedRoot)) {
+          implicitMatch = true;
+        }
+      }
+    }
+    if (!implicitMatch && typeof step.content === "string" && step.content.includes("Active Workspaces:")) {
+      const escaped = resolvedRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?<![A-Za-z0-9_/-])${escaped}(?![A-Za-z0-9_.-])`).test(step.content)) {
+        implicitMatch = true;
+      }
+    }
+  }
+  return sawExplicitWorkspaceField ? explicitMatch : implicitMatch;
+}
+
+function findAuditLogs(root) {
+  const harnessHome = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
+  const auditDir = path.join(harnessHome, "audit", keyOf(path.resolve(root)));
+  if (!existsSync(auditDir)) return null;
+  try {
+    const files = readdirSync(auditDir)
+      .filter((f) => f.endsWith(".jsonl"))
+      .map((f) => {
+        const p = path.join(auditDir, f);
+        return { path: p, mtime: statSync(p).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    return files.length > 0 ? { auditDir, files } : null;
+  } catch {
+    return null;
+  }
+}
+
+function findLatestTranscript(root) {
+  const resolvedRoot = path.resolve(root);
   const candidates = [];
   const agyBrain = path.join(os.homedir(), ".gemini", "antigravity", "brain");
   if (existsSync(agyBrain)) {
     for (const conv of readdirSync(agyBrain)) {
-      const p = path.join(agyBrain, conv, ".system_generated", "logs", "transcript.jsonl");
-      if (existsSync(p)) {
+      const logsDir = path.join(agyBrain, conv, ".system_generated", "logs");
+      const full = path.join(logsDir, "transcript_full.jsonl");
+      const compact = path.join(logsDir, "transcript.jsonl");
+      const p = existsSync(full) ? full : existsSync(compact) ? compact : null;
+      if (p) {
         try {
           candidates.push({ shell: "antigravity", path: p, mtime: statSync(p).mtimeMs });
         } catch {}
@@ -164,39 +351,150 @@ function findLatestTranscript() {
     }
   }
   candidates.sort((a, b) => b.mtime - a.mtime);
-  return candidates[0] || null;
+  return candidates.find((c) => transcriptMatchesWorkspace(c.path, resolvedRoot)) || null;
 }
 
-function mineTrajectory() {
-  console.log("=== 3. Empirical Trajectory Miner (SelfSearch / OO-Harness) ===");
-  const latest = findLatestTranscript();
-  if (!latest) {
-    console.log("  No live session transcript found on this machine yet.");
-    return;
+export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
+  const log = (msg) => {
+    if (!quiet) console.log(msg);
+  };
+  log("=== 3. Empirical Trajectory Miner (SelfSearch / OO-Harness) ===");
+
+  const auditInfo = findAuditLogs(root);
+  if (auditInfo) {
+    let events = 0;
+    let denials = 0;
+    let agyDenials = 0;
+    let sandboxWraps = 0;
+    let warnings = 0;
+    const editedFiles = new Map();
+
+    for (const fileInfo of auditInfo.files) {
+      const lines = readFileSync(fileInfo.path, "utf8").split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        events++;
+        const decision = String(ev.decision || "").toLowerCase();
+        const shell = String(ev.shell || "").toLowerCase();
+        const hook = String(ev.hook || "").toLowerCase();
+        const tool = String(ev.tool || "");
+        if (decision === "deny") {
+          denials++;
+          if (shell === "antigravity" || shell === "agy") agyDenials++;
+        } else if (decision === "sandbox") {
+          sandboxWraps++;
+        } else if (decision === "warn") {
+          warnings++;
+        }
+
+        const isGuard = hook.startsWith("guard-");
+        if (ev.targetRel && (hook === "after-docs" || (!isGuard && EDIT_TOOL_RE.test(tool) && decision !== "deny"))) {
+          const rel = toWorkspaceRel(ev.targetRel, root);
+          const sessionKey = `${ev.session || path.basename(fileInfo.path)}::${rel}`;
+          editedFiles.set(sessionKey, {
+            rel,
+            count: (editedFiles.get(sessionKey)?.count || 0) + 1,
+          });
+        }
+      }
+    }
+
+    const hotspotsMap = new Map();
+    for (const { rel, count } of editedFiles.values()) {
+      if (count >= 4 && count > (hotspotsMap.get(rel) || 0)) hotspotsMap.set(rel, count);
+    }
+    const churnHotspots = [...hotspotsMap.entries()].sort((a, b) => b[1] - a[1]);
+
+    log(`  Audit logs (${auditInfo.files.length} session file(s)): ${auditInfo.auditDir}`);
+    log(
+      `  Events: ${events} | Hook denials: ${denials} (agy-adapter: ${agyDenials}) | Sandbox wraps: ${sandboxWraps} | Warnings: ${warnings}`
+    );
+    if (churnHotspots.length > 0) {
+      log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
+    } else {
+      log("  Edit-churn hotspots (>=4 edits): none (clean trajectory)");
+    }
+    log(
+      "  OO-Harness Prescription Rule: If a failure occurred, distil a <=180-char landmine in AGENTS.md or a critic check in docs/CODING-STANDARDS.md."
+    );
+    return {
+      source: "audit",
+      auditDir: auditInfo.auditDir,
+      files: auditInfo.files.length,
+      events,
+      denials,
+      agyDenials,
+      sandboxWraps,
+      warnings,
+      churnHotspots,
+    };
   }
-  console.log(`  Latest transcript (${latest.shell}): ${latest.path}`);
+
+  const latest = findLatestTranscript(root);
+  if (!latest) {
+    log(`  No workspace-matched audit log or transcript found for ${path.resolve(root)}.`);
+    return {
+      source: "none",
+      events: 0,
+      denials: 0,
+      agyDenials: 0,
+      sandboxWraps: 0,
+      warnings: 0,
+      churnHotspots: [],
+    };
+  }
+
+  log(`  Latest workspace transcript (${latest.shell}): ${latest.path}`);
   const lines = readFileSync(latest.path, "utf8").split(/\r?\n/).filter(Boolean);
   let toolCalls = 0;
-  let refusals = 0;
+  let denials = 0;
+  let agyDenials = 0;
+  let sandboxWraps = 0;
   const editedFiles = new Map();
+  const seenCallIds = new Set();
 
   for (const line of lines) {
     try {
       const step = JSON.parse(line);
       const calls = step.tool_calls || step.message?.content?.filter?.((c) => c.type === "tool_use") || [];
       for (const c of calls) {
+        if (c.id && seenCallIds.has(c.id)) continue;
+        if (c.id) seenCallIds.add(c.id);
         toolCalls++;
         const name = c.name || c.tool_name || "";
-        const args = c.arguments || c.input || {};
-        if (/write_file|edit_file|Write|Edit|replace_file_content/.test(name)) {
-          const target = args.Path || args.file_path || args.TargetFile || "";
+        const args = c.arguments || c.input || c.args || {};
+        if (EDIT_TOOL_RE.test(name)) {
+          const target = unquotePath(args.Path || args.file_path || args.TargetFile || args.path || "");
           if (target) {
-            const base = path.basename(String(target));
-            editedFiles.set(base, (editedFiles.get(base) || 0) + 1);
+            const rel = toWorkspaceRel(target, root);
+            editedFiles.set(rel, (editedFiles.get(rel) || 0) + 1);
           }
         }
       }
-      if (/Refused by|Blocked:|permissionDecisionReason/i.test(line)) refusals++;
+      const contentStr = typeof step.content === "string" ? step.content : "";
+      const isReadOutput = /^Created At:[\s\S]*?\nShowing lines \d+-\d+ of \d+/m.test(contentStr);
+      const isHookDeniedErr =
+        step.status === "ERROR" && /tool call denied by pre-tool hook:/i.test(contentStr);
+      if (isHookDeniedErr) {
+        denials++;
+        agyDenials++;
+        if (/Sandboxed by harness|scripts\/sandbox-run\.mjs/i.test(contentStr)) sandboxWraps++;
+      } else if (!isReadOutput) {
+        if (/"updatedInput"\s*:|Sandboxed by harness/i.test(line)) sandboxWraps++;
+        if (/"decision"\s*:\s*"deny"/.test(line)) {
+          denials++;
+          agyDenials++;
+        } else if (
+          /"permissionDecision"\s*:\s*"deny"|Refused by the harness:|Refused: matches the deny rule/i.test(line)
+        ) {
+          denials++;
+        }
+      }
     } catch {}
   }
 
@@ -204,15 +502,29 @@ function mineTrajectory() {
     .filter(([, count]) => count >= 4)
     .sort((a, b) => b[1] - a[1]);
 
-  console.log(`  Steps: ${lines.length} | Tool calls: ${toolCalls} | Hook refusals caught: ${refusals}`);
+  log(
+    `  Steps: ${lines.length} | Tool calls: ${toolCalls} | Hook denials: ${denials} (agy-adapter: ${agyDenials}) | updatedInput/sandbox wraps: ${sandboxWraps}`
+  );
   if (churnHotspots.length > 0) {
-    console.log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
+    log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
   } else {
-    console.log("  Edit-churn hotspots (>=4 edits): none (clean trajectory)");
+    log("  Edit-churn hotspots (>=4 edits): none (clean trajectory)");
   }
-  console.log(
+  log(
     "  OO-Harness Prescription Rule: If a failure occurred, distil a <=180-char landmine in AGENTS.md or a critic check in docs/CODING-STANDARDS.md."
   );
+  return {
+    source: "transcript",
+    path: latest.path,
+    shell: latest.shell,
+    events: lines.length,
+    toolCalls,
+    denials,
+    agyDenials,
+    sandboxWraps,
+    warnings: 0,
+    churnHotspots,
+  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

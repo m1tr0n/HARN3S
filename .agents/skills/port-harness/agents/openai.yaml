@@ -1,5 +1,5 @@
 interface:
   display_name: "port-harness"
-  short_description: "Port or verify the universal OO-Harness v2.0 across Claude Code, Antigravity 2.0, Codex CLI, and Cursor."
+  short_description: "Port or verify the universal OO-Harness v3.7 across Claude Code, Antigravity 2.0, Codex CLI, and Cursor."
 policy:
   allow_implicit_invocation: false
