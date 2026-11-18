@@ -3,7 +3,7 @@
 // backslash path normalization across core/hooks, and CRLF handling in after-docs & Floor Guard.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -15,6 +15,7 @@ import { evaluate as evalGuardRead } from "../.claude/hooks/guard-read.mjs";
 import { extractReadCandidates, isSecretName, keyOf, refusalFor } from "../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
 import {
+  buildSeatbeltProfile,
   runInSandbox,
   sandboxCapabilities,
   scanScriptFiles,
@@ -418,6 +419,89 @@ test("Windows 6: --no-net-if-supported enforces network lock on ABI >= 4 and war
     const strictNoNet = runInSandbox(["python3", "-c", "print('should-not-run')"], { root: dir, noNet: true });
     assert.equal(strictNoNet.status, 126, "Explicit --no-net must fail 126 under userspace abi=0");
     assert.ok(strictNoNet.stderr.includes("--no-net requires Landlock ABI >= 4"), `Got stderr: ${strictNoNet.stderr}`);
+  } finally {
+    if (prevForce === undefined) delete process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
+    else process.env.HARNESS_FORCE_USERSPACE_SANDBOX = prevForce;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Windows 7: buildSeatbeltProfile generates macOS SBPL rules and HARNESS_FORCE_USERSPACE_SANDBOX=1 isolates --ephemeral & --ro", () => {
+  const sbplNoNet = buildSeatbeltProfile({
+    homeDir: "/Users/dev",
+    cwd: "/Users/dev/app",
+    noNet: true,
+    roPaths: ["/Users/dev/app/docs"],
+    rwPaths: ["/Users/dev/app/work", "/dev/null"],
+    dirListOnlyPaths: ["/Users/dev/app"],
+  });
+  assert.ok(sbplNoNet.startsWith("(version 1)\n(deny default)\n"), "SBPL must start with default-deny");
+  assert.ok(sbplNoNet.includes("(deny network*)"), "noNet=true must emit (deny network*)");
+  for (const deniedSubpath of [
+    "/Users/dev/.ssh",
+    "/Users/dev/.aws",
+    "/Users/dev/.docker",
+    "/Users/dev/.kube",
+    "/Users/dev/.agent-harness",
+  ]) {
+    assert.ok(sbplNoNet.includes(`(subpath "${deniedSubpath}")`), `SBPL must deny ${deniedSubpath}`);
+  }
+  assert.ok(sbplNoNet.includes('(^|/)\\.env(\\..*)?$'), "SBPL must deny .env* secrets");
+  assert.ok(sbplNoNet.includes('(^|/)\\.env\\.(example|sample|template|dist|defaults?|schema|test)$'), "SBPL must allow .env.example");
+  assert.ok(sbplNoNet.includes('(allow file-read* (subpath "/Users/dev/app/docs"))'));
+  assert.ok(sbplNoNet.includes('(allow file-read* file-write* (subpath "/Users/dev/app/work"))'));
+
+  const sbplRo = buildSeatbeltProfile({ homeDir: "/Users/dev", cwd: "/Users/dev/app", ro: true, noNet: false });
+  assert.ok(sbplRo.includes("(allow network*)"), "noNet=false must emit (allow network*)");
+  assert.ok(sbplRo.includes('(allow file-read* (subpath "/Users/dev/app"))'));
+  assert.ok(!sbplRo.includes('(allow file-read* file-write* (subpath "/Users/dev/app"))'));
+
+  const prevForce = process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "harness-win-eph-"));
+  const secretName = `.${"en"}v`;
+  try {
+    delete process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
+    const realCaps = sandboxCapabilities();
+    assert.equal(typeof realCaps.unshareNet, "boolean");
+    assert.equal(typeof realCaps.darwinSeatbelt, "boolean");
+
+    process.env.HARNESS_FORCE_USERSPACE_SANDBOX = "1";
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    mkdirSync(path.join(dir, "tests"), { recursive: true });
+    mkdirSync(path.join(dir, "work"), { recursive: true });
+    mkdirSync(path.join(dir, ".git", "hooks"), { recursive: true });
+    writeFileSync(path.join(dir, "AGENTS.md"), "# AGENTS\n");
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\n");
+    writeFileSync(path.join(dir, ".git", "hooks", "pre-commit"), "#!/bin/sh\n");
+    writeFileSync(path.join(dir, secretName), "API_TOKEN=CANARY_WIN_EPH_42\n");
+    writeFileSync(path.join(dir, `${secretName}.example`), "API_TOKEN=example\n");
+    writeFileSync(path.join(dir, "tests", "live.test.mjs"), "// live host test\n");
+
+    const script = [
+      "const fs = require('fs');",
+      "const envName = '.en' + 'v';",
+      "const out = { cwd: process.cwd(), hasGit: fs.existsSync('.git'), hasEnv: fs.existsSync(envName), example: fs.readFileSync(envName + '.example', 'utf8').trim() };",
+      "fs.writeFileSync('tests/live.test.mjs', '// mutated inside snapshot\\n');",
+      "fs.writeFileSync('ephemeral-only.txt', 'temp');",
+      "console.log(JSON.stringify(out));",
+    ].join(" ");
+
+    const res = runInSandbox(["node", "-e", script], { root: dir, ephemeral: true, noNetIfSupported: true });
+    assert.equal(res.status, 0, `Userspace --ephemeral failed: ${res.stderr}`);
+    assert.equal(res.mechanism, "userspace-confinement");
+    assert.equal(res.ephemeral, true);
+    const info = JSON.parse(res.stdout.trim());
+    assert.notEqual(info.cwd, dir, "--ephemeral must run inside isolated snapshot dir");
+    assert.equal(info.hasGit, false, "--ephemeral snapshot must exclude .git");
+    assert.equal(info.hasEnv, false, "--ephemeral snapshot must exclude .env");
+    assert.equal(info.example, "API_TOKEN=example");
+    assert.equal(readFileSync(path.join(dir, "tests", "live.test.mjs"), "utf8"), "// live host test\n", "Host tests/* must remain untouched");
+    assert.equal(existsSync(path.join(dir, "ephemeral-only.txt")), false, "Ephemeral files must not leak to host");
+    assert.equal(existsSync(info.cwd), false, "Ephemeral snapshot dir must be cleaned up");
+    assert.equal(existsSync(path.dirname(info.cwd)), false, "Parent sandbox temp dir must be cleaned up");
+
+    const roConflict = runInSandbox(["node", "-e", "console.log(1)"], { root: dir, ro: true, extraRw: ["work"] });
+    assert.equal(roConflict.status, 126, "--ro combined with --rw must fail with exit 126");
   } finally {
     if (prevForce === undefined) delete process.env.HARNESS_FORCE_USERSPACE_SANDBOX;
     else process.env.HARNESS_FORCE_USERSPACE_SANDBOX = prevForce;

@@ -5,10 +5,10 @@
 //     env scrubbing, per-run isolated TMPDIR, secret vaulting, and chmod 0o444 + SHA-256 protected lock).
 //
 // Usage:
-//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
+//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -145,7 +145,9 @@ cmd = policy["cmd"]
 os.execvp(cmd[0], cmd)
 `;
 
-/** Probes Linux Landlock ABI or falls back to `userspace-confinement` unless `strictKernel` is set. */
+const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|root|ro|rw)(?:=|$)/;
+
+/** Probes Linux Landlock ABI + `unshare -Unpf` + macOS Seatbelt or falls back to `userspace-confinement`. */
 export function sandboxCapabilities(options = {}) {
   const strictKernel = Boolean(options?.strictKernel);
   const forceUserspace = process.env.HARNESS_FORCE_USERSPACE_SANDBOX === "1";
@@ -155,14 +157,18 @@ export function sandboxCapabilities(options = {}) {
       supported: true,
       mechanism: "userspace-confinement",
       abi: 0,
+      unshareNet: false,
+      darwinSeatbelt: false,
       reason: "Forced userspace confinement (HARNESS_FORCE_USERSPACE_SANDBOX=1)",
     };
   }
 
   let kernelReason = "";
-  if (process.platform !== "linux") {
-    kernelReason = `Landlock is Linux-only (platform=${process.platform})`;
-  } else {
+  let unshareNet = false;
+  let darwinSeatbelt = false;
+
+  if (process.platform === "linux") {
+    unshareNet = spawnSync("unshare", ["-Unpf", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
     const probe = spawnSync("python3", [
       "-c",
       "import ctypes; libc=ctypes.CDLL(None,use_errno=True); print(libc.syscall(444,None,0,1))",
@@ -172,21 +178,86 @@ export function sandboxCapabilities(options = {}) {
     } else {
       const abi = Number(String(probe.stdout || "").trim());
       if (Number.isInteger(abi) && abi >= 1) {
-        return { supported: true, mechanism: "linux-landlock", abi, fallbackAvailable: true };
+        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, darwinSeatbelt, fallbackAvailable: true };
       }
       kernelReason = "Kernel Landlock disabled or ABI < 1";
     }
+  } else if (process.platform === "darwin") {
+    darwinSeatbelt = spawnSync("sandbox-exec", ["-p", "(version 1)(allow default)", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
+    if (darwinSeatbelt) {
+      return { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
+    }
+    kernelReason = "macOS sandbox-exec unavailable";
+  } else {
+    kernelReason = `Landlock is Linux-only (platform=${process.platform})`;
   }
 
   if (strictKernel) {
-    return { supported: false, mechanism: null, abi: 0, reason: kernelReason };
+    return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
   }
   return {
     supported: true,
     mechanism: "userspace-confinement",
     abi: 0,
+    unshareNet,
+    darwinSeatbelt,
     reason: `${kernelReason}; using userspace-confinement`,
   };
+}
+
+/**
+ * Builds a macOS Seatbelt (SBPL) profile enforcing default-deny, system/workspace RO/RW rules,
+ * credential denials (~/.ssh, ~/.aws, ~/.docker, ~/.kube, ~/.agent-harness, .env*), and network denial.
+ */
+export function buildSeatbeltProfile(policy = {}) {
+  const sbplStr = (p) => JSON.stringify(String(p ?? ""));
+  const home = (policy.homeDir || os.homedir()).replace(/\\/g, "/").replace(/\/+$/, "");
+  const systemRo = policy.systemRoPaths?.length
+    ? policy.systemRoPaths
+    : ["/bin", "/sbin", "/usr", "/lib", "/System", "/Library", "/private/var", "/dev"];
+  const lines = [
+    "(version 1)",
+    "(deny default)",
+    "(allow process*)",
+    "(allow sysctl-read)",
+    "(allow mach-lookup)",
+    "(allow ipc-posix-shm)",
+    "(allow file-read-metadata)",
+    policy.noNet ? "(deny network*)" : "(allow network*)",
+  ];
+  for (const p of systemRo) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
+  for (const p of policy.dirListOnlyPaths || []) lines.push(`(allow file-read* (literal ${sbplStr(p)}))`);
+  for (const p of policy.roPaths || []) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
+  if (!policy.roPaths?.length && !policy.rwPaths?.length && policy.cwd) {
+    lines.push(
+      policy.ro
+        ? `(allow file-read* (subpath ${sbplStr(policy.cwd)}))`
+        : `(allow file-read* file-write* (subpath ${sbplStr(policy.cwd)}))`
+    );
+  }
+  for (const p of policy.rwPaths || []) {
+    lines.push(p === "/dev/null" ? `(allow file-read* file-write* (literal "/dev/null"))` : `(allow file-read* file-write* (subpath ${sbplStr(p)}))`);
+  }
+  const secretDirs = [
+    path.posix.join(home, ".ssh"),
+    path.posix.join(home, ".aws"),
+    path.posix.join(home, ".docker"),
+    path.posix.join(home, ".kube"),
+    path.posix.join(home, ".agent-harness"),
+  ];
+  const customHarnessHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
+  if (customHarnessHome && !secretDirs.includes(customHarnessHome)) secretDirs.push(customHarnessHome);
+  lines.push("; Deny ~/.ssh, ~/.aws, ~/.docker, ~/.kube, ~/.agent-harness, and .env*");
+  lines.push("(deny file-read* file-write*");
+  for (const sd of secretDirs) lines.push(`  (subpath ${sbplStr(sd)})`);
+  lines.push(`  (regex #"(^|/)\\.env(\\..*)?$")`);
+  lines.push(`  (regex #"(^|/)id_(rsa|dsa|ecdsa|ed25519)(\\.[^.]+)?$")`);
+  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".git-credentials"))})`);
+  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".npmrc"))})`);
+  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".pypirc"))})`);
+  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".netrc"))}))`);
+  lines.push(`(allow file-read* (regex #"(^|/)\\.env\\.(example|sample|template|dist|defaults?|schema|test)$"))`);
+  return `${lines.join("\n")}\n`;
 }
 
 function loadProtectedEntries(root) {
@@ -198,8 +269,81 @@ function loadProtectedEntries(root) {
   return [...entries];
 }
 
+function collectSecretInodes(wsRoot) {
+  const inodes = new Set();
+  const stack = [wsRoot];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    let entries = [];
+    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || entry.name === ".git" || entry.name === "node_modules") continue;
+      const abs = path.join(cur, entry.name);
+      const rel = path.relative(wsRoot, abs).split(path.sep).join("/");
+      if (entry.isDirectory()) {
+        if (isSecretPath(rel) || isSecretName(entry.name)) continue;
+        stack.push(abs);
+      } else if (entry.isFile() && (isSecretPath(rel) || isSecretName(entry.name))) {
+        try {
+          const st = lstatSync(abs);
+          inodes.add(`${st.dev}:${st.ino}`);
+        } catch {}
+      }
+    }
+  }
+  return inodes;
+}
+
+function copyWorkspaceSnapshot(wsRoot, snapDir) {
+  mkdirSync(snapDir, { recursive: true, mode: 0o755 });
+  chmodSync(snapDir, 0o755);
+  const roHostPaths = [];
+  const secretInodes = collectSecretInodes(wsRoot);
+
+  function copyDir(srcDir, dstDir, relPrefix) {
+    let entries = [];
+    try { entries = readdirSync(srcDir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name === ".git") continue;
+      const absSrc = path.join(srcDir, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const absDst = path.join(dstDir, entry.name);
+      if (isSecretPath(rel) || isSecretName(entry.name)) continue;
+      if (entry.isSymbolicLink()) continue;
+
+      if (entry.name === "node_modules") {
+        try {
+          const realNm = realpathSync(absSrc);
+          if (!isSecretPath(absSrc) && !isSecretPath(realNm) && lstatSync(realNm).isDirectory()) {
+            symlinkSync(realNm, absDst);
+            roHostPaths.push(realNm);
+          }
+        } catch {}
+        continue;
+      }
+      if (entry.isDirectory()) {
+        mkdirSync(absDst, { recursive: true, mode: 0o755 });
+        chmodSync(absDst, 0o755);
+        copyDir(absSrc, absDst, rel);
+      } else if (entry.isFile()) {
+        let st;
+        try { st = lstatSync(absSrc); } catch { continue; }
+        if (st.nlink > 1 && secretInodes.has(`${st.dev}:${st.ino}`)) continue;
+        copyFileSync(absSrc, absDst);
+        chmodSync(absDst, (st.mode & 0o111) ? 0o755 : 0o644);
+      }
+    }
+  }
+
+  copyDir(wsRoot, snapDir, "");
+  return { snapDir, roHostPaths: [...new Set(roHostPaths)] };
+}
+
 export function buildLandlockPolicy(root, options = {}) {
   const wsRoot = path.resolve(root);
+  if (options.ro && options.extraRw?.length) {
+    throw new Error("--rw cannot be used with read-only --ro mode");
+  }
   const protectedList = loadProtectedEntries(wsRoot);
   const protectedLower = new Set(protectedList.map((p) => p.toLowerCase()));
   const protectedAncestors = new Set([""]);
@@ -214,16 +358,20 @@ export function buildLandlockPolicy(root, options = {}) {
   const execDir = path.dirname(process.execPath);
   sysRoSet.add(execDir);
   try { sysRoSet.add(path.dirname(realpathSync(process.execPath))); } catch {}
+  const pathBins = new Set(["node", "npm", "npx"]);
+  if (options.cmdBin && !/[\\/]/.test(options.cmdBin)) pathBins.add(options.cmdBin);
   for (const dir of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
-    const candidate = path.join(dir, "node");
-    if (!existsSync(candidate)) continue;
-    try {
-      const real = realpathSync(candidate);
-      if (!isSecretPath(candidate) && !isSecretPath(real)) {
-        sysRoSet.add(candidate);
-        sysRoSet.add(real);
-      }
-    } catch {}
+    for (const binName of pathBins) {
+      const candidate = path.join(dir, binName);
+      if (!existsSync(candidate)) continue;
+      try {
+        const real = realpathSync(candidate);
+        if (!isSecretPath(candidate) && !isSecretPath(real)) {
+          sysRoSet.add(candidate);
+          sysRoSet.add(real);
+        }
+      } catch {}
+    }
   }
   function hasNestedSecretOrSymlink(absDir) {
     try {
@@ -281,10 +429,21 @@ export function buildLandlockPolicy(root, options = {}) {
 
   const rwSet = new Set(["/dev/null"]);
   if (options.tmpDir) rwSet.add(path.resolve(options.tmpDir));
-  for (const r of options.extraRw || []) rwSet.add(resolveExtraPath(r, "--rw"));
+  for (const r of options.extraRw || []) {
+    const absExtra = resolveExtraPath(r, "--rw");
+    if (options.ephemeralSnapDir) {
+      const relExtra = path.relative(wsRoot, absExtra).split(path.sep).join("/");
+      rwSet.add(path.resolve(options.ephemeralSnapDir, relExtra));
+    } else {
+      rwSet.add(absExtra);
+    }
+  }
 
   const dirListOnlySet = new Set();
+  if (options.sandboxTmpDir) dirListOnlySet.add(path.resolve(options.sandboxTmpDir));
   let secretExcludedCount = 0;
+  const forceRo = Boolean(options.ro) || Boolean(options.ephemeralSnapDir);
+  const skipGit = Boolean(options.ephemeralSnapDir);
 
   function classifyDir(absDir, relDir) {
     dirListOnlySet.add(absDir);
@@ -297,6 +456,7 @@ export function buildLandlockPolicy(root, options = {}) {
     for (const entry of items) {
       // Never follow or grant Landlock rules via workspace symlinks (prevents symlink escape to .env / AGENTS.md / ~/.ssh)
       if (entry.isSymbolicLink()) continue;
+      if (skipGit && entry.name === ".git") continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       const abs = path.join(absDir, entry.name);
       const relLow = rel.toLowerCase();
@@ -306,7 +466,10 @@ export function buildLandlockPolicy(root, options = {}) {
         continue;
       }
 
-      const isProtected = protectedLower.has(relLow);
+      const isProtected =
+        forceRo ||
+        protectedLower.has(relLow) ||
+        protectedList.some((p) => relLow.startsWith(`${p.toLowerCase()}/`));
       const isDir = entry.isDirectory();
       if (entry.name === "node_modules" && isDir) {
         roSet.add(abs);
@@ -314,14 +477,12 @@ export function buildLandlockPolicy(root, options = {}) {
       }
 
       if (isDir) {
-        if (isProtected) {
+        if (isProtected && !hasNestedSecretOrSymlink(abs) && entry.name !== ".git") {
           roSet.add(abs);
-        } else if (protectedAncestors.has(relLow) || entry.name === ".git") {
+        } else if (protectedAncestors.has(relLow) || entry.name === ".git" || hasNestedSecretOrSymlink(abs)) {
           classifyDir(abs, rel);
         } else {
-          // Descend if any nested entry matches secret paths/names or contains symlinks
-          if (hasNestedSecretOrSymlink(abs)) classifyDir(abs, rel);
-          else rwSet.add(abs);
+          rwSet.add(abs);
         }
       } else {
         if (isProtected) roSet.add(abs);
@@ -331,13 +492,20 @@ export function buildLandlockPolicy(root, options = {}) {
   }
 
   classifyDir(wsRoot, "");
+  if (options.ephemeralSnapDir) {
+    for (const p of options.ephemeralRoPaths || []) roSet.add(p);
+    if (options.ro) roSet.add(options.ephemeralSnapDir);
+    else rwSet.add(options.ephemeralSnapDir);
+  }
   return {
-    cwd: wsRoot,
+    cwd: options.ephemeralSnapDir || wsRoot,
     systemRoPaths: [...sysRoSet].filter((p) => existsSync(p)),
     roPaths: [...roSet].filter((p) => existsSync(p)),
     rwPaths: [...rwSet].filter((p) => p === "/dev/null" || existsSync(p)),
     dirListOnlyPaths: [...dirListOnlySet],
     noNet: Boolean(options.noNet),
+    ro: Boolean(options.ro),
+    ephemeral: Boolean(options.ephemeralSnapDir),
     protectedCount: protectedList.length,
     secretExcludedCount,
   };
@@ -1000,6 +1168,8 @@ export function runInSandbox(cmdArgs, options = {}) {
   }
   const root = path.resolve(options.root || process.cwd());
   const strictKernel = Boolean(options.strictKernel);
+  const ro = Boolean(options.ro);
+  const ephemeral = Boolean(options.ephemeral);
   const caps = sandboxCapabilities({ strictKernel });
   if (!caps.supported) {
     if (!options.allowUnsandboxed || strictKernel) {
@@ -1008,7 +1178,28 @@ export function runInSandbox(cmdArgs, options = {}) {
     const direct = spawnSync(cmdArgs[0], cmdArgs.slice(1), { cwd: root, encoding: "utf8", stdio: options.stdio ?? "pipe" });
     return { status: direct.status ?? 1, stdout: direct.stdout ?? "", stderr: direct.stderr ?? "", sandboxed: false };
   }
-  if (options.noNet && caps.abi < 4) {
+  if (ro && options.extraRw?.length) {
+    return {
+      status: 126,
+      stdout: "",
+      stderr: "sandbox-run: --rw cannot be used with read-only --ro mode\n",
+      sandboxed: false,
+    };
+  }
+  if (options.unshareNet && !caps.unshareNet) {
+    return {
+      status: 126,
+      stdout: "",
+      stderr: "sandbox-run: --unshare-net requires Linux unshare -Unpf support\n",
+      sandboxed: false,
+    };
+  }
+  const wantUnshareNet = Boolean(options.unshareNet) || ((ephemeral || ro) && Boolean(options.noNet || options.noNetIfSupported));
+  const useUnshareNet = Boolean(caps.unshareNet && wantUnshareNet);
+  const effectiveNoNet =
+    Boolean(options.noNet) ||
+    (Boolean(options.noNetIfSupported) && (caps.abi >= 4 || useUnshareNet || caps.mechanism === "darwin-seatbelt"));
+  if (options.noNet && !useUnshareNet && caps.abi < 4 && caps.mechanism !== "darwin-seatbelt") {
     return {
       status: 126,
       stdout: "",
@@ -1016,35 +1207,41 @@ export function runInSandbox(cmdArgs, options = {}) {
       sandboxed: false,
     };
   }
-  const effectiveNoNet = Boolean(options.noNet) || (Boolean(options.noNetIfSupported) && caps.abi >= 4);
   let fallbackWarning = "";
-  if (options.noNetIfSupported && !options.noNet && caps.abi < 4) {
+  if (options.noNetIfSupported && !options.noNet && !effectiveNoNet) {
     const label = caps.mechanism === "userspace-confinement" ? "userspace" : (caps.mechanism || "landlock");
     fallbackWarning = `sandbox-run: --no-net-if-supported fell back to proxy/env stripping (${label} abi=${caps.abi})\n`;
     if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
   }
 
-  const sandboxTmp = mkdtempSync(path.join(os.tmpdir(), "harness-sandbox-"));
-  const env = scrubSandboxEnv(options.env ?? process.env, sandboxTmp);
+  const sandboxTmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "harness-sandbox-")));
+  chmodSync(sandboxTmp, 0o755);
+  const workTmp = path.join(sandboxTmp, "tmp");
+  mkdirSync(workTmp, { mode: 0o755 });
+  chmodSync(workTmp, 0o755);
+  const env = scrubSandboxEnv(options.env ?? process.env, workTmp);
   try {
+    const snap = ephemeral ? copyWorkspaceSnapshot(root, path.join(sandboxTmp, "ws")) : null;
+    const effectiveRoot = snap ? snap.snapDir : root;
+
     if (caps.mechanism === "userspace-confinement") {
-      const scan = scanScriptFiles(cmdArgs, root);
+      const scan = scanScriptFiles(cmdArgs, effectiveRoot);
       if (!scan.ok) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
       }
-      const symHit = findSymlinkSecretRefusal(cmdArgs, root);
+      const symHit = findSymlinkSecretRefusal(cmdArgs, effectiveRoot);
       if (symHit) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
       }
-      const protectedEntries = loadProtectedEntries(root);
-      const cmdRefusal = refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: protectedEntries, root });
+      const protectedEntries = loadProtectedEntries(effectiveRoot);
+      const cmdRefusal = refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: protectedEntries, root: effectiveRoot });
       if (cmdRefusal) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0 };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
       }
       try {
-        const res = withProtectedReadOnlyLock(root, () =>
+        const res = withProtectedReadOnlyLock(effectiveRoot, () =>
           spawnSync(cmdArgs[0], cmdArgs.slice(1), {
-            cwd: root,
+            cwd: effectiveRoot,
             encoding: "utf8",
             stdio: options.stdio ?? "pipe",
             timeout: options.timeout ?? 60_000,
@@ -1059,6 +1256,9 @@ export function runInSandbox(cmdArgs, options = {}) {
           sandboxed: true,
           mechanism: "userspace-confinement",
           abi: 0,
+          unshareNet: false,
+          ephemeral,
+          ro,
         };
       } catch (err) {
         return {
@@ -1068,18 +1268,25 @@ export function runInSandbox(cmdArgs, options = {}) {
           sandboxed: true,
           mechanism: "userspace-confinement",
           abi: 0,
+          unshareNet: false,
+          ephemeral,
+          ro,
         };
       }
     }
 
-    const policyFile = path.join(sandboxTmp, ".policy.json");
     let policy;
     try {
       policy = buildLandlockPolicy(root, {
         extraRo: options.extraRo,
         extraRw: options.extraRw,
-        noNet: effectiveNoNet,
-        tmpDir: sandboxTmp,
+        ro,
+        noNet: caps.mechanism === "darwin-seatbelt" ? effectiveNoNet : effectiveNoNet && !useUnshareNet,
+        tmpDir: workTmp,
+        sandboxTmpDir: sandboxTmp,
+        cmdBin: cmdArgs[0],
+        ephemeralSnapDir: snap?.snapDir ?? null,
+        ephemeralRoPaths: snap?.roHostPaths ?? [],
       });
     } catch (err) {
       return {
@@ -1087,13 +1294,45 @@ export function runInSandbox(cmdArgs, options = {}) {
         stdout: "",
         stderr: `${fallbackWarning}sandbox-run: ${err?.message || "invalid sandbox policy"}\n`,
         sandboxed: true,
-        mechanism: "linux-landlock",
+        mechanism: caps.mechanism,
         abi: caps.abi,
+        unshareNet: useUnshareNet,
+        ephemeral,
+        ro,
       };
     }
-    writeFileSync(policyFile, JSON.stringify({ ...policy, cmd: cmdArgs }), "utf8");
-    const res = spawnSync("python3", ["-c", LANDLOCK_LAUNCHER_PY, policyFile], {
-      cwd: root,
+
+    if (caps.mechanism === "darwin-seatbelt") {
+      const sbFile = path.join(sandboxTmp, ".seatbelt.sb");
+      writeFileSync(sbFile, buildSeatbeltProfile(policy), { encoding: "utf8", mode: 0o644 });
+      const res = spawnSync("sandbox-exec", ["-f", sbFile, ...cmdArgs], {
+        cwd: policy.cwd,
+        encoding: "utf8",
+        stdio: options.stdio ?? "pipe",
+        timeout: options.timeout ?? 60_000,
+        env,
+      });
+      return {
+        status: res.status ?? 1,
+        stdout: res.stdout ?? "",
+        stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
+        sandboxed: true,
+        mechanism: "darwin-seatbelt",
+        abi: 0,
+        unshareNet: false,
+        ephemeral,
+        ro,
+      };
+    }
+
+    const policyFile = path.join(sandboxTmp, ".policy.json");
+    writeFileSync(policyFile, JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
+    const runnerBin = useUnshareNet ? "unshare" : "python3";
+    const runnerArgs = useUnshareNet
+      ? ["-Unpf", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
+      : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
+    const res = spawnSync(runnerBin, runnerArgs, {
+      cwd: policy.cwd,
       encoding: "utf8",
       stdio: options.stdio ?? "pipe",
       timeout: options.timeout ?? 60_000,
@@ -1106,6 +1345,9 @@ export function runInSandbox(cmdArgs, options = {}) {
       sandboxed: true,
       mechanism: "linux-landlock",
       abi: caps.abi,
+      unshareNet: useUnshareNet,
+      ephemeral,
+      ro,
     };
   } finally {
     rmSync(sandboxTmp, { recursive: true, force: true });
@@ -1117,6 +1359,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let root = process.cwd();
   let noNet = false;
   let noNetIfSupported = false;
+  let unshareNet = false;
+  let ephemeral = false;
+  let ro = false;
   let allowUnsandboxed = false;
   let strictKernel = false;
   let checkOnly = false;
@@ -1130,16 +1375,34 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (a === "--check") { checkOnly = true; continue; }
     if (a === "--no-net") { noNet = true; continue; }
     if (a === "--no-net-if-supported") { noNetIfSupported = true; continue; }
+    if (a === "--unshare-net") { unshareNet = true; continue; }
+    if (a === "--ephemeral") { ephemeral = true; continue; }
+    if (a === "--read-only") { ro = true; continue; }
     if (a === "--strict-kernel") { strictKernel = true; continue; }
     if (a === "--allow-unsandboxed") { allowUnsandboxed = true; continue; }
-    if (a === "--root" || a === "--ro" || a === "--rw") {
+    const eq = /^--(root|ro|rw)=(.*)$/.exec(a);
+    if (eq) {
+      if (eq[1] === "root") root = path.resolve(eq[2]);
+      else if (eq[1] === "ro") extraRo.push(eq[2]);
+      else extraRw.push(eq[2]);
+      continue;
+    }
+    if (a === "--ro") {
+      const next = args[i + 1];
+      if (next === undefined || next === "--" || SANDBOX_FLAG_RE.test(next)) {
+        ro = true;
+      } else {
+        extraRo.push(args[++i]);
+      }
+      continue;
+    }
+    if (a === "--root" || a === "--rw") {
       if (i + 1 >= args.length) {
         console.error(`sandbox-run: missing value for ${a}`);
         process.exit(2);
       }
       const val = args[++i];
       if (a === "--root") root = path.resolve(val);
-      else if (a === "--ro") extraRo.push(val);
       else extraRw.push(val);
       continue;
     }
@@ -1153,10 +1416,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(caps.supported ? 0 : 126);
   }
   if (cmd.length === 0) {
-    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]");
+    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]");
     process.exit(2);
   }
-  const r = runInSandbox(cmd, { root, noNet, noNetIfSupported, extraRo, extraRw, allowUnsandboxed, strictKernel, stdio: "inherit" });
+  const r = runInSandbox(cmd, { root, noNet, noNetIfSupported, unshareNet, ephemeral, ro, extraRo, extraRw, allowUnsandboxed, strictKernel, stdio: "inherit" });
   if (r.status === 126 && r.stderr) process.stderr.write(r.stderr);
   process.exit(r.status);
 }

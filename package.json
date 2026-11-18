@@ -13,7 +13,8 @@
     "skills:link": "node scripts/link-agent-skills.mjs",
     "harness:global": "node scripts/install-global-harness.mjs",
     "bench:ab": "node scripts/ab-benchmark.mjs",
-    "sandbox": "node scripts/sandbox-run.mjs"
+    "sandbox": "node scripts/sandbox-run.mjs",
+    "critic:gate": "node harness/global/critic-gate.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

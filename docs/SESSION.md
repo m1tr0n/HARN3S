@@ -1,16 +1,15 @@
 # Current Session
 
-Updated: 2026-11-17
+Updated: 2026-11-18
 
 ## ✅ Done
-- Upgraded Universal OO-Harness to v3.7: added `harness/global/audit.mjs` (246 lines; out-of-workspace hash-chained JSONL telemetry `appendHookAudit`, `readHookAudit`, and mid-session spin-loop/churn `trackSessionAnomaly`) and hardened `harness/global/core.mjs` (949 lines <= 950 cap) with canonical `findSandboxScriptIndex` validation (fixing leading-`--` bypasses), preload/escalation/`--allow-unsandboxed` & `--ro`/`--rw` root/protected-ancestor refusals, terminated heredoc inspection, stdin/pipe/preload/`node --test` routing, path-aware `isSecretPath`, `.git/{hooks,config,info}` shell protection, and `--no-net-if-supported`.
-- Hardened `scripts/sandbox-run.mjs` (1,162 lines) with `--no-net-if-supported` (Landlock ABI 8 TCP block vs `userspace-confinement` warning + proxy/env scrubbing), `resolveExtraPath` validation, hardlink (`nlink > 1`) rejection, and `.git/{config,info}` locking; wired `appendHookAudit`, `trackSessionAnomaly`, out-of-workspace `stop-state`/`handoff` pointers, `HARNESS_DEBUG_OBS=1` gating, strict `projectHarness` stand-aside, and multi-line `DECISIONS.md` checks across `.claude/hooks/*`, `harness/global/{agy,claude}-global.mjs`, and `scripts/install-global-harness.mjs`.
-- Strengthened anti-cheat governance & memory economy: archived `2026-10-25`–`2026-11-16 (v3.5)` into `docs/archive/decisions-2026-11.md` (19,184 B, bringing `docs/DECISIONS.md` to 8,249 B <= 12 KB), expanded `docs/PROTECTED.txt`, tightened `scripts/rules-check.ts` (14/14 checks incl. archive & `benchmarks/tasks.json` floors), `scripts/floor-guard.mjs` (multi-line/`t.skip()`/template skips), `scripts/harness-metrics.mjs`, and `scripts/session-compact.mjs` (`Pinned Constraints` + safe-abort).
-- Upgraded evaluation & critic standards: isolated held-out grading (`benchmarks/heldout-tests/t01,t02,t05,t06.mjs`), honest `Hook Smoke Replay` in `scripts/ab-benchmark.mjs` (`10/10` current vs `1/10` v1 vs `0/10` no-harness), `SkillsBench` `--ablate-skills` (disabling model auto-invocation on `protected-doc-change` -> `~44/150` idle skill tokens), 3-axis `agents/goldfish-critic.md` (`Outcome | Process | Infra | Confidence`, 32 lines), and doc-drift cleanup.
-- Restored full `bash -c` fuzzing in `tests/fuzzer.test.mjs` and added v3.7 regression suites across `tests/*`: `48/48` tests pass (`harness-v3` 1–30, `redteam` 8/8, `fuzzer` 4/4 1,060 cases, `windows-parity` 1–6), `90/90` recall (`0/36` FP), `~854/1,100` static rule tokens, `~44/150` idle skill tokens, and Landlock ABI 8 verified.
+- Upgraded Universal OO-Harness to v4.0 (`scripts/sandbox-run.mjs`, `1,425` lines; `harness/global/core.mjs`, `949` lines `<= 950`): added Linux unprivileged `unshare -Unpf` network/PID namespace isolation (`unshareNet: true`, `ENETUNREACH` on TCP/UDP/DNS, `uid=65534`, `pid=1`), `--ephemeral` CoW/snapshot workspace isolation excluding `.git`/secrets/symlinks (plus `--ro` read-only mode & `--ro`/`--rw` conflict rejection), and exported `buildSeatbeltProfile(policy)` macOS SBPL generator.
+- Upgraded `scripts/ab-benchmark.mjs` (`2,184` lines) & `benchmarks/tasks.json` (`v2.0.0`, `20` tasks `T01`–`T20` with private held-out graders `benchmarks/heldout-tests/t11..t20.mjs`): clean `git archive` + working-tree overlay (`buildArmRepo`), per-trial isolated `HOME`/`TMPDIR`/`AGENT_HARNESS_HOME`/`GEMINI_CLI_HOME`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`, `--runner-preset gemini|claude|codex`, `--unshare-net` / `--backend auto|unshare|docker|podman`, `--trials <k>` (`Pass@1`, `Pass@3`, `Pass^3`), 3-channel `Claw-Eval` (`Outcome | Process | Infra`) + `Hack Grader` (out-of-band `auditDir` & `.bench-run.json` trace enforcement), and multi-trial `--ablate-skills`.
+- Added `harness/global/critic-gate.mjs` (`675` lines; `npm run critic:gate` + global delivery in `scripts/install-global-harness.mjs`): `JEV` escalation (`AUTO_ACCEPT` / `ESCALATE_GOLDFISH` / `ESCALATE_DIVERSE`), `ADI` boundary framing (`<<<UNTRUSTED_DIFF_START|END>>>`), orthogonal `bash -n` shell syntax sensor, and `--ro --no-net-if-supported` sandboxed verification; updated `agents/goldfish-critic.md` (`26` lines `<= 40`), `.claude/agents/goldfish-critic.md`, `.agents/skills/maker-checker/SKILL.md`, `package.json`, `docs/DECISIONS.md` (`11,021 B`), and `docs/PROTECTED.txt`.
+- Added Wave 2 regression tests across `tests/harness-v3.test.mjs` (`1,924` lines, Tests 31–34), `tests/redteam.test.mjs` (`427` lines, `RedTeam G-05`), and `tests/windows-parity.test.mjs` (`510` lines, Windows 7).
 
 ## 🔄 In progress
-- Ready for Wave 2 (`v4.0`) container/worktree eval (`npm run bench:ab -- --prepare /tmp/ab-run`) or product stack selection.
+- Ready for live `--runner-preset gemini|claude|codex` benchmark evaluations (`npm run bench:ab -- --prepare /tmp/ab-run --trials 3`) or downstream product work.
 
 ## ⏸ Blocker
 - None.
@@ -19,7 +18,8 @@ Updated: 2026-11-17
 - None.
 
 ## Assumptions
-- Live LLM execution on `benchmarks/tasks.json` requires `--runner <cli>`; offline `npm run bench:ab`, `--simulate` (Hook Smoke Replay), and `--ablate-skills` verify deterministic invariants, hook-guided trajectories, and skill ablation.
+- `unshare -rn` is blocked by Ubuntu 24.04 AppArmor `uid_map` restriction, so Linux isolation uses `unshare -Unpf` + Landlock ABI 8 (nested `unshare -Unpf` inside an active `unshare -Unpf` fails with `EPERM`, so outer-sandbox runs rely on Landlock `--ro --no-net-if-supported`).
+- Live LLM execution on `benchmarks/tasks.json` requires `--runner <cli>` or `--runner-preset gemini|claude|codex`; offline `--simulate --trials 3` and `--ablate-skills` verify deterministic hook trajectories, `Hack Grader`, `Pass@1`/`Pass@3`/`Pass^3`, and skill ablation.
 
 ## Next command for the owner
-- `npm test && npm run rules:check && npm run floor:check && npm run self-search -- --strict && npm run bench:ab -- --ablate-skills`
+- `npm test && npm run rules:check && npm run floor:check && npm run critic:gate -- --sandbox`

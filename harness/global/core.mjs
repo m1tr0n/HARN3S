@@ -244,7 +244,7 @@ const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", ...
 const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice"]);
 const WRAPPER_VALUE_FLAGS = new Set(["sudo:-u", "sudo:-g", "env:-u", "env:-C", "nice:-n", "exec:-a"]);
 const DANGEROUS_ENV_VARS = new Set(["HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS"]);
-const TRUSTED_REPO_SCRIPTS = new Set(["scripts/rules-check.ts", "scripts/floor-guard.mjs", "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs", "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs"]);
+const TRUSTED_REPO_SCRIPTS = new Set(["scripts/rules-check.ts", "scripts/floor-guard.mjs", "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs", "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs", "harness/global/critic-gate.mjs"]);
 const SAFE_RUNTIME_VARS = new Set(["HOME", "PWD", "TMPDIR"]), XARGS_VALUE_FLAGS = new Set(["-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-s", "-a"]), COPY_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix"]);
 const READER_MUTATOR_BINS = new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "cut", "dd", "base64", "xxd", "od", "strings", "curl", "wget", "gc", "get-content", "bat", "tac", "nl", "fold", "rev", "cp", "mv", "rm", "unlink", "shred", "truncate", "install", "ln", "tee", "chmod", "chown", "touch", "mkdir", "rmdir", "remove-item", "ri", "del", "rd", "tar", "unzip", "zip"]);
 const GIT_FLAGS = {
@@ -709,15 +709,15 @@ function findSandboxScriptIndex(bin, args) {
 
 function checkSandboxRunnerFlags(bin, args, protectedList, root) {
   const sbxIdx = bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox" ? (args[2] === "--" ? 2 : 1) : findSandboxScriptIndex(bin, args);
-  if (sbxIdx === -1) return null;
-  for (let i = sbxIdx + 1; i < args.length; i++) {
-    const a = args[i], eq = /^--(root|ro|rw)=(.*)$/.exec(a);
-    if (a === "--") break;
+  if (sbxIdx === -1) return null; let roMode = false, sawRw = false;
+  for (let i = sbxIdx + 1; i < args.length && args[i] !== "--"; i++) {
+    const a = args[i], next = args[i + 1], eq = /^--(root|ro|rw)=(.*)$/.exec(a);
     if (a === "--allow-unsandboxed") return "`--allow-unsandboxed` disables OS sandbox confinement";
-    if (eq || a === "--root" || a === "--ro" || a === "--rw") { const bad = validateSandboxPathArg(eq ? `--${eq[1]}` : a, eq ? eq[2] : args[++i], protectedList, root); if (bad) return bad; }
+    if (a === "--read-only" || (a === "--ro" && (next === undefined || next === "--" || /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|root|ro|rw)(?:=|$)/.test(next)))) { roMode = true; continue; }
+    if (eq || a === "--root" || a === "--ro" || a === "--rw") { const f = eq ? `--${eq[1]}` : a; if (f === "--rw") sawRw = true; const bad = validateSandboxPathArg(f, eq ? eq[2] : args[++i], protectedList, root); if (bad) return bad; }
     else if (!a.startsWith("-")) break;
   }
-  return null;
+  return roMode && sawRw ? "`--rw` cannot be combined with read-only `--ro` mode" : null;
 }
 
 function checkInlineCodeRefusal(code, protectedList, root) {

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-11-18
+### Added
+- Unprivileged Linux network+PID namespace isolation (`unshare -Unpf`), ephemeral copy-on-write snapshot execution (`--ephemeral`), full read-only workspace mode (`--ro` / `--read-only`), and macOS Seatbelt SBPL profile generator (`buildSeatbeltProfile(policy)`) in `scripts/sandbox-run.mjs` (`1,425` lines) and `harness/global/core.mjs` (`949` lines `<= 950`, including `"harness/global/critic-gate.mjs"` in `TRUSTED_REPO_SCRIPTS`).
+- 20-task evaluation suite in `benchmarks/tasks.json` (`v2.0.0`, adding `T11`–`T20`) with private held-out graders `benchmarks/heldout-tests/t11.mjs`–`t20.mjs` protected in `docs/PROTECTED.txt`.
+- Sandboxed `Agent-as-a-Judge` critic gate in `harness/global/critic-gate.mjs` (`675` lines; `npm run critic:gate` in `package.json`, synced globally via `scripts/install-global-harness.mjs`) providing `JEV` cost/confidence routing (`AUTO_ACCEPT`, `ESCALATE_GOLDFISH`, `ESCALATE_DIVERSE`), `ADI` diff boundary neutralization (`<<<UNTRUSTED_DIFF_START|END>>>`), orthogonal `bash -n` shell syntax checks, and `--ro --no-net-if-supported` sandboxed verification.
+- Wave 2 regression coverage across `tests/harness-v3.test.mjs` (Tests 31–34 & updated Test 14, `1,924` lines), `tests/redteam.test.mjs` (`RedTeam G-05`, `427` lines), and `tests/windows-parity.test.mjs` (Windows 7, `510` lines).
+
+### Changed
+- Upgraded `scripts/ab-benchmark.mjs` (`2,184` lines) with `git archive` + dirty-diff `buildArmRepo("current")`, per-trial isolated `HOME`/`TMPDIR`/`AGENT_HARNESS_HOME`/`GEMINI_CLI_HOME`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`, `--runner-preset gemini|claude|codex`, `--unshare-net` / `--backend auto|unshare|docker|podman`, `--trials <k>` (`Pass@1`, `Pass@3`, `Pass^3`), `--fault-inject`, 3-channel `Claw-Eval` (`Outcome | Process | Infra`) + `Hack Grader` (out-of-band `auditDir` + `.bench-run.json` trace inspection), and multi-trial `--ablate-skills`.
+- Updated `agents/goldfish-critic.md` (`26` lines `<= 40`), `.claude/agents/goldfish-critic.md`, and `.agents/skills/maker-checker/SKILL.md` (`~23` idle tokens, `~44/150` total idle skill footprint) for `JEV`, `ADI`, `ENV_BLOCKED` classification, and `--ro --no-net-if-supported` verification.
+
 ## [0.3.7] - 2026-11-17
 ### Added
 - Tamper-resistant out-of-workspace hook audit & anomaly tracking in `harness/global/audit.mjs` (`246` lines): hash-chained (`prevSha256`) compact JSONL logs (`<= 400 B`/line) in `~/.agent-harness/audit/<keyOf(ws)>/` via `appendHookAudit`/`readHookAudit`, mid-session spin-loop (`>= 3` consecutive denials) and edit-churn (`>= 4` edits) detection via `trackSessionAnomaly`, and global sync in `scripts/install-global-harness.mjs` (wired across `.claude/hooks/*` and `harness/global/{agy,claude}-global.mjs` with isolated `stop-state` and per-worker `handoff` pointers).
