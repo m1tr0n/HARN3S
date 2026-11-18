@@ -353,7 +353,7 @@ function classifySandboxFailure(res) {
 export function runSandboxedVerification({
   root = process.cwd(),
   commands = null,
-  timeoutMs = 120_000,
+  timeoutMs = 360_000,
   unshareNet = false,
   env = {},
 } = {}) {
@@ -465,6 +465,7 @@ export function evaluateCriticGate({
   runSandbox = false,
   sandboxCommands = null,
   unshareNet = false,
+  timeoutMs = 360_000,
 } = {}) {
   const wsRoot = path.resolve(root);
   const autoCollect = diffText === undefined;
@@ -509,7 +510,7 @@ export function evaluateCriticGate({
   const shellSyntax = checkShellSyntax({ root: wsRoot, diffText: rawDiff, changedFiles: files });
   const markersNeutralized = countAdiMarkers(rawDiff);
   const framedDiff = frameUntrustedDiff(rawDiff);
-  const sandbox = runSandbox ? runSandboxedVerification({ root: wsRoot, commands: sandboxCommands, unshareNet }) : null;
+  const sandbox = runSandbox ? runSandboxedVerification({ root: wsRoot, commands: sandboxCommands, unshareNet, timeoutMs }) : null;
 
   const sensorsClean = floorGuard.ok && shellSyntax.ok && (!sandbox || sandbox.ok);
   const verdictNorm = String(criticVerdict ?? "").trim().toUpperCase();

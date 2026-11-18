@@ -1,7 +1,7 @@
 ---
 name: port-harness
 disable-model-invocation: true
-description: Port or verify the universal OO-Harness v3.7 across Claude Code, Antigravity 2.0, Codex CLI, and Cursor.
+description: Port or verify the universal OO-Harness v4.1 across Claude Code, Antigravity 2.0, Codex CLI, and Cursor.
 ---
 
 # Porting & Wiring the Universal Harness
@@ -44,3 +44,8 @@ The harness is defined by four verifiable properties — **proven by a refusal, 
 4. **Prove Refusals (Smoke Test):**
    - `echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"git reset --hard"}}}' | node .claude/hooks/agy-adapter.mjs guard-bash` → must return `{"decision":"deny",...}`
    - `echo '{"toolCall":{"name":"read_file","args":{"Path":".env"}}}' | node .claude/hooks/agy-adapter.mjs guard-read` → must return `{"decision":"deny",...}`
+5. **Check SIM `transferScope` on Model Change or Porting (`arXiv:2611.18856` Table 8):**
+   Run `npm run self-search -- --strict` and `node scripts/ab-benchmark.mjs --synthesize-models` to audit `benchmarks/sim-memory.json` before trusting carried-over tweaks:
+   - `universal`: transfers across repos and models without recalibration.
+   - `repo-calibrated`: must be re-verified against the target repo's paths, hooks, and test/lint gates (`rules:check`, `floor:check`).
+   - `model-specific`: requires empirical recalibration (`--ablate-skills --trials 3` and `--runner-preset <gemini|claude|codex>` with `--split evolve --optimizer-view` + `--record-sim`) whenever the underlying model or CLI runner changes.

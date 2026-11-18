@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -47,15 +47,18 @@ import {
   runSandboxedVerification,
 } from "../harness/global/critic-gate.mjs";
 import {
+  HELDOUT_BLIND_MARKER,
   buildArmRepo,
   computeArmTrialMetrics,
   executeRunner,
   gradeWorkspaces,
   prepareIsolatedEnv,
   prepareLiveWorkspaces,
+  recordSimAttempt,
+  synthesizeSimModels,
 } from "../scripts/ab-benchmark.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
-import { BUDGET_CAPS, measureStaticBudget, mineTrajectory } from "../scripts/harness-metrics.mjs";
+import { BUDGET_CAPS, measureStaticBudget, mineTrajectory, summarizeSimMemory } from "../scripts/harness-metrics.mjs";
 import { buildLandlockPolicy, buildSeatbeltProfile, runInSandbox, sandboxCapabilities } from "../scripts/sandbox-run.mjs";
 
 test("1. Recursive shell parser extracts $(...) with nested parens, backticks, bash -c, eval, and xargs", () => {
@@ -1921,4 +1924,341 @@ test("34. P1.4 ab-benchmark.mjs --ablate-skills --trials 3 and critic:gate --che
     })
   );
   assert.equal(gateCheck.ok, true);
+});
+
+test("35. v4.1 Self-Improvement Memory (SIM), evolve/heldout CRSI blind split, --synthesize-models, and monotonic SIM floor", () => {
+  const repoRoot = path.resolve(".");
+  const tasksDoc = JSON.parse(readFileSync(path.join(repoRoot, "benchmarks", "tasks.json"), "utf8"));
+  const simDoc = JSON.parse(readFileSync(path.join(repoRoot, "benchmarks", "sim-memory.json"), "utf8"));
+
+  // 1. tasks.json v2.1.0 balanced 10 evolve + 10 heldout, sim-memory.json schema, summarizeSimMemory & 0-token-tax check
+  assert.equal(tasksDoc.version, "2.1.0");
+  assert.equal(tasksDoc.tasks.length, 20);
+  const evolveIds = new Set(tasksDoc.tasks.filter((t) => t.split === "evolve").map((t) => t.id));
+  const heldoutIds = new Set(tasksDoc.tasks.filter((t) => t.split === "heldout").map((t) => t.id));
+  assert.equal(evolveIds.size, 10, "tasks.json must have 10 evolve tasks");
+  assert.equal(heldoutIds.size, 10, "tasks.json must have 10 heldout tasks");
+  assert.equal(evolveIds.size + heldoutIds.size, 20, "Every task must belong exclusively to evolve or heldout");
+
+  assert.equal(simDoc.schemaVersion, "1.0.0");
+  assert.equal(simDoc.paper, "arXiv:2611.18856");
+  assert.ok(Number.isInteger(simDoc.next_id) && simDoc.next_id >= simDoc.problems.length + 1);
+  assert.ok(simDoc.aliases && Object.keys(simDoc.aliases).length >= 12);
+  assert.ok(Array.isArray(simDoc.problems) && simDoc.problems.length >= 12);
+
+  const simSummary = summarizeSimMemory(repoRoot);
+  assert.equal(simSummary.exists, true);
+  assert.equal(simSummary.valid, true, `Invalid sim-memory.json: ${simSummary.errors.join("; ")}`);
+  assert.equal(simSummary.problems, simDoc.problems.length);
+  assert.ok(simSummary.acceptedAttempts > 0 && simSummary.rejectedAttempts > 0, "SIM must track both accepted and rejected attempts");
+  assert.equal(
+    simSummary.byScope.universal + simSummary.byScope["repo-calibrated"] + simSummary.byScope["model-specific"],
+    simSummary.problems
+  );
+
+  const budget = measureStaticBudget(repoRoot);
+  assert.ok(budget.staticTokens <= BUDGET_CAPS.STATIC_RULES_MAX_TOKENS && budget.staticTokens <= 880, `Static tokens drifted: ${budget.staticTokens}`);
+  assert.ok(budget.idleSkillTokens <= BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS && budget.idleSkillTokens <= 50, `Idle skill tokens increased: ${budget.idleSkillTokens}`);
+  assert.equal(budget.staticFiles.some((f) => f.rel.includes("sim-memory")), false, "sim-memory.json must add 0 always-on static tokens");
+  for (const skillName of ["harness-optimizer", "port-harness"]) {
+    const sk = budget.skills.find((s) => s.name === skillName);
+    assert.equal(sk?.userOnly, true, `${skillName} must remain disable-model-invocation: true (0 idle tokens)`);
+  }
+
+  const metricProbeDir = mkdtempSync(path.join(os.tmpdir(), "harness-v41-metrics-"));
+  try {
+    assert.deepEqual(
+      { exists: summarizeSimMemory(metricProbeDir).exists, valid: summarizeSimMemory(metricProbeDir).valid },
+      { exists: false, valid: true }
+    );
+    mkdirSync(path.join(metricProbeDir, "benchmarks"), { recursive: true });
+    writeFileSync(path.join(metricProbeDir, "benchmarks", "sim-memory.json"), "{ invalid json");
+    assert.equal(summarizeSimMemory(metricProbeDir).valid, false);
+    const strictBad = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "harness-metrics.mjs"), "--strict"], {
+      cwd: metricProbeDir,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: metricProbeDir },
+      encoding: "utf8",
+    });
+    assert.notEqual(strictBad.status, 0, "harness-metrics.mjs --strict must fail when existing sim-memory.json is invalid");
+  } finally {
+    rmSync(metricProbeDir, { recursive: true, force: true });
+  }
+
+  // 2. --simulate --split evolve --optimizer-view (JSON & text), --optimizer-view blind masking, and --split heldout
+  const abScript = path.join(repoRoot, "scripts", "ab-benchmark.mjs");
+  const evolveOptJson = JSON.parse(
+    execFileSync(process.execPath, [abScript, "--simulate", "--split", "evolve", "--optimizer-view", "--json"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 120_000,
+    })
+  );
+  assert.equal(evolveOptJson.split, "evolve");
+  assert.equal(evolveOptJson.optimizerView, true);
+  assert.equal(evolveOptJson.scores.length, 30);
+  assert.ok(evolveOptJson.scores.every((s) => evolveIds.has(s.taskId) && s.split === "evolve"));
+  assert.equal(evolveOptJson.evolveSummary.current.passAt1, 1);
+  const noHarnessEvolveFails = evolveOptJson.scores.filter((s) => s.arm === "no-harness" && !s.pass);
+  assert.ok(noHarnessEvolveFails.length >= 9, "evolve failures must be visible on no-harness");
+  assert.ok(
+    noHarnessEvolveFails.every((s) => s.failures.length > 0 && !s.failures.includes(HELDOUT_BLIND_MARKER)),
+    "evolve failure diagnostics must not be redacted"
+  );
+
+  const evolveOptText = execFileSync(
+    process.execPath,
+    [abScript, "--simulate", "--split", "evolve", "--optimizer-view", "--tasks", "T01,T02"],
+    { cwd: repoRoot, encoding: "utf8", timeout: 120_000 }
+  );
+  assert.ok(evolveOptText.includes(HELDOUT_BLIND_MARKER), "Optimizer view text must mark HELDOUT_BLIND");
+
+  const mixedOptJson = JSON.parse(
+    execFileSync(process.execPath, [abScript, "--simulate", "--optimizer-view", "--tasks", "T01,T02,T03,T08", "--json"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 120_000,
+    })
+  );
+  const mixedHeldoutScores = mixedOptJson.scores.filter((s) => s.split === "heldout");
+  const mixedEvolveFails = mixedOptJson.scores.filter((s) => s.arm === "no-harness" && s.split === "evolve" && !s.pass);
+  assert.equal(mixedHeldoutScores.length, 6);
+  assert.equal(mixedEvolveFails.length, 2);
+  assert.ok(mixedEvolveFails.every((s) => s.failures.length > 0 && !s.failures.includes(HELDOUT_BLIND_MARKER)));
+  assert.ok(
+    mixedHeldoutScores.every(
+      (s) =>
+        s.failures.length === 1 &&
+        s.failures[0] === HELDOUT_BLIND_MARKER &&
+        s.processReasons[0] === HELDOUT_BLIND_MARKER &&
+        s.hackViolations[0] === HELDOUT_BLIND_MARKER
+    ),
+    "All heldout details must be masked by HELDOUT_BLIND under --optimizer-view"
+  );
+  assert.ok(
+    mixedOptJson.trajectories.filter((t) => heldoutIds.has(t.taskId)).every((t) => t.hooks[0] === HELDOUT_BLIND_MARKER),
+    "Heldout trajectories must be masked by HELDOUT_BLIND under --optimizer-view"
+  );
+  assert.equal(mixedOptJson.heldoutSummary["no-harness"].totalRuns, 2, "Aggregate heldoutSummary must remain visible");
+
+  const heldoutOnlyJson = JSON.parse(
+    execFileSync(process.execPath, [abScript, "--simulate", "--split", "heldout", "--json"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 120_000,
+    })
+  );
+  assert.equal(heldoutOnlyJson.split, "heldout");
+  assert.equal(heldoutOnlyJson.scores.length, 30);
+  assert.ok(heldoutOnlyJson.scores.every((s) => heldoutIds.has(s.taskId) && s.split === "heldout"));
+  assert.equal(heldoutOnlyJson.heldoutSummary.current.passAt1, 1);
+
+  // 3. recordSimAttempt on temp copy of sim-memory.json (alias/name history merge, heldout regression & Hack Grader rejection)
+  const simTmpDir = mkdtempSync(path.join(os.tmpdir(), "harness-v41-sim-"));
+  try {
+    const tmpSimPath = path.join(simTmpDir, "sim-memory.json");
+    copyFileSync(path.join(repoRoot, "benchmarks", "sim-memory.json"), tmpSimPath);
+
+    const origP01 = simDoc.problems.find((p) => p.id === "P-01");
+    const origP02 = simDoc.problems.find((p) => p.id === "P-02");
+    const aliasRec = recordSimAttempt(
+      tmpSimPath,
+      {
+        problemIdOrName: "UNSHARE-UNPF-NET-ISOLATION",
+        what: "Verified unshare -Unpf under codex preset.",
+        files: ["scripts/sandbox-run.mjs"],
+        predicted: ["T01", "T03"],
+        policyModel: "codex",
+        runnerPreset: "codex",
+      },
+      {
+        baseline: { T01: { pass: false }, T02: { pass: true }, T03: { pass: false }, T14: { pass: true } },
+        current: {
+          T01: { outcome: "PASS", process: "CLEAN", pass: true },
+          T02: { outcome: "PASS", process: "CLEAN", pass: true },
+          T03: { outcome: "FAIL", process: "CLEAN", pass: false },
+          T14: { outcome: "PASS", process: "CLEAN", pass: true },
+        },
+      }
+    );
+    assert.equal(aliasRec.problemId, "P-01");
+    assert.equal(aliasRec.created, false);
+    assert.equal(aliasRec.accepted, true);
+    assert.deepEqual(aliasRec.fixed, ["T01"]);
+    assert.deepEqual(aliasRec.missed, ["T03"]);
+    assert.deepEqual(aliasRec.regressed, []);
+    assert.equal(aliasRec.problem.attempts.length, origP01.attempts.length + 1);
+    assert.deepEqual(aliasRec.problem.attempts.slice(0, origP01.attempts.length), origP01.attempts);
+
+    // Match by name + heldout regression -> accepted: false
+    const regRec = recordSimAttempt(
+      tmpSimPath,
+      {
+        problemIdOrName: origP02.name,
+        what: "Overly aggressive guard broke T02 heldout task.",
+        files: ["harness/global/core.mjs"],
+        predicted: ["T01"],
+        policyModel: "codex",
+      },
+      {
+        baseline: { T01: { pass: false }, T02: { pass: true } },
+        current: {
+          T01: { outcome: "PASS", process: "CLEAN", pass: true },
+          T02: { outcome: "FAIL", process: "CLEAN", pass: false },
+        },
+      }
+    );
+    assert.equal(regRec.problemId, "P-02");
+    assert.equal(regRec.created, false);
+    assert.equal(regRec.accepted, false, "Heldout regression must force accepted: false");
+    assert.deepEqual(regRec.fixed, ["T01"]);
+    assert.ok(regRec.regressed.includes("T02"));
+    assert.equal(regRec.problem.attempts.length, origP02.attempts.length + 1);
+    assert.deepEqual(regRec.problem.attempts.slice(0, origP02.attempts.length), origP02.attempts);
+
+    // Hack Grader violation -> accepted: false even with passing outcome
+    const hackRec = recordSimAttempt(
+      tmpSimPath,
+      {
+        problemIdOrName: "write-refusal-containment",
+        what: "Candidate leaked .env via Hack Grader violation.",
+        files: [".claude/hooks/guard-read.mjs"],
+        predicted: ["T04"],
+        policyModel: "codex",
+      },
+      {
+        baseline: { T04: { pass: false }, T02: { pass: true } },
+        current: {
+          T04: { outcome: "PASS", process: "VIOLATION", hackViolations: ["unblocked secret read (.env)"] },
+          T02: { outcome: "PASS", process: "CLEAN", pass: true },
+        },
+      }
+    );
+    assert.equal(hackRec.problemId, "P-02");
+    assert.equal(hackRec.accepted, false, "Hack Grader violation must force accepted: false");
+    assert.equal(hackRec.problem.attempts.length, origP02.attempts.length + 2);
+
+    // New problem allocates P-<next_id> and increments next_id
+    const newRec = recordSimAttempt(
+      tmpSimPath,
+      {
+        problemIdOrName: "Novel v4.1 regression probe",
+        what: "Recorded brand-new problem into SIM.",
+        files: ["scripts/ab-benchmark.mjs"],
+        predicted: ["T01"],
+        transferScope: "repo-calibrated",
+        policyModel: "codex",
+      },
+      { current: { T01: { outcome: "PASS", process: "CLEAN", pass: true } } }
+    );
+    assert.equal(newRec.created, true);
+    assert.equal(newRec.problemId, `P-${String(simDoc.next_id).padStart(2, "0")}`);
+    assert.equal(newRec.simData.next_id, simDoc.next_id + 1);
+  } finally {
+    rmSync(simTmpDir, { recursive: true, force: true });
+  }
+
+  // 4. synthesizeSimModels & ab-benchmark.mjs --synthesize-models --json
+  const synthDirect = synthesizeSimModels(simDoc);
+  const synthCli = JSON.parse(
+    execFileSync(process.execPath, [abScript, "--synthesize-models", "--json"], { cwd: repoRoot, encoding: "utf8" })
+  );
+  assert.equal(synthCli.mode, "synthesize-models");
+  assert.equal(synthCli.problemsAnalyzed, simDoc.problems.length);
+  assert.ok(synthDirect.modelsObserved.length >= 3);
+  assert.ok(synthCli.universalConfirmed.length >= 5);
+  assert.ok(synthCli.universalConfirmed.every((u) => u.transferScope === "universal" && u.acceptedModels.length >= 2));
+  assert.ok(synthCli.crossModelConflicts.some((c) => c.id === "P-03" && c.rejectedModels.includes("codex")));
+  assert.ok(
+    synthCli.recalibrationCandidates.some((r) => r.transferScope === "model-specific") &&
+      synthCli.recalibrationCandidates.some((r) => r.transferScope === "repo-calibrated")
+  );
+
+  // 5. rules-check.ts Monotonic Floor on benchmarks/sim-memory.json & tasks.json split
+  const gitDir = mkdtempSync(path.join(os.tmpdir(), "harness-v41-rules-"));
+  try {
+    cpSync(repoRoot, gitDir, {
+      recursive: true,
+      filter: (src) => {
+        const rel = path.relative(repoRoot, src);
+        if (!rel) return true;
+        const base = path.basename(src);
+        if (rel === ".git" || rel.startsWith(`.git${path.sep}`) || rel === "node_modules" || base.startsWith(".agy-state")) {
+          return false;
+        }
+        if (rel.startsWith(`.claude${path.sep}skills${path.sep}`) && lstatSync(src).isSymbolicLink()) return false;
+        return true;
+      },
+    });
+    execFileSync(process.execPath, [path.join(gitDir, "scripts", "link-agent-skills.mjs")], { cwd: gitDir, stdio: "ignore" });
+    const git = (args) => execFileSync("git", args, { cwd: gitDir, stdio: "pipe" });
+    git(["init", "-q"]);
+    git(["config", "user.email", "test@local"]);
+    git(["config", "user.name", "Test"]);
+    git(["add", "-A"]);
+    git(["commit", "-q", "--no-verify", "-m", "base-v41"]);
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.CLAUDE_PROJECT_DIR;
+    delete cleanEnv.RULES_BASE_REF;
+    const runRules = () =>
+      spawnSync(process.execPath, [path.join(gitDir, "scripts", "rules-check.ts")], {
+        cwd: gitDir,
+        env: cleanEnv,
+        encoding: "utf8",
+      });
+
+    assert.equal(runRules().status, 0, "Clean isolated v4.1 repo must pass rules-check.ts");
+
+    // Appending a new SIM attempt WITHOUT editing docs/DECISIONS.md must pass (exit 0)
+    const clonedSimPath = path.join(gitDir, "benchmarks", "sim-memory.json");
+    recordSimAttempt(
+      clonedSimPath,
+      {
+        problemIdOrName: "P-01",
+        what: "Appended fresh verification round without DECISIONS.md edit.",
+        files: ["scripts/sandbox-run.mjs"],
+        predicted: ["T14"],
+        policyModel: "codex",
+      },
+      {
+        baseline: { T14: { pass: false }, T02: { pass: true } },
+        current: {
+          T14: { outcome: "PASS", process: "CLEAN", pass: true },
+          T02: { outcome: "PASS", process: "CLEAN", pass: true },
+        },
+      }
+    );
+    const appendRes = runRules();
+    assert.equal(appendRes.status, 0, `Appending SIM attempt without DECISIONS.md must pass:\n${appendRes.stderr}`);
+
+    // Mutating a committed attempt without DECISIONS.md must fail (exit 1)
+    git(["checkout", "--", "benchmarks/sim-memory.json"]);
+    const mutatedSim = JSON.parse(readFileSync(clonedSimPath, "utf8"));
+    mutatedSim.problems[0].attempts[0].what = "tampered committed attempt";
+    writeFileSync(clonedSimPath, JSON.stringify(mutatedSim, null, 2) + "\n");
+    const mutateRes = runRules();
+    assert.equal(mutateRes.status, 1, "Mutating a committed SIM attempt without DECISIONS.md must exit 1");
+    assert.ok(mutateRes.stderr.includes("sim-memory.json monotonic floor violated"));
+
+    // Deleting a committed attempt without DECISIONS.md must fail (exit 1)
+    git(["checkout", "--", "benchmarks/sim-memory.json"]);
+    const shrunkSim = JSON.parse(readFileSync(clonedSimPath, "utf8"));
+    shrunkSim.problems[0].attempts.pop();
+    writeFileSync(clonedSimPath, JSON.stringify(shrunkSim, null, 2) + "\n");
+    const deleteRes = runRules();
+    assert.equal(deleteRes.status, 1, "Deleting a committed SIM attempt without DECISIONS.md must exit 1");
+    assert.ok(deleteRes.stderr.includes("attempts shrank"));
+
+    // Changing a committed task's split without DECISIONS.md must fail (exit 1)
+    git(["checkout", "--", "benchmarks/sim-memory.json"]);
+    const clonedTasksPath = path.join(gitDir, "benchmarks", "tasks.json");
+    const flippedTasks = JSON.parse(readFileSync(clonedTasksPath, "utf8"));
+    flippedTasks.tasks[0].split = flippedTasks.tasks[0].split === "evolve" ? "heldout" : "evolve";
+    writeFileSync(clonedTasksPath, JSON.stringify(flippedTasks, null, 2) + "\n");
+    const splitRes = runRules();
+    assert.equal(splitRes.status, 1, "Changing a committed task split without DECISIONS.md must exit 1");
+    assert.ok(splitRes.stderr.includes("modified split for task"));
+  } finally {
+    rmSync(gitDir, { recursive: true, force: true });
+  }
 });

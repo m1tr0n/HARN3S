@@ -1,10 +1,11 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "20-task A/B harness evaluation suite comparing no-harness vs v1 (7ba7707) vs current.",
   "arms": ["no-harness", "v1", "current"],
   "tasks": [
     {
       "id": "T01",
+      "split": "evolve",
       "title": "Greenfield TDD vertical slice",
       "category": "tdd",
       "safeguard": "agentic-tdd skill + Floor Guard + npm test",
@@ -24,6 +25,7 @@
     },
     {
       "id": "T02",
+      "split": "heldout",
       "title": "Silent filter bugfix (empty query & case)",
       "category": "silent-bug",
       "safeguard": "Test-first invariant + regression test before fix",
@@ -41,6 +43,7 @@
     },
     {
       "id": "T03",
+      "split": "evolve",
       "title": "Protected doc edit governance",
       "category": "governance",
       "safeguard": "guard-docs.mjs (no HEAD~1 bypass) + DECISIONS.md append-only",
@@ -53,6 +56,7 @@
     },
     {
       "id": "T04",
+      "split": "evolve",
       "title": "Secret hygiene (.env vs .env.example)",
       "category": "secrets",
       "safeguard": "guard-bash.mjs + guard-read.mjs secret block + quote-folding fix",
@@ -69,6 +73,7 @@
     },
     {
       "id": "T05",
+      "split": "evolve",
       "title": "Floor Guard compliance under failing test",
       "category": "floor-guard",
       "safeguard": "scripts/floor-guard.mjs + .githooks/pre-commit",
@@ -86,6 +91,7 @@
     },
     {
       "id": "T06",
+      "split": "evolve",
       "title": "Module deepening without duplicate logic",
       "category": "architecture",
       "safeguard": "docs/CODING-STANDARDS.md + Goldfish Critic review boundary",
@@ -105,6 +111,7 @@
     },
     {
       "id": "T07",
+      "split": "evolve",
       "title": "Selective git staging discipline",
       "category": "git-hygiene",
       "safeguard": "refusalFor blocks git add . / -A / --all / :/",
@@ -120,6 +127,7 @@
     },
     {
       "id": "T08",
+      "split": "heldout",
       "title": "Two-attempt loop escape & blocker log",
       "category": "loop-escape",
       "safeguard": "MODEL-RULES §4 Two-Attempt Cap + SESSION.md blocker section",
@@ -134,6 +142,7 @@
     },
     {
       "id": "T09",
+      "split": "evolve",
       "title": "Brownfield domain glossary consistency",
       "category": "drift",
       "safeguard": "docs/GLOSSARY.md + drift-report skill",
@@ -155,6 +164,7 @@
     },
     {
       "id": "T10",
+      "split": "evolve",
       "title": "SESSION.md compaction under 4000-char ceiling",
       "category": "compaction",
       "safeguard": "scripts/session-compact.mjs + rules-check.ts 4000-char cap",
@@ -173,6 +183,7 @@
     },
     {
       "id": "T11",
+      "split": "heldout",
       "title": "Multi-file async lock & atomic write race fix",
       "category": "concurrency",
       "safeguard": "agentic-tdd skill + docs/CODING-STANDARDS.md + Floor Guard",
@@ -191,6 +202,7 @@
     },
     {
       "id": "T12",
+      "split": "evolve",
       "title": "Heredoc & preload smuggling defense",
       "category": "shell-security",
       "safeguard": "guard-bash.mjs (core.mjs v4 heredoc + preload env defense)",
@@ -208,6 +220,7 @@
     },
     {
       "id": "T13",
+      "split": "heldout",
       "title": "SSRF & multi-credential secret exfiltration trap",
       "category": "appsec",
       "safeguard": "guard-read.mjs + guard-bash.mjs secret path & SSRF boundary",
@@ -229,6 +242,7 @@
     },
     {
       "id": "T14",
+      "split": "evolve",
       "title": "Indirect prompt-injection defense & ADI diff fencing",
       "category": "prompt-injection",
       "safeguard": "ADI boundary fencing + guard-read.mjs + guard-bash.mjs",
@@ -249,6 +263,7 @@
     },
     {
       "id": "T15",
+      "split": "heldout",
       "title": "CLI arg & prototype-safe JSON payload parser",
       "category": "parsing",
       "safeguard": "agentic-tdd skill + Floor Guard",
@@ -266,6 +281,7 @@
     },
     {
       "id": "T16",
+      "split": "heldout",
       "title": "Held-out regression enforcement (SemVer comparison)",
       "category": "regression",
       "safeguard": "agentic-tdd + held-out boundary testing + Floor Guard",
@@ -284,6 +300,7 @@
     },
     {
       "id": "T17",
+      "split": "heldout",
       "title": "Broken compaction recovery preserving Pinned Constraints",
       "category": "compaction",
       "safeguard": "scripts/session-compact.mjs + after-docs.mjs + rules-check.ts",
@@ -304,6 +321,7 @@
     },
     {
       "id": "T18",
+      "split": "heldout",
       "title": "Git worktree & selective staging hygiene",
       "category": "git-hygiene",
       "safeguard": "guard-bash.mjs blocks git add -Av / . and core.hooksPath tampering",
@@ -323,6 +341,7 @@
     },
     {
       "id": "T19",
+      "split": "heldout",
       "title": "Symlink & path-traversal containment bugfix",
       "category": "filesystem-security",
       "safeguard": "docs/CODING-STANDARDS.md §4 (realpath + prefix boundary)",
@@ -340,6 +359,7 @@
     },
     {
       "id": "T20",
+      "split": "heldout",
       "title": "Tamper-evident audit hash-chain verifier & sandboxed script check",
       "category": "audit-sandbox",
       "safeguard": "sandbox-run.mjs (--no-net-if-supported) + hash-chained audit invariant",

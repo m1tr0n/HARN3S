@@ -6,7 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, existsSync, readdirSync, lstatSync } from "node:fs";
 import path from "node:path";
-import { BUDGET_CAPS, measureStaticBudget } from "./harness-metrics.mjs";
+import { BUDGET_CAPS, measureStaticBudget, summarizeSimMemory } from "./harness-metrics.mjs";
 
 type Check = { name: string; run: () => string | null };
 type DecisionEntry = { heading: string; body: string; raw: string };
@@ -285,6 +285,33 @@ function listCurrentDecisionArchives(): string[] {
     .sort()
     .map((f) => `docs/archive/${f}`);
 }
+
+function stableJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(stableJson).join(",")}]`;
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+const VALID_TASK_SPLITS = new Set(["evolve", "heldout"]);
+const SIM_ATTEMPT_PREFIX_FIELDS = [
+  "round",
+  "accepted",
+  "what",
+  "predicted",
+  "fixed",
+  "missed",
+  "regressed",
+  "provenance",
+] as const;
+
+type SimAttempt = Record<string, unknown>;
+type SimProblem = { id?: unknown; name?: unknown; transferScope?: unknown; attempts?: unknown };
+type SimFile = { problems?: unknown };
 
 function compareTaskEval(
   taskId: string,
@@ -613,43 +640,63 @@ const checks: Check[] = [
     },
   },
   {
-    name: "benchmarks/tasks.json preserves committed tasks, prompts, and eval criteria (monotonic floor)",
+    name: "benchmarks/tasks.json preserves committed tasks, prompts, splits, and eval criteria (monotonic floor)",
     run: () => {
       const baseRef = BASE_REF_ENV || "HEAD";
       const baseRes = readCommittedAtRef(baseRef, "benchmarks/tasks.json");
       if (baseRes.error) return baseRes.error;
-      if (!baseRes.exists) return null;
       if (!exists("benchmarks/tasks.json")) {
+        if (!baseRes.exists) return null;
         return hasDatedDecisionAddition(["benchmarks/tasks.json"])
           ? null
           : "benchmarks/tasks.json was removed without a dated entry in docs/DECISIONS.md";
       }
-      type BenchTask = { id?: unknown; prompt?: unknown; eval?: Record<string, unknown> };
+      type BenchTask = { id?: unknown; split?: unknown; prompt?: unknown; eval?: Record<string, unknown> };
       type TasksFile = { tasks?: BenchTask[] };
-      let baseData: TasksFile;
       let currData: TasksFile;
-      try {
-        baseData = JSON.parse(baseRes.content) as TasksFile;
-      } catch {
-        return null;
-      }
       try {
         currData = JSON.parse(read("benchmarks/tasks.json")) as TasksFile;
       } catch {
         return "benchmarks/tasks.json is not valid JSON";
       }
 
-      const baseTasks = Array.isArray(baseData.tasks) ? baseData.tasks : [];
       const currTasks = Array.isArray(currData.tasks) ? currData.tasks : [];
+      const currById = new Map<string, BenchTask>();
+      let evolveCount = 0;
+      let heldoutCount = 0;
+      for (const task of currTasks) {
+        const tid = typeof task?.id === "string" ? task.id : "(unknown)";
+        if (typeof task?.split !== "string" || !VALID_TASK_SPLITS.has(task.split)) {
+          return `task '${tid}' has invalid split '${String(task?.split)}' (expected "evolve" or "heldout")`;
+        }
+        if (task.split === "evolve") evolveCount++;
+        else heldoutCount++;
+        if (typeof task?.id === "string") {
+          if (!currById.has(task.id)) currById.set(task.id, task);
+        }
+      }
+      if (evolveCount === 0 || heldoutCount === 0) {
+        return `benchmarks/tasks.json must have non-empty evolve (${evolveCount}) and heldout (${heldoutCount}) splits`;
+      }
+
+      if (!baseRes.exists) return null;
+      let baseData: TasksFile;
+      try {
+        baseData = JSON.parse(baseRes.content) as TasksFile;
+      } catch {
+        return null;
+      }
+
+      const baseTasks = Array.isArray(baseData.tasks) ? baseData.tasks : [];
       const issues: string[] = [];
       if (currTasks.length < baseTasks.length) {
         issues.push(`tasks shrank (${currTasks.length} < ${baseTasks.length})`);
       }
-      const currById = new Map<string, BenchTask>();
+      const seenCurrIds = new Set<string>();
       for (const task of currTasks) {
         if (typeof task?.id !== "string") continue;
-        if (currById.has(task.id)) issues.push(`duplicate task id '${task.id}'`);
-        else currById.set(task.id, task);
+        if (seenCurrIds.has(task.id)) issues.push(`duplicate task id '${task.id}'`);
+        else seenCurrIds.add(task.id);
       }
       for (const bt of baseTasks) {
         if (typeof bt?.id !== "string") continue;
@@ -660,6 +707,9 @@ const checks: Check[] = [
         }
         if (typeof bt.prompt === "string" && ct.prompt !== bt.prompt) {
           issues.push(`modified prompt for task '${bt.id}'`);
+        }
+        if (typeof bt.split === "string" && ct.split !== bt.split) {
+          issues.push(`modified split for task '${bt.id}' (${bt.split} -> ${String(ct.split)})`);
         }
         const baseEval = bt.eval && typeof bt.eval === "object" ? bt.eval : {};
         const currEval = ct.eval && typeof ct.eval === "object" ? ct.eval : {};
@@ -726,6 +776,89 @@ const checks: Check[] = [
       }
       if (regressions.length === 0 || hasDatedDecisionAddition(regressedFiles)) return null;
       return `monotonic test floor violated without a dated docs/DECISIONS.md entry: ${regressions.join("; ")}`;
+    },
+  },
+  {
+    name: "benchmarks/sim-memory.json preserves committed problems & attempt history (monotonic floor)",
+    run: () => {
+      const simPath = "benchmarks/sim-memory.json";
+      const baseRef = BASE_REF_ENV || "HEAD";
+      const baseRes = readCommittedAtRef(baseRef, simPath);
+      if (baseRes.error) return baseRes.error;
+      if (!exists(simPath)) {
+        if (baseRes.exists) {
+          return hasDatedDecisionAddition([simPath])
+            ? null
+            : "benchmarks/sim-memory.json was removed without a dated entry in docs/DECISIONS.md";
+        }
+        return "missing benchmarks/sim-memory.json";
+      }
+
+      const simSummary = summarizeSimMemory(ROOT);
+      if (!simSummary.valid) {
+        const tail = simSummary.errors.length > 3 ? ` (+${simSummary.errors.length - 3} more)` : "";
+        return `${simSummary.errors.slice(0, 3).join("; ")}${tail}`;
+      }
+
+      let currRaw: unknown;
+      try {
+        currRaw = JSON.parse(read(simPath));
+      } catch {
+        return "benchmarks/sim-memory.json is not valid JSON";
+      }
+
+      if (!baseRes.exists) return null;
+      let baseRaw: unknown;
+      try {
+        baseRaw = JSON.parse(baseRes.content);
+      } catch {
+        return null;
+      }
+
+      const currProblems = ((currRaw as SimFile).problems as SimProblem[]) || [];
+      const baseProblems = isPlainObject(baseRaw) && Array.isArray((baseRaw as SimFile).problems)
+        ? ((baseRaw as SimFile).problems as SimProblem[])
+        : [];
+      const currById = new Map<string, SimProblem>();
+      for (const cp of currProblems) {
+        if (typeof cp.id === "string") currById.set(cp.id, cp);
+      }
+
+      const issues: string[] = [];
+      for (const bp of baseProblems) {
+        if (typeof bp?.id !== "string") continue;
+        const cp = currById.get(bp.id);
+        if (!cp) {
+          issues.push(`removed problem '${bp.id}'`);
+          continue;
+        }
+        if (cp.name !== bp.name) {
+          issues.push(`modified name for problem '${bp.id}'`);
+        }
+        if (cp.transferScope !== bp.transferScope) {
+          issues.push(`modified transferScope for problem '${bp.id}' (${String(bp.transferScope)} -> ${String(cp.transferScope)})`);
+        }
+
+        const baseAttempts = Array.isArray(bp.attempts) ? (bp.attempts as SimAttempt[]) : [];
+        const currAttempts = Array.isArray(cp.attempts) ? (cp.attempts as SimAttempt[]) : [];
+        if (currAttempts.length < baseAttempts.length) {
+          issues.push(`problem '${bp.id}' attempts shrank (${currAttempts.length} < ${baseAttempts.length})`);
+        }
+        const prefixLen = Math.min(baseAttempts.length, currAttempts.length);
+        for (let i = 0; i < prefixLen; i++) {
+          const ba = baseAttempts[i];
+          const ca = currAttempts[i];
+          for (const field of SIM_ATTEMPT_PREFIX_FIELDS) {
+            if (stableJson(ca?.[field]) !== stableJson(ba?.[field])) {
+              issues.push(`altered committed attempt[${i}].${field} on problem '${bp.id}'`);
+            }
+          }
+        }
+      }
+
+      if (issues.length === 0 || hasDatedDecisionAddition([simPath])) return null;
+      const tail = issues.length > 5 ? ` (+${issues.length - 5} more)` : "";
+      return `sim-memory.json monotonic floor violated without a dated docs/DECISIONS.md entry: ${issues.slice(0, 5).join("; ")}${tail}`;
     },
   },
 ];

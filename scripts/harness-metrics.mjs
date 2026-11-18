@@ -324,30 +324,42 @@ function findLatestTranscript(root) {
   const candidates = [];
   const agyBrain = path.join(os.homedir(), ".gemini", "antigravity", "brain");
   if (existsSync(agyBrain)) {
-    for (const conv of readdirSync(agyBrain)) {
-      const logsDir = path.join(agyBrain, conv, ".system_generated", "logs");
-      const full = path.join(logsDir, "transcript_full.jsonl");
-      const compact = path.join(logsDir, "transcript.jsonl");
-      const p = existsSync(full) ? full : existsSync(compact) ? compact : null;
-      if (p) {
-        try {
-          candidates.push({ shell: "antigravity", path: p, mtime: statSync(p).mtimeMs });
-        } catch {}
+    try {
+      for (const conv of readdirSync(agyBrain)) {
+        const logsDir = path.join(agyBrain, conv, ".system_generated", "logs");
+        const full = path.join(logsDir, "transcript_full.jsonl");
+        const compact = path.join(logsDir, "transcript.jsonl");
+        const p = existsSync(full) ? full : existsSync(compact) ? compact : null;
+        if (p) {
+          try {
+            candidates.push({ shell: "antigravity", path: p, mtime: statSync(p).mtimeMs });
+          } catch {
+            /* Best-effort telemetry discovery when sandboxed or rotating logs */
+          }
+        }
       }
+    } catch {
+      /* Best-effort telemetry discovery: sandboxed environments may deny external transcript dirs */
     }
   }
   const claudeProjects = path.join(os.homedir(), ".claude", "projects");
   if (existsSync(claudeProjects)) {
-    for (const proj of readdirSync(claudeProjects)) {
-      const dir = path.join(claudeProjects, proj);
-      try {
-        for (const f of readdirSync(dir)) {
-          if (f.endsWith(".jsonl")) {
-            const p = path.join(dir, f);
-            candidates.push({ shell: "claude-code", path: p, mtime: statSync(p).mtimeMs });
+    try {
+      for (const proj of readdirSync(claudeProjects)) {
+        const dir = path.join(claudeProjects, proj);
+        try {
+          for (const f of readdirSync(dir)) {
+            if (f.endsWith(".jsonl")) {
+              const p = path.join(dir, f);
+              candidates.push({ shell: "claude-code", path: p, mtime: statSync(p).mtimeMs });
+            }
           }
+        } catch {
+          /* Best-effort telemetry discovery: unreadable project log dir */
         }
-      } catch {}
+      }
+    } catch {
+      /* Best-effort telemetry discovery: sandboxed environments may deny external transcript dirs */
     }
   }
   candidates.sort((a, b) => b.mtime - a.mtime);
@@ -527,8 +539,187 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
   };
 }
 
+const VALID_TRANSFER_SCOPES = new Set(["universal", "repo-calibrated", "model-specific"]);
+const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isStringArray = (v) => Array.isArray(v) && v.every((item) => typeof item === "string");
+
+export function summarizeSimMemory(root = ROOT) {
+  const simPath = path.join(root, "benchmarks", "sim-memory.json");
+  const byScope = { universal: 0, "repo-calibrated": 0, "model-specific": 0 };
+  if (!existsSync(simPath)) {
+    return {
+      exists: false,
+      valid: true,
+      path: simPath,
+      schemaVersion: null,
+      problems: 0,
+      attempts: 0,
+      acceptedAttempts: 0,
+      rejectedAttempts: 0,
+      byScope,
+      modelSpecific: [],
+      repoCalibrated: [],
+      errors: [],
+    };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(readFileSync(simPath, "utf8"));
+  } catch (err) {
+    return {
+      exists: true,
+      valid: false,
+      path: simPath,
+      schemaVersion: null,
+      problems: 0,
+      attempts: 0,
+      acceptedAttempts: 0,
+      rejectedAttempts: 0,
+      byScope,
+      modelSpecific: [],
+      repoCalibrated: [],
+      errors: [`invalid JSON in benchmarks/sim-memory.json: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  const errors = [];
+  if (!isPlainObject(data)) {
+    errors.push("benchmarks/sim-memory.json root must be a JSON object");
+    return {
+      exists: true,
+      valid: false,
+      path: simPath,
+      schemaVersion: null,
+      problems: 0,
+      attempts: 0,
+      acceptedAttempts: 0,
+      rejectedAttempts: 0,
+      byScope,
+      modelSpecific: [],
+      repoCalibrated: [],
+      errors,
+    };
+  }
+
+  if (!Array.isArray(data.problems) || data.problems.length === 0) {
+    errors.push("problems must be a non-empty array");
+  }
+
+  const seenIds = new Set();
+  const modelSpecific = [];
+  const repoCalibrated = [];
+  let attempts = 0;
+  let acceptedAttempts = 0;
+  let rejectedAttempts = 0;
+
+  for (let i = 0; i < (Array.isArray(data.problems) ? data.problems.length : 0); i++) {
+    const p = data.problems[i];
+    if (!isPlainObject(p)) {
+      errors.push(`problems[${i}] must be an object`);
+      continue;
+    }
+    const pid = typeof p.id === "string" && p.id.trim() ? p.id.trim() : "";
+    if (!pid) {
+      errors.push(`problems[${i}] missing non-empty id`);
+    } else if (seenIds.has(pid)) {
+      errors.push(`duplicate problem id '${pid}'`);
+    } else {
+      seenIds.add(pid);
+    }
+
+    const pname = typeof p.name === "string" && p.name.trim() ? p.name.trim() : "";
+    if (!pname) errors.push(`problem '${pid || i}' missing non-empty name`);
+
+    if (!VALID_TRANSFER_SCOPES.has(p.transferScope)) {
+      errors.push(`problem '${pid || i}' has invalid transferScope '${String(p.transferScope)}'`);
+    } else {
+      byScope[p.transferScope]++;
+      if (pname) {
+        if (p.transferScope === "model-specific") modelSpecific.push(pname);
+        else if (p.transferScope === "repo-calibrated") repoCalibrated.push(pname);
+      }
+    }
+
+    if (!Array.isArray(p.attempts)) {
+      errors.push(`problem '${pid || i}' missing attempts array`);
+      continue;
+    }
+
+    for (let j = 0; j < p.attempts.length; j++) {
+      const a = p.attempts[j];
+      const label = `${pid || i}.attempts[${j}]`;
+      if (!isPlainObject(a)) {
+        errors.push(`${label} must be an object`);
+        continue;
+      }
+      attempts++;
+      if (typeof a.accepted !== "boolean") errors.push(`${label}.accepted must be boolean`);
+      else if (a.accepted) acceptedAttempts++;
+      else rejectedAttempts++;
+
+      if (typeof a.round !== "number" || !Number.isFinite(a.round)) {
+        errors.push(`${label}.round must be a finite number`);
+      }
+      if (typeof a.what !== "string" || !a.what.trim()) {
+        errors.push(`${label}.what must be a non-empty string`);
+      }
+      for (const arrKey of ["predicted", "fixed", "missed", "regressed"]) {
+        if (!isStringArray(a[arrKey])) errors.push(`${label}.${arrKey} must be a string array`);
+      }
+      if (!isPlainObject(a.provenance) || Object.keys(a.provenance).length === 0) {
+        errors.push(`${label}.provenance must be a non-empty object`);
+      }
+    }
+  }
+
+  return {
+    exists: true,
+    valid: errors.length === 0,
+    path: simPath,
+    schemaVersion: typeof data.schemaVersion === "string" ? data.schemaVersion : null,
+    problems: Array.isArray(data.problems) ? data.problems.length : 0,
+    attempts,
+    acceptedAttempts,
+    rejectedAttempts,
+    byScope,
+    modelSpecific,
+    repoCalibrated,
+    errors,
+  };
+}
+
+function auditSimMemory(root = ROOT) {
+  const sim = summarizeSimMemory(root);
+  console.log("\n=== 4. Self-Improvement Memory (SIM / CRSI arXiv:2611.18856) ===");
+  if (!sim.exists) {
+    console.log("  No benchmarks/sim-memory.json found (run node scripts/ab-benchmark.mjs --record-sim to initialize).");
+    return 0;
+  }
+  console.log(
+    `  Problems: ${sim.problems} | Attempts: ${sim.attempts} (accepted: ${sim.acceptedAttempts}, rejected: ${sim.rejectedAttempts})`
+  );
+  console.log(
+    `  Transfer Scope (Table 8): universal=${sim.byScope.universal} | repo-calibrated=${sim.byScope["repo-calibrated"]} | model-specific=${sim.byScope["model-specific"]}`
+  );
+  if (sim.modelSpecific.length > 0) {
+    console.log(`  Model-specific recalibration items (${sim.modelSpecific.length}): ${sim.modelSpecific.join("; ")}`);
+  }
+  if (sim.repoCalibrated.length > 0) {
+    console.log(`  Repo-calibrated recalibration items (${sim.repoCalibrated.length}): ${sim.repoCalibrated.join("; ")}`);
+  }
+  if (!sim.valid) {
+    const tail = sim.errors.length > 5 ? ` (+${sim.errors.length - 5} more)` : "";
+    console.log(`  ❌ Invalid benchmarks/sim-memory.json: ${sim.errors.slice(0, 5).join("; ")}${tail}`);
+    return sim.errors.length;
+  }
+  console.log(`  ✓ Valid SIM schema (${sim.schemaVersion || "unversioned"}; Appendix D.3 & Table 8 ready)`);
+  return 0;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const violations = auditStaticBudget();
   mineTrajectory();
-  if (strict && violations > 0) process.exit(1);
+  const simViolations = auditSimMemory();
+  if (strict && violations + simViolations > 0) process.exit(1);
 }

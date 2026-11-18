@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-11-18
+### Added
+- Structured Self-Improvement Memory (`SIM`) in `benchmarks/sim-memory.json` (`schemaVersion: "1.0.0"`, `paper: "arXiv:2611.18856"`, `next_id: 13`, `24` aliases, `12` root problems `P-01`–`P-12` across `universal`/`repo-calibrated`/`model-specific` `transferScope` and `38` attempts: `24` accepted, `14` rejected across `gemini-4-hydrogen-xhigh`, `gemini-4-argon-high`, `claude-opus-5-5-high`, and `codex`).
+- CRSI `evolve`/`heldout` task split (`10`/`10`) in `benchmarks/tasks.json` (`v2.1.0`, keeping all prompts, fixtures, and eval criteria unchanged) plus `SIM` and `CRSI` glossary definitions in `docs/GLOSSARY.md`.
+- `recordSimAttempt` (`--record-sim`), `synthesizeSimModels` (`--synthesize-models`), `summarizeByArm`, `summarizeSplitReports`, `--split all|evolve|heldout`, and `--optimizer-view` (`HELDOUT_BLIND` redaction of `heldout` item details and trajectories while preserving aggregate `heldoutSummary`) in `scripts/ab-benchmark.mjs` (`2,761` lines).
+- Check #15 Monotonic SIM Floor (`benchmarks/sim-memory.json`) and `tasks.json` `split` invariance in `scripts/rules-check.ts` (`883` lines), plus `summarizeSimMemory` and Section 4 `self-search --strict` validation in `scripts/harness-metrics.mjs` (`725` lines).
+- Regression Test 35 in `tests/harness-v3.test.mjs` (`2,264` lines) covering balanced `evolve`/`heldout` splits, `+0`-token-tax SIM telemetry (`~854` static rule tokens, `~44` idle skill tokens), `--optimizer-view` blinding, `recordSimAttempt` alias merge and regression/Hack-Grader rejection, `--synthesize-models`, and Check #15 monotonic enforcement.
+
+### Changed
+- Updated `.agents/skills/harness-optimizer/SKILL.md` (`4,216 B`, 4-stage CRSI/SIM loop), `.agents/skills/port-harness/SKILL.md` (`3,565 B`, `v4.1` + Table 8 `transferScope` recalibration check), and `.agents/skills/port-harness/agents/openai.yaml` while preserving `disable-model-invocation: true` (`0` idle tokens) and leaving `harness/global/core.mjs` untouched (`949` lines `<= 950`).
+- Raised `runSandboxedVerification` default `timeoutMs` (`120_000` -> `360_000`) with `evaluateCriticGate` `timeoutMs` passthrough in `harness/global/critic-gate.mjs` (`676` lines) so `npm run critic:gate -- --sandbox` runs the 55-test suite cleanly under isolated `HOME`.
+
 ## [0.4.0] - 2026-11-18
 ### Added
 - Unprivileged Linux network+PID namespace isolation (`unshare -Unpf`), ephemeral copy-on-write snapshot execution (`--ephemeral`), full read-only workspace mode (`--ro` / `--read-only`), and macOS Seatbelt SBPL profile generator (`buildSeatbeltProfile(policy)`) in `scripts/sandbox-run.mjs` (`1,425` lines) and `harness/global/core.mjs` (`949` lines `<= 950`, including `"harness/global/critic-gate.mjs"` in `TRUSTED_REPO_SCRIPTS`).

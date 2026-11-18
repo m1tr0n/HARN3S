@@ -4,26 +4,27 @@ disable-model-invocation: true
 description: SelfSearch trajectory miner and context budget profiler. Run after complex sessions or repeated failures.
 ---
 
-# Harness Optimizer (SelfSearch & OO-Harness Evolution)
+# Harness Optimizer (SelfSearch & CRSI/SIM OO-Harness Evolution)
 
-Implements closed-loop harness reflection (`AGENTS.md`, `arXiv:2610.28380 OO-Harness`, and `mattpocock/skills/retro`). Instead of guessing why an agent struggled or bloating `AGENTS.md` with verbose prose, it profiles static context tax and mines real session transcripts.
+Implements closed-loop Continual Recursive Self-Improvement (`CRSI`, `arXiv:2611.18856`), `OO-Harness` (`arXiv:2610.28380`), and `mattpocock/skills/retro`. Instead of guessing why an agent struggled or bloating `AGENTS.md`, it profiles static context tax, mines transcripts, and evolves rules against an `evolve`/`heldout` blind benchmark while logging every attempt in `benchmarks/sim-memory.json` (`SIM`).
 
 ## When to use
-Invoke manually (`/harness-optimizer`) at the end of a complex task, after repeated tool/hook failures, or when auditing context budget.
+Invoke manually (`/harness-optimizer`) at the end of a complex task, after repeated tool/hook failures, or when calibrating the harness (`0` idle runtime tokens via `disable-model-invocation: true`).
 
-## 3-Stage Closed-Loop Workflow
+## 4-Stage CRSI / SIM Closed-Loop Workflow
 
-### Stage 1: Run Static Context Budget & Trajectory Miner
-Execute the zero-dependency profiler:
+### Stage 1: Profile Budget, Trajectory & Blind `evolve` Split
+Execute the profiler, cross-model synthesis, and blind `evolve` evaluation:
 ```bash
-npm run self-search
+npm run self-search -- --strict
+npm run bench:ab -- --simulate --split evolve --optimizer-view
+node scripts/ab-benchmark.mjs --synthesize-models
 ```
-(`node scripts/harness-metrics.mjs`)
-
-Review the three sections of output:
-1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify that always-on static rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 1,100` tokens total, and that `docs/DECISIONS.md`, `docs/SESSION.md` (`<= 4,000` chars), and every individual rule file stay well under Antigravity's 24,000-byte limit.
+Review the four `self-search` sections plus the blind benchmark:
+1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify always-on rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 1,100` tokens total, and `docs/DECISIONS.md`, `docs/SESSION.md` (`<= 4,000` chars), and every rule file stay under 24,000 bytes.
 2. **Progressive Disclosure Audit:** Verify orchestrator skills carry `disable-model-invocation: true` and `agents/openai.yaml`.
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
+4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. Keep `heldout` item details redacted (`HELDOUT_BLIND`, `--optimizer-view` per `arXiv:2611.18856` §3.1) to prevent overfitting.
 
 ### Stage 2: Route the Lesson (`Context Pressure Separation`)
 Do **not** dump style rules into `AGENTS.md` or `docs/MODEL-RULES.md`. Route each finding by its cybernetic class:
@@ -32,8 +33,18 @@ Do **not** dump style rules into `AGENTS.md` or `docs/MODEL-RULES.md`. Route eac
 3. **Repo Landmine (`AGENTS.md`):** Only if the failure is a non-inferable repo landmine that every builder session must know upfront, add a single bullet **$\le 180$ characters** (`OO-Harness` routing lesson cap) to `AGENTS.md` (`## Project Landmines`), following the `protected-doc-change` procedure.
 
 ### Stage 3: Verify All Guards
+Run all deterministic verification gates:
 ```bash
 npm run rules:check
 npm run floor:check
 npm run session:check
+npm run self-search -- --strict
 ```
+
+### Stage 4: Record SIM Outcome & Held-Out Gate
+Record the round (accepted or rejected) in `benchmarks/sim-memory.json` via `--record-sim`:
+```bash
+node scripts/ab-benchmark.mjs --record-sim "<problemIdOrName>" --what "<change summary>" --files "<a,b>" --predicted "<T01,T05>" --transfer-scope "<universal|repo-calibrated|model-specific>" --policy-model "<model>"
+```
+- `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, and rejects (`accepted: false`) any candidate causing a `heldout` regression or `Hack Grader` violation.
+- `rules-check.ts` Check #15 (Monotonic SIM Floor) permits appending new attempts/problems without editing `docs/DECISIONS.md`, while blocking deletion or alteration of committed SIM history.

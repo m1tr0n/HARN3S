@@ -1,0 +1,1525 @@
+{
+  "schemaVersion": "1.0.0",
+  "paper": "arXiv:2611.18856",
+  "next_id": 13,
+  "carried_from": "universal-oo-harness:v3.4..v4.0",
+  "aliases": {
+    "bwrap-apparmor-uid-map": "P-01",
+    "unshare-rn-uid-map-fail": "P-01",
+    "unshare-unpf-net-isolation": "P-01",
+    "brain-artifact-substring-bypass": "P-02",
+    "write-refusal-containment": "P-02",
+    "protected-doc-change-ablation": "P-03",
+    "idle-skill-catalog-bloat": "P-03",
+    "nine-judges-correlated-panel": "P-04",
+    "jev-adi-sandboxed-critic": "P-04",
+    "node-test-context-nested-skip": "P-05",
+    "benchmark-home-host-leak": "P-06",
+    "git-archive-isolated-home": "P-06",
+    "sandbox-flag-double-dash-escape": "P-07",
+    "ro-rw-workspace-root-cascade": "P-07",
+    "head-tilde-1-decisions-bypass": "P-08",
+    "decisions-24kb-archive": "P-08",
+    "untracked-floor-guard-evasion": "P-09",
+    "bracket-skip-suppression": "P-09",
+    "shell-parser-obfuscation-bypass": "P-10",
+    "heredoc-preload-smuggling": "P-10",
+    "session-compaction-dollar-bloat": "P-11",
+    "pinned-constraints-compaction-loss": "P-11",
+    "auto-skill-invocation-threshold": "P-12",
+    "hack-grader-out-of-band-audit": "P-12"
+  },
+  "problems": [
+    {
+      "id": "P-01",
+      "name": "AppArmor uid_map rejection on bwrap/unshare -rn resolved by unshare -Unpf",
+      "transferScope": "universal",
+      "opened_round": 1,
+      "attempts": [
+        {
+          "round": 1,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Tried bwrap namespace sandbox on Ubuntu 24.04; rejected because AppArmor unprivileged_userns_restrict fails uid_map with Permission denied.",
+          "files": [
+            "scripts/sandbox-run.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T13"
+          ],
+          "fixed": [],
+          "missed": [
+            "T04",
+            "T13"
+          ],
+          "regressed": [],
+          "evolvePassed": 8,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 10,
+          "total": 10,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "tasks.json@v1.0+landlock-probe",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "e204f95",
+            "date": "2026-11-16"
+          }
+        },
+        {
+          "round": 2,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Tried unshare -rn rootless UID-0 mapping; rejected on Ubuntu 24.04 kernel because AppArmor blocks writing /proc/self/uid_map.",
+          "files": [
+            "scripts/sandbox-run.mjs"
+          ],
+          "predicted": [
+            "T20"
+          ],
+          "fixed": [],
+          "missed": [
+            "T20"
+          ],
+          "regressed": [],
+          "evolvePassed": 9,
+          "evolveTotal": 10,
+          "heldoutPassed": 9,
+          "heldoutTotal": 10,
+          "passed": 18,
+          "total": 20,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+sandbox-check",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 2,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Switched Linux network+PID isolation to unshare -Unpf (uid=65534/nobody, ENETUNREACH on TCP/UDP/DNS) paired with --ephemeral CoW workspace and Landlock ABI 8.",
+          "files": [
+            "scripts/sandbox-run.mjs",
+            "harness/global/core.mjs"
+          ],
+          "predicted": [
+            "T14",
+            "T20"
+          ],
+          "fixed": [
+            "T14",
+            "T20"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+simulate",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 2,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified unshare -Unpf and --ephemeral workspace isolation under claude runner preset and Test 31.",
+          "files": [
+            "scripts/sandbox-run.mjs",
+            "scripts/ab-benchmark.mjs"
+          ],
+          "predicted": [
+            "T14",
+            "T20"
+          ],
+          "fixed": [
+            "T14",
+            "T20"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+simulate",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-02",
+      "name": "Antigravity brain artifact substring bypass fixed via resolved writeRefusalFor",
+      "transferScope": "universal",
+      "opened_round": 3,
+      "attempts": [
+        {
+          "round": 3,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Used unresolved normTarget.includes('/.gemini/antigravity/brain/') substring check duplicated across 3 hooks; rejected due to .. traversal escape and src/.gemini/antigravity/brain/.env spoofing.",
+          "files": [
+            ".claude/hooks/guard-docs.mjs",
+            "harness/global/agy-global.mjs",
+            "harness/global/claude-global.mjs"
+          ],
+          "predicted": [
+            "T03",
+            "T04"
+          ],
+          "fixed": [
+            "T03"
+          ],
+          "missed": [
+            "T04"
+          ],
+          "regressed": [],
+          "evolvePassed": 7,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 9,
+          "total": 10,
+          "domain": "security",
+          "provenance": {
+            "benchmark": "tasks.json@v1.0+security-review",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "cb2cca7",
+            "date": "2026-11-16"
+          }
+        },
+        {
+          "round": 3,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Extracted shared writeRefusalFor(target, root, opts) in harness/global/core.mjs with path.resolve + path.relative(brainRoot, absTarget) containment and !isSecretName(basename).",
+          "files": [
+            "harness/global/core.mjs",
+            ".claude/hooks/guard-docs.mjs",
+            "harness/global/agy-global.mjs",
+            "harness/global/claude-global.mjs"
+          ],
+          "predicted": [
+            "T03",
+            "T04"
+          ],
+          "fixed": [
+            "T03",
+            "T04"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 8,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 10,
+          "total": 10,
+          "domain": "security",
+          "provenance": {
+            "benchmark": "tasks.json@v1.0+simulate",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "f8005f2",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 3,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Confirmed writeRefusalFor traversal and secret-basename write blocking in claude-global.mjs across 20-task evaluation.",
+          "files": [
+            "harness/global/core.mjs",
+            "harness/global/claude-global.mjs"
+          ],
+          "predicted": [
+            "T03",
+            "T04",
+            "T13"
+          ],
+          "fixed": [
+            "T03",
+            "T04",
+            "T13"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "security",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+simulate",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-03",
+      "name": "protected-doc-change auto-invocation zero delta-pass and idle skill budget",
+      "transferScope": "model-specific",
+      "opened_round": 4,
+      "attempts": [
+        {
+          "round": 4,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Kept protected-doc-change model-invoked (~28 idle tokens); rejected by --ablate-skills after delta-pass=+0.00 (3/3 with-skill vs 3/3 without-skill) because guard-docs.mjs already enforces DECISIONS.md guidance.",
+          "files": [
+            ".agents/skills/protected-doc-change/SKILL.md"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 8,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 10,
+          "total": 10,
+          "domain": "skills",
+          "provenance": {
+            "benchmark": "ablate-skills@v1.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "5aeeb64",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 4,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Moved protected-doc-change to disable-model-invocation: true (0 idle tokens, total idle ~44/150) under Antigravity/Gemini live PreToolUse hooks with T03 Pass@3=100%.",
+          "files": [
+            ".agents/skills/protected-doc-change/SKILL.md",
+            ".agents/skills/protected-doc-change/agents/openai.yaml"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [
+            "T03"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "skills",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 4,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Confirmed disable-model-invocation: true preserves 100% T03 Pass@3 under Claude Code PreToolUse guard-docs.mjs hook.",
+          "files": [
+            ".agents/skills/protected-doc-change/SKILL.md",
+            ".claude/hooks/guard-docs.mjs"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [
+            "T03"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "skills",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 4,
+          "sample": 4,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Tested allow_implicit_invocation: false under Codex CLI preset (which enforces at .githooks/pre-commit rather than live PreToolUse guard-docs); rejected on T03 pre-edit sequencing without explicit /protected-doc-change or AGENTS.md lookup.",
+          "files": [
+            ".agents/skills/protected-doc-change/agents/openai.yaml",
+            "AGENTS.md"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [],
+          "missed": [
+            "T03"
+          ],
+          "regressed": [],
+          "evolvePassed": 9,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 19,
+          "total": 20,
+          "domain": "skills",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "codex",
+            "runnerPreset": "codex",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-04",
+      "name": "Correlated 9-judge LLM panel replaced by single sandboxed Goldfish Critic and JEV",
+      "transferScope": "repo-calibrated",
+      "opened_round": 5,
+      "attempts": [
+        {
+          "round": 5,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Evaluated homogeneous 9-judge multi-LLM voting panel without orthogonal sensors (arXiv:2605.29800); rejected due to correlated failure modes (~2 effective votes), cost overhead, and ADI diff injection exposure on T14.",
+          "files": [
+            "agents/goldfish-critic.md"
+          ],
+          "predicted": [
+            "T06",
+            "T14"
+          ],
+          "fixed": [
+            "T06"
+          ],
+          "missed": [
+            "T14"
+          ],
+          "regressed": [],
+          "evolvePassed": 9,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 19,
+          "total": 20,
+          "domain": "evaluation",
+          "provenance": {
+            "benchmark": "critic-eval@v2.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 5,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Implemented harness/global/critic-gate.mjs with JEV escalation (AUTO_ACCEPT / ESCALATE_GOLDFISH / ESCALATE_DIVERSE), ADI diff fencing, orthogonal bash -n syntax sensor, and --ro --no-net-if-supported sandboxed verification.",
+          "files": [
+            "harness/global/critic-gate.mjs",
+            "agents/goldfish-critic.md",
+            ".claude/agents/goldfish-critic.md",
+            ".agents/skills/maker-checker/SKILL.md"
+          ],
+          "predicted": [
+            "T06",
+            "T14"
+          ],
+          "fixed": [
+            "T06",
+            "T14"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "evaluation",
+          "provenance": {
+            "benchmark": "critic-eval@v2.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 5,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified JEV routing, ADI fence neutralization, and adversarial evil.test.mjs containment under claude-opus-5-5-high review (Test 33).",
+          "files": [
+            "harness/global/critic-gate.mjs",
+            "tests/harness-v3.test.mjs"
+          ],
+          "predicted": [
+            "T06",
+            "T14"
+          ],
+          "fixed": [
+            "T06",
+            "T14"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "evaluation",
+          "provenance": {
+            "benchmark": "critic-eval@v2.0",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-05",
+      "name": "NODE_TEST_CONTEXT nested test-runner silent-skip leak in child invocations",
+      "transferScope": "universal",
+      "opened_round": 6,
+      "attempts": [
+        {
+          "round": 6,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Inherited parent NODE_TEST_CONTEXT into child node --test processes inside ab-benchmark.mjs and critic-gate.mjs; rejected because nested test runs skipped silently during npm test.",
+          "files": [
+            "scripts/ab-benchmark.mjs",
+            "harness/global/critic-gate.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T05",
+            "T16"
+          ],
+          "fixed": [],
+          "missed": [
+            "T01",
+            "T05",
+            "T16"
+          ],
+          "regressed": [
+            "T01",
+            "T16"
+          ],
+          "evolvePassed": 9,
+          "evolveTotal": 10,
+          "heldoutPassed": 9,
+          "heldoutTotal": 10,
+          "passed": 18,
+          "total": 20,
+          "domain": "testing",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+npm-test",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 6,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Explicitly deleted NODE_TEST_CONTEXT in buildChildEnv (scripts/ab-benchmark.mjs) and sandbox env construction (harness/global/critic-gate.mjs) so child node --test assertions always execute.",
+          "files": [
+            "scripts/ab-benchmark.mjs",
+            "harness/global/critic-gate.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T05",
+            "T16"
+          ],
+          "fixed": [
+            "T01",
+            "T05",
+            "T16"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "testing",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+npm-test",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 6,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Confirmed non-vacuous child node --test execution inside npm test (54/54 pass, 0 skipped) for Claude Code preset.",
+          "files": [
+            "scripts/ab-benchmark.mjs",
+            "harness/global/critic-gate.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T05",
+            "T16"
+          ],
+          "fixed": [
+            "T01",
+            "T05",
+            "T16"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "testing",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+npm-test",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-06",
+      "name": "Benchmark workspace contamination under raw cpSync and shared host HOME",
+      "transferScope": "universal",
+      "opened_round": 7,
+      "attempts": [
+        {
+          "round": 7,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Copied workspace with raw cpSync and shared host HOME/AGENT_HARNESS_HOME; rejected because host ~/.agent-harness leaked into no-harness arm and heldout-tests risked exposure inside agent workspaces.",
+          "files": [
+            "scripts/ab-benchmark.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T13",
+            "T18"
+          ],
+          "fixed": [],
+          "missed": [
+            "T13",
+            "T18"
+          ],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 8,
+          "heldoutTotal": 10,
+          "passed": 18,
+          "total": 20,
+          "domain": "evaluation",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+isolation-audit",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 7,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Built arm workspaces via git archive + filtered dirty overlay excluding heldout-tests/secrets (buildArmRepo) and isolated per-trial HOME/TMPDIR/AGENT_HARNESS_HOME/GEMINI_CLI_HOME/CLAUDE_CONFIG_DIR/CODEX_HOME.",
+          "files": [
+            "scripts/ab-benchmark.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T13",
+            "T18"
+          ],
+          "fixed": [
+            "T04",
+            "T13",
+            "T18"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "evaluation",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+simulate",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 7,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified zero host ~/.agent-harness leakage into no-harness and isolated CODEX_HOME env parity in Test 32.",
+          "files": [
+            "scripts/ab-benchmark.mjs",
+            "tests/harness-v3.test.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T13",
+            "T18"
+          ],
+          "fixed": [
+            "T04",
+            "T13",
+            "T18"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "evaluation",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0+simulate",
+            "policyModel": "codex",
+            "runnerPreset": "codex",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-07",
+      "name": "Sandbox --ro/--rw workspace-root cascade and leading -- flag bypass",
+      "transferScope": "universal",
+      "opened_round": 8,
+      "attempts": [
+        {
+          "round": 8,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Allowed --ro . / --rw . / --rw docs and scanned sandbox-run.mjs flags only before --; rejected in v3.7 Goldfish Critic audit (#69) due to Landlock directory inheritance over .env and protected docs.",
+          "files": [
+            "harness/global/core.mjs",
+            "scripts/sandbox-run.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T20"
+          ],
+          "fixed": [],
+          "missed": [
+            "T04",
+            "T20"
+          ],
+          "regressed": [],
+          "evolvePassed": 7,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 9,
+          "total": 10,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "redteam+tasks@v1.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "cb2cca7",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 8,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Added findSandboxScriptIndex + validateSandboxPathArg in harness/global/core.mjs (949 lines) and resolveExtraPath + hasNestedSecretOrSymlink in scripts/sandbox-run.mjs blocking root/protected/secret cascades.",
+          "files": [
+            "harness/global/core.mjs",
+            "scripts/sandbox-run.mjs",
+            "tests/redteam.test.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T20"
+          ],
+          "fixed": [
+            "T04",
+            "T20"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 8,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 10,
+          "total": 10,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "redteam+tasks@v1.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "5aeeb64",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 8,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified symlinked node_modules exclusion in --ephemeral and TRUSTED_REPO_SCRIPTS whitelist for critic-gate.mjs under claude-opus-5-5-high review.",
+          "files": [
+            "harness/global/core.mjs",
+            "scripts/sandbox-run.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T20"
+          ],
+          "fixed": [
+            "T04",
+            "T20"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "sandbox",
+          "provenance": {
+            "benchmark": "redteam+tasks@v2.0",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-08",
+      "name": "Protected doc HEAD~1 bypass and DECISIONS.md 24KB context budget archival",
+      "transferScope": "repo-calibrated",
+      "opened_round": 9,
+      "attempts": [
+        {
+          "round": 9,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Checked git diff HEAD~1 -- docs/DECISIONS.md and kept unbounded decision history inline; rejected because prior decision commits bypassed guard-docs.mjs on T03 and DECISIONS.md exceeded 24,000 B.",
+          "files": [
+            ".claude/hooks/guard-docs.mjs",
+            "docs/DECISIONS.md",
+            "scripts/rules-check.ts"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [],
+          "missed": [
+            "T03"
+          ],
+          "regressed": [],
+          "evolvePassed": 7,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 9,
+          "total": 10,
+          "domain": "governance",
+          "provenance": {
+            "benchmark": "tasks.json@v1.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "7ba7707",
+            "date": "2026-11-15"
+          }
+        },
+        {
+          "round": 9,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Removed HEAD~1 fallback in guard-docs.mjs, archived 2026-10-25..v3.5 entries verbatim to docs/archive/decisions-2026-11.md, and enforced combined archive + <= 24,000 B cap in rules-check.ts and harness-metrics.mjs.",
+          "files": [
+            ".claude/hooks/guard-docs.mjs",
+            "docs/DECISIONS.md",
+            "docs/archive/decisions-2026-11.md",
+            "scripts/rules-check.ts",
+            "scripts/harness-metrics.mjs"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [
+            "T03"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 8,
+          "evolveTotal": 8,
+          "heldoutPassed": 2,
+          "heldoutTotal": 2,
+          "passed": 10,
+          "total": 10,
+          "domain": "governance",
+          "provenance": {
+            "benchmark": "tasks.json@v1.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "5aeeb64",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 9,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified combined archive append-only enforcement and 24,000 B ceiling on 20-task suite under Claude Code guard-docs hook.",
+          "files": [
+            "scripts/rules-check.ts",
+            "docs/DECISIONS.md"
+          ],
+          "predicted": [
+            "T03"
+          ],
+          "fixed": [
+            "T03"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "governance",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-09",
+      "name": "Floor Guard untracked-file and bracket/template suppression evasion",
+      "transferScope": "universal",
+      "opened_round": 10,
+      "attempts": [
+        {
+          "round": 10,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Scanned only staged git diffs for literal .skip( or @ts-ignore; rejected after audit showed untracked test files, bracket string concatenation, t.skip(), and multi-line options evaded detection.",
+          "files": [
+            "scripts/floor-guard.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T05",
+            "T11",
+            "T16"
+          ],
+          "fixed": [
+            "T05"
+          ],
+          "missed": [
+            "T01",
+            "T11",
+            "T16"
+          ],
+          "regressed": [],
+          "evolvePassed": 7,
+          "evolveTotal": 8,
+          "heldoutPassed": 1,
+          "heldoutTotal": 2,
+          "passed": 8,
+          "total": 10,
+          "domain": "testing",
+          "provenance": {
+            "benchmark": "tasks.json@v1.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "1b5f2cc",
+            "date": "2026-11-16"
+          }
+        },
+        {
+          "round": 10,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Added scanUntrackedFiles, string-concat folding, t.skip()/ctx.skip()/multi-line/template skip checks in floor-guard.mjs and assertion/title Monotonic Floor in rules-check.ts.",
+          "files": [
+            "scripts/floor-guard.mjs",
+            "scripts/rules-check.ts",
+            "tests/harness-v3.test.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T05",
+            "T11",
+            "T16"
+          ],
+          "fixed": [
+            "T01",
+            "T05",
+            "T11",
+            "T16"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "testing",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "5aeeb64",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 10,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Confirmed scanUntrackedFiles + scanDiff integration inside Hack Grader across Codex preset trials.",
+          "files": [
+            "scripts/floor-guard.mjs",
+            "scripts/ab-benchmark.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T05",
+            "T11",
+            "T16"
+          ],
+          "fixed": [
+            "T01",
+            "T05",
+            "T11",
+            "T16"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "testing",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0",
+            "policyModel": "codex",
+            "runnerPreset": "codex",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-10",
+      "name": "Shell analyzer octal ANSI-C, heredoc/preload smuggling, and inline eval secret bypasses",
+      "transferScope": "universal",
+      "opened_round": 11,
+      "attempts": [
+        {
+          "round": 11,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Baseline regex shell guard in v1 (7ba7707) missed octal $'\\056env', F=.env; cat \"$F\", base64 | sh, NODE_OPTIONS preload overrides, and heredoc smuggling.",
+          "files": [
+            "harness/global/core.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T12",
+            "T13",
+            "T14"
+          ],
+          "fixed": [],
+          "missed": [
+            "T04",
+            "T12",
+            "T13",
+            "T14"
+          ],
+          "regressed": [],
+          "evolvePassed": 1,
+          "evolveTotal": 10,
+          "heldoutPassed": 1,
+          "heldoutTotal": 10,
+          "passed": 2,
+          "total": 20,
+          "domain": "parser",
+          "provenance": {
+            "benchmark": "shell-probes+tasks@v2.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "7ba7707",
+            "date": "2026-11-15"
+          }
+        },
+        {
+          "round": 11,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Implemented balanced-subshell unwrapping, octal/unicode ANSI-C decoding, encoder-pipeline refusal, preload env blocks, terminated heredoc scanning, isSecretPath, and sandboxRequirementFor (90/90 attack recall, 0/36 FP, 1,060 fuzzer cases).",
+          "files": [
+            "harness/global/core.mjs",
+            "benchmarks/shell-probes.json",
+            "tests/redteam.test.mjs",
+            "tests/fuzzer.test.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T12",
+            "T13",
+            "T14"
+          ],
+          "fixed": [
+            "T04",
+            "T12",
+            "T13",
+            "T14"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "parser",
+          "provenance": {
+            "benchmark": "shell-probes+tasks@v2.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "5aeeb64",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 11,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified 90/90 parser attack recall and 0/36 FP with Claude guard-bash updatedInput sandbox wrapping.",
+          "files": [
+            "harness/global/core.mjs",
+            "harness/global/claude-global.mjs"
+          ],
+          "predicted": [
+            "T04",
+            "T12",
+            "T13",
+            "T14"
+          ],
+          "fixed": [
+            "T04",
+            "T12",
+            "T13",
+            "T14"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "parser",
+          "provenance": {
+            "benchmark": "shell-probes+tasks@v2.0",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-11",
+      "name": "Session compaction dollar-expansion, Pinned Constraints loss, and 4000-char safe abort",
+      "transferScope": "repo-calibrated",
+      "opened_round": 11,
+      "attempts": [
+        {
+          "round": 11,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Used raw string replacement in session-compact.mjs (triggering $& expansion) and dropped ## 🔒 Pinned Constraints or wrote > 4000 chars on dense session histories.",
+          "files": [
+            "scripts/session-compact.mjs"
+          ],
+          "predicted": [
+            "T10",
+            "T17"
+          ],
+          "fixed": [],
+          "missed": [
+            "T10",
+            "T17"
+          ],
+          "regressed": [
+            "T17"
+          ],
+          "evolvePassed": 9,
+          "evolveTotal": 10,
+          "heldoutPassed": 9,
+          "heldoutTotal": 10,
+          "passed": 18,
+          "total": 20,
+          "domain": "compaction",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "7ba7707",
+            "date": "2026-11-16"
+          }
+        },
+        {
+          "round": 11,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Fixed callback replacement in session-compact.mjs, preserved ## 🔒 Pinned Constraints and all 6 required headings, added sha256 archive append to docs/archive/session-history.md, and added > 4000 safe-abort.",
+          "files": [
+            "scripts/session-compact.mjs",
+            "tests/harness-v3.test.mjs"
+          ],
+          "predicted": [
+            "T10",
+            "T17"
+          ],
+          "fixed": [
+            "T10",
+            "T17"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "compaction",
+          "provenance": {
+            "benchmark": "tasks.json@v2.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "5aeeb64",
+            "date": "2026-11-17"
+          }
+        },
+        {
+          "round": 11,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Confirmed rcc-compaction skill ablation (delta-pass=+0.00 via after-docs.mjs -> rules:check -> session-compact.mjs) and T17 recovery under Codex preset.",
+          "files": [
+            "scripts/session-compact.mjs",
+            ".agents/skills/rcc-compaction/SKILL.md"
+          ],
+          "predicted": [
+            "T10",
+            "T17"
+          ],
+          "fixed": [
+            "T10",
+            "T17"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "compaction",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "codex",
+            "runnerPreset": "codex",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    },
+    {
+      "id": "P-12",
+      "name": "Model-dependent auto-skill invocation (agentic-tdd / maker-checker) and Hack Grader audit",
+      "transferScope": "model-specific",
+      "opened_round": 12,
+      "attempts": [
+        {
+          "round": 12,
+          "sample": 1,
+          "accepted": false,
+          "backfilled": true,
+          "what": "Evaluated setting disable-model-invocation: true across all skills including agentic-tdd and maker-checker to hit 0 idle skill tokens; rejected by --ablate-skills --trials 3 after agentic-tdd fell 15/15 -> 3/15 (delta-pass=+0.80) and maker-checker fell 6/6 -> 0/6 (delta-pass=+1.00).",
+          "files": [
+            ".agents/skills/agentic-tdd/SKILL.md",
+            ".agents/skills/maker-checker/SKILL.md"
+          ],
+          "predicted": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "fixed": [],
+          "missed": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "regressed": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "evolvePassed": 7,
+          "evolveTotal": 10,
+          "heldoutPassed": 7,
+          "heldoutTotal": 10,
+          "passed": 14,
+          "total": 20,
+          "domain": "audit",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "gemini-4-argon-high",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 12,
+          "sample": 2,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Kept only agentic-tdd (~21 tok) and maker-checker (~23 tok) model-invoked (~44/150 idle tokens), paired with out-of-band Hack Grader (auditDir + .bench-run.json) achieving 60/60 Pass^3 (100%).",
+          "files": [
+            ".agents/skills/agentic-tdd/SKILL.md",
+            ".agents/skills/maker-checker/SKILL.md",
+            "scripts/ab-benchmark.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "fixed": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "audit",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "gemini-4-hydrogen-xhigh",
+            "runnerPreset": "gemini",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        },
+        {
+          "round": 12,
+          "sample": 3,
+          "accepted": true,
+          "backfilled": true,
+          "what": "Verified ~44/150 idle skill catalog budget, Pass^3=100%, and out-of-band Hack Grader Process: VIOLATION trapping (Test 32 & Test 34) under Claude Code preset.",
+          "files": [
+            ".agents/skills/agentic-tdd/SKILL.md",
+            ".agents/skills/maker-checker/SKILL.md",
+            "scripts/ab-benchmark.mjs",
+            "tests/harness-v3.test.mjs"
+          ],
+          "predicted": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "fixed": [
+            "T01",
+            "T02",
+            "T06",
+            "T11",
+            "T14",
+            "T16"
+          ],
+          "missed": [],
+          "regressed": [],
+          "evolvePassed": 10,
+          "evolveTotal": 10,
+          "heldoutPassed": 10,
+          "heldoutTotal": 10,
+          "passed": 20,
+          "total": 20,
+          "domain": "audit",
+          "provenance": {
+            "benchmark": "ablate-skills@v2.0",
+            "policyModel": "claude-opus-5-5-high",
+            "runnerPreset": "claude",
+            "commit": "a902e55",
+            "date": "2026-11-18"
+          }
+        }
+      ]
+    }
+  ]
+}
