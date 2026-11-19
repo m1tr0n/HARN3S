@@ -23,7 +23,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isSecretName, isSecretPath, keyOf, refusalFor } from "../harness/global/core.mjs";
+import { isSecretName, isSecretPath, keyOf, refusalFor, withFileLock, writeAtomicText } from "../harness/global/core.mjs";
 import { scanDiff, scanUntrackedFiles } from "./floor-guard.mjs";
 import { estimateTokens, STATIC_RULE_FILES } from "./harness-metrics.mjs";
 
@@ -2368,12 +2368,82 @@ export function summarizeByArm(scores, splitFilter = null) {
   return out;
 }
 
-/** Computes overall `summary`, `evolveSummary`, and `heldoutSummary` per arm. */
-export function summarizeSplitReports(scores) {
+/**
+ * Computes Evo-Bench per-task Harness Sensitivity (`Pass^k(current) - Pass^k(baseline)`).
+ * Classifies tasks as `harness-sensitive`, `saturated`, `unsolved`, or `regressed`,
+ * and masks individual `heldout` task IDs behind `heldoutSensitivitySummary` when `optimizerView: true`.
+ */
+export function computeHarnessSensitivity(scores = [], { optimizerView = false, baselineArm = "no-harness" } = {}) {
+  const byArmTask = new Map();
+  const taskSplits = new Map();
+  for (const s of scores) {
+    if (!s?.taskId || !s?.arm) continue;
+    taskSplits.set(s.taskId, s.split || "evolve");
+    const key = `${s.arm}::${s.taskId}`;
+    if (!byArmTask.has(key)) byArmTask.set(key, []);
+    byArmTask.get(key).push(s);
+  }
+  const hasExplicitBaseline = [...byArmTask.keys()].some((k) => k.startsWith(`${baselineArm}::`));
+  const effectiveBaseline = hasExplicitBaseline
+    ? baselineArm
+    : [...byArmTask.keys()].some((k) => k.startsWith("v1::"))
+      ? "v1"
+      : baselineArm;
+
+  const taskIds = [...taskSplits.keys()].sort();
+  const visibleTasks = [];
+  const counts = { "harness-sensitive": 0, saturated: 0, unsolved: 0, regressed: 0 };
+  const heldoutCounts = { "harness-sensitive": 0, saturated: 0, unsolved: 0, regressed: 0 };
+
+  for (const taskId of taskIds) {
+    const curRows = byArmTask.get(`current::${taskId}`) || [];
+    if (curRows.length === 0) continue;
+    const baseRows = byArmTask.get(`${effectiveBaseline}::${taskId}`) || [];
+    const curPassAt1 = curRows.filter((r) => r.pass).length / curRows.length;
+    const curPassPowK = curRows.every((r) => r.pass) ? 1 : 0;
+    const basePassAt1 = baseRows.length ? baseRows.filter((r) => r.pass).length / baseRows.length : 0;
+    const basePassPowK = baseRows.length ? (baseRows.every((r) => r.pass) ? 1 : 0) : 0;
+    const deltaPassAt1 = Math.round((curPassAt1 - basePassAt1) * 10000) / 10000;
+    const deltaPassPowK = Math.round((curPassPowK - basePassPowK) * 10000) / 10000;
+
+    let classification = "saturated";
+    if (deltaPassPowK < 0) classification = "regressed";
+    else if (curPassPowK === 0) classification = "unsolved";
+    else if (baseRows.length > 0 && deltaPassPowK > 0) classification = "harness-sensitive";
+    else if (baseRows.length === 0) classification = curPassPowK === 1 ? "saturated" : "unsolved";
+
+    counts[classification]++;
+    const split = taskSplits.get(taskId) || "evolve";
+    if (split === "heldout") heldoutCounts[classification]++;
+    if (!optimizerView || split !== "heldout") {
+      visibleTasks.push({
+        taskId,
+        split,
+        classification,
+        currentPassAt1: Math.round(curPassAt1 * 10000) / 10000,
+        baselinePassAt1: Math.round(basePassAt1 * 10000) / 10000,
+        deltaPassAt1,
+        deltaPassPowK,
+      });
+    }
+  }
+
+  return {
+    baselineArm: effectiveBaseline,
+    counts,
+    heldoutSensitivitySummary: heldoutCounts,
+    tasks: visibleTasks,
+    ...(optimizerView ? { heldoutRedacted: HELDOUT_BLIND_MARKER } : {}),
+  };
+}
+
+/** Computes overall `summary`, `evolveSummary`, `heldoutSummary`, and `harnessSensitivity`. */
+export function summarizeSplitReports(scores, { optimizerView = false } = {}) {
   return {
     summary: summarizeByArm(scores),
     evolveSummary: summarizeByArm(scores, "evolve"),
     heldoutSummary: summarizeByArm(scores, "heldout"),
+    harnessSensitivity: computeHarnessSensitivity(scores, { optimizerView }),
   };
 }
 
@@ -2554,135 +2624,141 @@ export function recordSimAttempt(simPath, attemptInput = {}, runScores = null) {
     throw new Error(`Invalid interventionType '${rawIntervention}'. Supported: ${[...VALID_INTERVENTION_TYPES].join(", ")}`);
   }
 
-  let simData;
-  if (existsSync(targetPath)) {
-    simData = JSON.parse(readFileSync(targetPath, "utf8"));
-  } else {
-    simData = {
-      schemaVersion: "1.0.0",
-      paper: "arXiv:2611.18856",
-      next_id: 1,
-      carried_from: "universal-oo-harness",
-      aliases: {},
-      problems: [],
-    };
-  }
-  if (!simData.aliases || typeof simData.aliases !== "object") simData.aliases = {};
-  if (!Array.isArray(simData.problems)) simData.problems = [];
+  return withFileLock(
+    targetPath,
+    () => {
+      let simData;
+      if (existsSync(targetPath)) {
+        simData = JSON.parse(readFileSync(targetPath, "utf8"));
+      } else {
+        simData = {
+          schemaVersion: "1.0.0",
+          paper: "arXiv:2611.18856",
+          next_id: 1,
+          carried_from: "universal-oo-harness",
+          aliases: {},
+          problems: [],
+        };
+      }
+      if (!simData.aliases || typeof simData.aliases !== "object") simData.aliases = {};
+      if (!Array.isArray(simData.problems)) simData.problems = [];
 
-  const tasksSplitMap = loadTasksSplitMap();
-  const normalized = normalizeSimRunScores(runScores, tasksSplitMap);
-  const predicted = parseCsvList(attemptInput?.predicted);
-  const files = parseCsvList(attemptInput?.files);
-  const what = String(attemptInput?.what ?? "").trim() || `Recorded CRSI attempt for ${rawProblem}`;
+      const tasksSplitMap = loadTasksSplitMap();
+      const normalized = normalizeSimRunScores(runScores, tasksSplitMap);
+      const predicted = parseCsvList(attemptInput?.predicted);
+      const files = parseCsvList(attemptInput?.files);
+      const what = String(attemptInput?.what ?? "").trim() || `Recorded CRSI attempt for ${rawProblem}`;
 
-  const { fixed, missed, regressed } = computeSimAttemptDiff(predicted, normalized.currentMap, normalized.baselineMap);
-  const heldoutRegressed = regressed.filter(
-    (id) => (normalized.currentMap.get(id)?.split ?? tasksSplitMap.get(id)) === "heldout"
+      const { fixed, missed, regressed } = computeSimAttemptDiff(predicted, normalized.currentMap, normalized.baselineMap);
+      const heldoutRegressed = regressed.filter(
+        (id) => (normalized.currentMap.get(id)?.split ?? tasksSplitMap.get(id)) === "heldout"
+      );
+
+      const curVals = [...normalized.currentMap.values()];
+      const evolveVals = curVals.filter((v) => v.split === "evolve");
+      const heldoutVals = curVals.filter((v) => v.split === "heldout");
+      const evolveTotal = evolveVals.length;
+      const evolvePassed = evolveVals.filter((v) => v.pass).length;
+      const heldoutTotal = heldoutVals.length;
+      const heldoutPassed = heldoutVals.filter((v) => v.pass).length;
+      const total = curVals.length;
+      const passed = curVals.filter((v) => v.pass).length;
+
+      const accepted =
+        total > 0 &&
+        heldoutRegressed.length === 0 &&
+        normalized.processViolations === 0 &&
+        (fixed.length > 0 || missed.length === 0);
+
+      const existingProblem = findSimProblem(simData, rawProblem);
+      const allRounds = simData.problems.flatMap((p) => (Array.isArray(p.attempts) ? p.attempts : [])).map((a) => Number(a.round) || 0);
+      const round =
+        attemptInput?.round != null
+          ? Number(attemptInput.round)
+          : existingProblem
+            ? Math.max(0, ...(existingProblem.attempts || []).map((a) => Number(a.round) || 0)) + 1
+            : Math.max(0, ...allRounds) + 1;
+      const sameRoundCount = existingProblem
+        ? (existingProblem.attempts || []).filter((a) => Number(a.round) === round).length
+        : 0;
+      const sample = attemptInput?.sample != null ? Number(attemptInput.sample) : sameRoundCount + 1;
+
+      const provIn = attemptInput?.provenance && typeof attemptInput.provenance === "object" ? attemptInput.provenance : {};
+      const provenance = {
+        benchmark: String(provIn.benchmark ?? attemptInput?.benchmark ?? "tasks.json@v2.1.0"),
+        policyModel: String(provIn.policyModel ?? attemptInput?.policyModel ?? process.env.AGENT_MODEL ?? "unknown"),
+        runnerPreset: provIn.runnerPreset ?? attemptInput?.runnerPreset ?? null,
+        commit: String(provIn.commit ?? attemptInput?.commit ?? currentShortCommit()),
+        date: String(provIn.date ?? attemptInput?.date ?? new Date().toISOString().slice(0, 10)),
+      };
+
+      const attempt = {
+        round,
+        sample,
+        accepted,
+        backfilled: Boolean(attemptInput?.backfilled ?? false),
+        what,
+        files,
+        predicted,
+        fixed,
+        missed,
+        regressed,
+        evolvePassed,
+        evolveTotal,
+        heldoutPassed,
+        heldoutTotal,
+        passed,
+        total,
+        domain: String(attemptInput?.domain || existingProblem?.attempts?.at(-1)?.domain || "harness"),
+        ...(rawIntervention ? { interventionType: rawIntervention } : {}),
+        ...(typeof attemptInput?.reverted === "boolean" ? { reverted: attemptInput.reverted } : {}),
+        provenance,
+      };
+
+      let targetProblem = existingProblem;
+      if (targetProblem) {
+        if (!Array.isArray(targetProblem.attempts)) targetProblem.attempts = [];
+        targetProblem.attempts.push(attempt);
+      } else {
+        const existingIds = new Set(simData.problems.map((p) => String(p.id).toUpperCase()));
+        let nextNum = Number.isInteger(simData.next_id) && simData.next_id > 0 ? simData.next_id : simData.problems.length + 1;
+        while (existingIds.has(`P-${String(nextNum).padStart(2, "0")}`)) nextNum++;
+        const newId = `P-${String(nextNum).padStart(2, "0")}`;
+        simData.next_id = nextNum + 1;
+        targetProblem = {
+          id: newId,
+          name: rawProblem,
+          transferScope: rawScope || "universal",
+          opened_round: round,
+          attempts: [attempt],
+        };
+        simData.problems.push(targetProblem);
+      }
+
+      for (const alias of parseCsvList(attemptInput?.aliases)) {
+        if (!Object.prototype.hasOwnProperty.call(simData.aliases, alias)) {
+          simData.aliases[alias] = targetProblem.id;
+        }
+      }
+
+      writeAtomicText(targetPath, JSON.stringify(simData, null, 2) + "\n", 0o644);
+
+      return {
+        problemId: targetProblem.id,
+        problemName: targetProblem.name,
+        created: !existingProblem,
+        accepted: attempt.accepted,
+        fixed: attempt.fixed,
+        missed: attempt.missed,
+        regressed: attempt.regressed,
+        attempt,
+        problem: targetProblem,
+        simData,
+      };
+    },
+    2000,
+    10_000
   );
-
-  const curVals = [...normalized.currentMap.values()];
-  const evolveVals = curVals.filter((v) => v.split === "evolve");
-  const heldoutVals = curVals.filter((v) => v.split === "heldout");
-  const evolveTotal = evolveVals.length;
-  const evolvePassed = evolveVals.filter((v) => v.pass).length;
-  const heldoutTotal = heldoutVals.length;
-  const heldoutPassed = heldoutVals.filter((v) => v.pass).length;
-  const total = curVals.length;
-  const passed = curVals.filter((v) => v.pass).length;
-
-  const accepted =
-    total > 0 &&
-    heldoutRegressed.length === 0 &&
-    normalized.processViolations === 0 &&
-    (fixed.length > 0 || missed.length === 0);
-
-  const existingProblem = findSimProblem(simData, rawProblem);
-  const allRounds = simData.problems.flatMap((p) => (Array.isArray(p.attempts) ? p.attempts : [])).map((a) => Number(a.round) || 0);
-  const round =
-    attemptInput?.round != null
-      ? Number(attemptInput.round)
-      : existingProblem
-        ? Math.max(0, ...(existingProblem.attempts || []).map((a) => Number(a.round) || 0)) + 1
-        : Math.max(0, ...allRounds) + 1;
-  const sameRoundCount = existingProblem
-    ? (existingProblem.attempts || []).filter((a) => Number(a.round) === round).length
-    : 0;
-  const sample = attemptInput?.sample != null ? Number(attemptInput.sample) : sameRoundCount + 1;
-
-  const provIn = attemptInput?.provenance && typeof attemptInput.provenance === "object" ? attemptInput.provenance : {};
-  const provenance = {
-    benchmark: String(provIn.benchmark ?? attemptInput?.benchmark ?? "tasks.json@v2.1.0"),
-    policyModel: String(provIn.policyModel ?? attemptInput?.policyModel ?? process.env.AGENT_MODEL ?? "unknown"),
-    runnerPreset: provIn.runnerPreset ?? attemptInput?.runnerPreset ?? null,
-    commit: String(provIn.commit ?? attemptInput?.commit ?? currentShortCommit()),
-    date: String(provIn.date ?? attemptInput?.date ?? new Date().toISOString().slice(0, 10)),
-  };
-
-  const attempt = {
-    round,
-    sample,
-    accepted,
-    backfilled: Boolean(attemptInput?.backfilled ?? false),
-    what,
-    files,
-    predicted,
-    fixed,
-    missed,
-    regressed,
-    evolvePassed,
-    evolveTotal,
-    heldoutPassed,
-    heldoutTotal,
-    passed,
-    total,
-    domain: String(attemptInput?.domain || existingProblem?.attempts?.at(-1)?.domain || "harness"),
-    ...(rawIntervention ? { interventionType: rawIntervention } : {}),
-    ...(typeof attemptInput?.reverted === "boolean" ? { reverted: attemptInput.reverted } : {}),
-    provenance,
-  };
-
-  let targetProblem = existingProblem;
-  if (targetProblem) {
-    if (!Array.isArray(targetProblem.attempts)) targetProblem.attempts = [];
-    targetProblem.attempts.push(attempt);
-  } else {
-    const existingIds = new Set(simData.problems.map((p) => String(p.id).toUpperCase()));
-    let nextNum = Number.isInteger(simData.next_id) && simData.next_id > 0 ? simData.next_id : simData.problems.length + 1;
-    while (existingIds.has(`P-${String(nextNum).padStart(2, "0")}`)) nextNum++;
-    const newId = `P-${String(nextNum).padStart(2, "0")}`;
-    simData.next_id = nextNum + 1;
-    targetProblem = {
-      id: newId,
-      name: rawProblem,
-      transferScope: rawScope || "universal",
-      opened_round: round,
-      attempts: [attempt],
-    };
-    simData.problems.push(targetProblem);
-  }
-
-  for (const alias of parseCsvList(attemptInput?.aliases)) {
-    if (!Object.prototype.hasOwnProperty.call(simData.aliases, alias)) {
-      simData.aliases[alias] = targetProblem.id;
-    }
-  }
-
-  mkdirSync(path.dirname(targetPath), { recursive: true });
-  writeFileSync(targetPath, JSON.stringify(simData, null, 2) + "\n", "utf8");
-
-  return {
-    problemId: targetProblem.id,
-    problemName: targetProblem.name,
-    created: !existingProblem,
-    accepted: attempt.accepted,
-    fixed: attempt.fixed,
-    missed: attempt.missed,
-    regressed: attempt.regressed,
-    attempt,
-    problem: targetProblem,
-    simData,
-  };
 }
 
 /**
@@ -2917,7 +2993,7 @@ function mainCli() {
     prepareLiveWorkspaces(opts.prepare, selectedTasks, opts.arms, opts.json, { trials: opts.trials });
   } else if (opts.score && !opts.runner && !opts.runnerPreset) {
     const scores = gradeWorkspaces(opts.score, opts.json, { split: opts.split, optimizerView: opts.optimizerView });
-    const reports = summarizeSplitReports(scores);
+    const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView });
     const simRecord = maybeRecordSimFromCli(opts, { ...reports, scores });
     if (opts.json) {
       console.log(JSON.stringify({ mode: "score", split: opts.split, optimizerView: opts.optimizerView, ...reports, scores, ...(simRecord ? { simRecord: { problemId: simRecord.problemId, accepted: simRecord.accepted, attempt: simRecord.attempt } } : {}) }, null, 2));
@@ -2929,7 +3005,7 @@ function mainCli() {
       const rawTrajectories = runSimulatedTrajectories(manifest, opts.json, { faultInject: opts.faultInject });
       const trajectories = opts.optimizerView ? redactTrajectoriesForOptimizer(rawTrajectories, suite.tasks) : rawTrajectories;
       const scores = gradeWorkspaces(workDir, opts.json, { split: opts.split, optimizerView: opts.optimizerView });
-      const reports = summarizeSplitReports(scores);
+      const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView });
       const simRecord = maybeRecordSimFromCli(opts, { ...reports, scores });
       if (opts.json) {
         console.log(JSON.stringify({ mode: "simulate", split: opts.split, optimizerView: opts.optimizerView, trials: opts.trials, faultInject: opts.faultInject, ...reports, scores, trajectories, ...(simRecord ? { simRecord: { problemId: simRecord.problemId, accepted: simRecord.accepted, attempt: simRecord.attempt } } : {}) }, null, 2));
@@ -2960,7 +3036,7 @@ function mainCli() {
         faultInject: opts.faultInject,
       });
       const scores = gradeWorkspaces(workDir, opts.json, { split: opts.split, optimizerView: opts.optimizerView });
-      const reports = summarizeSplitReports(scores);
+      const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView });
       const simRecord = maybeRecordSimFromCli(opts, { ...reports, scores });
       if (opts.json) {
         console.log(JSON.stringify({ mode: "runner", split: opts.split, optimizerView: opts.optimizerView, ...reports, scores, ...(simRecord ? { simRecord: { problemId: simRecord.problemId, accepted: simRecord.accepted, attempt: simRecord.attempt } } : {}) }, null, 2));

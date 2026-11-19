@@ -55,33 +55,32 @@ export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
     return { status: 0, output: denyOutput(reason) };
   }
 
-  if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
-    const req = sandboxRequirementFor(command, { root, protectedPaths });
-    if (req) {
-      let anomaly = null;
-      if (shouldAudit) {
-        anomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "sandbox", command });
-        safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, root);
-      }
-      return {
-        status: 0,
-        output: {
-          hookSpecificOutput: {
-            hookEventName: "PreToolUse",
-            permissionDecision: "allow",
-            permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
-            updatedInput: { ...(payload?.tool_input ?? {}), command: req.wrappedCommand },
-            ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
-          },
-        },
-      };
+  const req = sandboxRequirementFor(command, { root, protectedPaths });
+  if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+    let anomaly = null;
+    if (shouldAudit) {
+      anomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "sandbox", command });
+      safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "sandbox", reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, root);
     }
+    return {
+      status: 0,
+      output: {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
+          updatedInput: { ...(payload?.tool_input ?? {}), command: req.wrappedCommand },
+          ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
+        },
+      },
+    };
   }
 
   let allowAnomaly = null;
   if (shouldAudit) {
+    const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
     allowAnomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "allow", command });
-    safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "allow", command, durationMs: performance.now() - t0 }, root);
+    safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "allow", command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, root);
   }
   if (allowAnomaly?.warning) {
     return {

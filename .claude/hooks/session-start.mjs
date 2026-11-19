@@ -7,6 +7,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
 import { updateJsonState } from "../../harness/global/core.mjs";
 
+let recoverOrphanedVaults = null;
+try {
+  ({ recoverOrphanedVaults } = await import("../../scripts/sandbox-run.mjs"));
+} catch {}
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 
@@ -23,6 +28,7 @@ const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch
 
 export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const t0 = performance.now();
+  try { recoverOrphanedVaults?.(root); } catch {}
   const sessionId = payload?.session_id || payload?.conversationId || "default";
   const shell = payload?.shell || "claude-code";
   const stateFile = path.join(resolveStateDir(root), `stop-state-${safeSessionKey(sessionId)}.json`);

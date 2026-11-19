@@ -16,7 +16,71 @@ import { pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const { findExternalScriptArg, isSecretName, isSecretPath, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs } = await import(CORE_URL);
+const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+
+const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
+ * Recovers secret files and protected file modes left behind in a `userspace-confinement` vault
+ * if a prior sandbox process was terminated abruptly (e.g. `SIGKILL`).
+ */
+export function recoverOrphanedVaults(root = process.cwd()) {
+  const wsRoot = path.resolve(root);
+  const stateDir = vaultStateDir(wsRoot);
+  if (!existsSync(stateDir)) return { recovered: 0, manifestsCleaned: 0 };
+  let files = [];
+  try {
+    files = readdirSync(stateDir).filter((f) => /^active-vault-\d+\.json$/.test(f));
+  } catch {
+    return { recovered: 0, manifestsCleaned: 0 };
+  }
+  let recovered = 0;
+  let manifestsCleaned = 0;
+  for (const f of files) {
+    const manifestPath = path.join(stateDir, f);
+    let data = null;
+    try {
+      data = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch {
+      try { rmSync(manifestPath, { force: true }); manifestsCleaned++; } catch {}
+      continue;
+    }
+    if (!data || isPidAlive(Number(data.pid))) continue;
+    for (const sec of Array.isArray(data.secrets) ? data.secrets : []) {
+      try {
+        if (sec?.vaultPath && sec?.abs && existsSync(sec.vaultPath)) {
+          chmodSync(sec.vaultPath, sec.mode ?? 0o600);
+          if (existsSync(sec.abs)) rmSync(sec.abs, { recursive: true, force: true });
+          moveFileSync(sec.vaultPath, sec.abs);
+          chmodSync(sec.abs, sec.mode ?? 0o600);
+          recovered++;
+        }
+      } catch {}
+    }
+    for (const rec of Array.isArray(data.protected) ? data.protected : []) {
+      try {
+        if (rec?.abs && existsSync(rec.abs) && typeof rec.mode === "number") {
+          chmodSync(rec.abs, rec.mode);
+        }
+      } catch {}
+    }
+    if (data.vaultDir && existsSync(data.vaultDir)) {
+      try { rmSync(data.vaultDir, { recursive: true, force: true }); } catch {}
+    }
+    try { rmSync(manifestPath, { force: true }); manifestsCleaned++; } catch {}
+  }
+  return { recovered, manifestsCleaned };
+}
 
 const SYSTEM_RO_PATHS = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/snap", "/proc", "/sys", "/dev"];
 
@@ -660,9 +724,11 @@ function collectSecretFiles(wsRoot, vaultDir) {
  */
 export function withProtectedReadOnlyLock(root, fn) {
   const wsRoot = path.resolve(root);
+  recoverOrphanedVaults(wsRoot);
   const records = snapshotProtectedFiles(wsRoot);
   const vaultDir = mkdtempSync(path.join(os.tmpdir(), "harness-secret-vault-"));
   const secretRecords = collectSecretFiles(wsRoot, vaultDir);
+  const manifestPath = path.join(vaultStateDir(wsRoot), `active-vault-${process.pid}.json`);
   const vaulted = [];
   let restored = false;
 
@@ -706,6 +772,7 @@ export function withProtectedReadOnlyLock(root, fn) {
         tampered.push(`${rec.rel} (${err?.message || "verify error"})`);
       }
     }
+    try { rmSync(manifestPath, { force: true }); } catch {}
     if (tampered.length > 0) {
       throw new Error(`Protected file(s) tampered during sandbox execution: ${tampered.join(", ")}`);
     }
@@ -713,6 +780,18 @@ export function withProtectedReadOnlyLock(root, fn) {
 
   let isAsync = false;
   try {
+    if (secretRecords.length > 0 || records.length > 0) {
+      try {
+        writeAtomicJson(manifestPath, {
+          pid: process.pid,
+          wsRoot,
+          vaultDir,
+          secrets: secretRecords,
+          protected: records.map((r) => ({ abs: r.abs, mode: r.mode })),
+          createdAt: new Date().toISOString(),
+        });
+      } catch {}
+    }
     for (const sec of secretRecords) {
       moveFileSync(sec.abs, sec.vaultPath);
       vaulted.push(sec);
@@ -1186,18 +1265,28 @@ export function runInSandbox(cmdArgs, options = {}) {
       sandboxed: false,
     };
   }
+  let nestedUnshareFallback = false;
+  let fallbackWarning = "";
   if (options.unshareNet && !caps.unshareNet) {
-    return {
-      status: 126,
-      stdout: "",
-      stderr: "sandbox-run: --unshare-net requires Linux unshare -Unpf support\n",
-      sandboxed: false,
-    };
+    if (caps.mechanism === "linux-landlock" && caps.abi >= 4 && !options.strictUnshare) {
+      nestedUnshareFallback = true;
+      fallbackWarning = `sandbox-run: nested unshare -Unpf unavailable (EPERM); falling back to Landlock ABI ${caps.abi} network restriction\n`;
+      if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
+    } else {
+      return {
+        status: 126,
+        stdout: "",
+        stderr: "sandbox-run: --unshare-net requires Linux unshare -Unpf support\n",
+        sandboxed: false,
+        sandboxMode: "blocked",
+      };
+    }
   }
   const wantUnshareNet = Boolean(options.unshareNet) || ((ephemeral || ro) && Boolean(options.noNet || options.noNetIfSupported));
   const useUnshareNet = Boolean(caps.unshareNet && wantUnshareNet);
   const effectiveNoNet =
     Boolean(options.noNet) ||
+    nestedUnshareFallback ||
     (Boolean(options.noNetIfSupported) && (caps.abi >= 4 || useUnshareNet || caps.mechanism === "darwin-seatbelt"));
   if (options.noNet && !useUnshareNet && caps.abi < 4 && caps.mechanism !== "darwin-seatbelt") {
     return {
@@ -1205,10 +1294,10 @@ export function runInSandbox(cmdArgs, options = {}) {
       stdout: "",
       stderr: `sandbox-run: --no-net requires Landlock ABI >= 4 (got abi=${caps.abi})\n`,
       sandboxed: false,
+      sandboxMode: "blocked",
     };
   }
-  let fallbackWarning = "";
-  if (options.noNetIfSupported && !options.noNet && !effectiveNoNet) {
+  if (!fallbackWarning && options.noNetIfSupported && !options.noNet && !effectiveNoNet) {
     const label = caps.mechanism === "userspace-confinement" ? "userspace" : (caps.mechanism || "landlock");
     fallbackWarning = `sandbox-run: --no-net-if-supported fell back to proxy/env stripping (${label} abi=${caps.abi})\n`;
     if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
@@ -1338,12 +1427,19 @@ export function runInSandbox(cmdArgs, options = {}) {
       timeout: options.timeout ?? 60_000,
       env,
     });
+    const sandboxMode = useUnshareNet
+      ? "landlock+unshare"
+      : nestedUnshareFallback
+        ? `landlock-abi${caps.abi}-nested-fallback`
+        : `landlock-abi${caps.abi}`;
     return {
       status: res.status ?? 1,
       stdout: res.stdout ?? "",
       stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
       sandboxed: true,
       mechanism: "linux-landlock",
+      sandboxMode,
+      nestedUnshareFallback,
       abi: caps.abi,
       unshareNet: useUnshareNet,
       ephemeral,

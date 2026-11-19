@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.3] - 2026-11-19
+### Added
+- `harness/global/shell-parser.mjs` (`358` lines, synced globally via `scripts/install-global-harness.mjs` and protected in `docs/PROTECTED.txt`), decomposing `harness/global/core.mjs` from `949` down to `623` lines (`ARCH-01`) with full re-export compatibility and `rules-check.ts` Check #16 modular line-cap enforcement (`core.mjs <= 950`, `shell-parser.mjs <= 500`).
+- `writeAtomicText` in `harness/global/core.mjs` and `withFileLock` + atomic rename persistence around `benchmarks/sim-memory.json` (`scripts/ab-benchmark.mjs`) and `docs/SESSION.md` / `docs/archive/session-history.md` (`scripts/session-compact.mjs`) (`ARCH-02`).
+- `SIGKILL`-resilient `userspace-confinement` secret vault recovery (`recoverOrphanedVaults` in `scripts/sandbox-run.mjs`, called on startup in `.claude/hooks/session-start.mjs` and `withProtectedReadOnlyLock`), nested `--unshare-net` fallback to `Landlock ABI >= 4` on `EPERM` (`nestedUnshareFallback`, `sandboxMode`), and `sandboxMode: "unwrapped-env"` audit logging when `HARNESS_NO_SANDBOX_WRAP=1` bypasses sandboxing (`SEC-01`, `PERF-02`).
+- `Efficiency Perceptor` verification decay (`verifiedPass` / `resetChurn` cooling `editCount` and resetting `repeatedCmdStreak`) and cross-file edit streak reset in `harness/global/audit.mjs` (`BUG-01`).
+- Fast inner-loop test script `npm run test:fast` (`~10-12s`, skipping heavy 3-trial archive simulations `Tests 30, 32, 34, 35`) in `package.json` while retaining full `npm test` (`57/57`) as release gate (`PERF-01`).
+- Structured `evidenceBundle` (with `perceptor` state and `unwrappedBypassCount` escalation) in `harness/global/critic-gate.mjs` (`FEAT-01`), per-task `computeHarnessSensitivity` (`harness-sensitive` / `saturated` / `unsolved` / `regressed` with `HELDOUT_BLIND` redaction) in `scripts/ab-benchmark.mjs` (`FEAT-02`), and `Test 37` in `tests/harness-v3.test.mjs`.
+
 ## [0.4.2] - 2026-11-19
 ### Added
 - AutoRL `Efficiency Perceptor` & `Swamp TRACEPARENT` correlation in `harness/global/audit.mjs`: optional W3C `TRACEPARENT` / `HARNESS_TRACE_ID` 16-hex `traceId` in `appendHookAudit` (`<= 400 B`/line), plus first-visit vs. revisited action tracking (`firstVisitSteps`, `revisitedSteps`, `revisitRatio`, `repeatedCmdStreak`) and deterministic `NONE | HOT | COLD` intervention graduation in `trackSessionAnomaly`.

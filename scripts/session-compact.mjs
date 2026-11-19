@@ -11,8 +11,9 @@
 //   node scripts/session-compact.mjs --dry-run   # preview compaction & SHA-256 digest
 //   node scripts/session-compact.mjs --force     # compact Done items (>5) into docs/archive/
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { withFileLock, writeAtomicText } from "../harness/global/core.mjs";
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const SESSION_PATH = path.join(ROOT, "docs", "SESSION.md");
@@ -149,15 +150,28 @@ if (mode === "force") {
     process.exit(1);
   }
   if (archivedItems.length > 0) {
-    mkdirSync(ARCHIVE_DIR, { recursive: true });
-    const archiveFile = path.join(ARCHIVE_DIR, "session-history.md");
-    const stamp = new Date().toISOString().slice(0, 10);
-    const entry = `\n## Archived ${stamp} (sha256:${digest})\n${archivedItems.join("\n")}\n`;
-    const prev = existsSync(archiveFile) ? readFileSync(archiveFile, "utf8") : "# Archived Session Milestones\n";
-    writeFileSync(archiveFile, prev + entry, "utf8");
-    writeFileSync(SESSION_PATH, updatedSession, "utf8");
-    console.log(
-      `✓ Compacted ${archivedItems.length} item(s) (${totalCompacted} total) to docs/archive/session-history.md (new size: ${updatedSession.length} chars).`
+    let compactedNow = false;
+    withFileLock(
+      SESSION_PATH,
+      () => {
+        // Re-verify under lock to prevent duplicate archive writes on concurrent --force runs.
+        if (!existsSync(SESSION_PATH) || readFileSync(SESSION_PATH, "utf8") !== sessionText) return;
+        mkdirSync(ARCHIVE_DIR, { recursive: true });
+        const archiveFile = path.join(ARCHIVE_DIR, "session-history.md");
+        const stamp = new Date().toISOString().slice(0, 10);
+        const entry = `\n## Archived ${stamp} (sha256:${digest})\n${archivedItems.join("\n")}\n`;
+        const prev = existsSync(archiveFile) ? readFileSync(archiveFile, "utf8") : "# Archived Session Milestones\n";
+        writeAtomicText(archiveFile, prev + entry, 0o644);
+        writeAtomicText(SESSION_PATH, updatedSession, 0o644);
+        compactedNow = true;
+      },
+      2000,
+      10_000
     );
+    if (compactedNow) {
+      console.log(
+        `✓ Compacted ${archivedItems.length} item(s) (${totalCompacted} total) to docs/archive/session-history.md (new size: ${updatedSession.length} chars).`
+      );
+    }
   }
 }

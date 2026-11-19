@@ -170,24 +170,23 @@ export function handle(hook, input) {
           : existsSync(globalSbx)
             ? globalSbx.replace(/\\/g, "/")
             : null;
-      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
-        const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
-        if (req) {
-          const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
-          safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
-          return {
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: "allow",
-              permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
-              updatedInput: { ...(input?.tool_input ?? {}), command: req.wrappedCommand },
-              ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
-            },
-          };
-        }
+      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
+      if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);
+        return {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "allow",
+            permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
+            updatedInput: { ...(input?.tool_input ?? {}), command: req.wrappedCommand },
+            ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
+          },
+        };
       }
+      const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
       const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
-      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
+      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, auditRoot);
       return allowAnomaly?.warning
         ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: allowAnomaly.warning } }
         : {};

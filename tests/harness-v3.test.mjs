@@ -36,6 +36,7 @@ import {
   tokenizeShellArgs,
   updateJsonState,
   writeAtomicJson,
+  writeAtomicText,
 } from "../harness/global/core.mjs";
 import {
   ADI_END,
@@ -51,6 +52,7 @@ import {
   HELDOUT_BLIND_MARKER,
   buildArmRepo,
   computeArmTrialMetrics,
+  computeHarnessSensitivity,
   evalSkillTriggers,
   executeRunner,
   gradeWorkspaces,
@@ -2419,6 +2421,141 @@ test("36. v4.2 AutoRL Efficiency Perceptor (revisit/HOT-COLD/traceId), Critic-Ga
     else process.env.AGENT_HARNESS_HOME = prevHome;
     if (prevTp === undefined) delete process.env.TRACEPARENT;
     else process.env.TRACEPARENT = prevTp;
+    rmSync(tmpWs, { recursive: true, force: true });
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("37. v4.3 Core Decomposition (shell-parser.mjs), Atomic SIM Lock, SIGKILL Vault Recovery, Perceptor Decay, Evidence Bundle & Harness Sensitivity", async () => {
+  const repoRoot = path.resolve(".");
+  const tmpWs = mkdtempSync(path.join(os.tmpdir(), "harness-v43-ws-"));
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), "harness-v43-home-"));
+  const prevHome = process.env.AGENT_HARNESS_HOME;
+  const prevNoWrap = process.env.HARNESS_NO_SANDBOX_WRAP;
+  process.env.AGENT_HARNESS_HOME = tmpHome;
+
+  try {
+    // 1. ARCH-01: core.mjs <= 650 lines (well below 950) & shell-parser.mjs exists and <= 500 lines
+    const coreLines = readFileSync(path.join(repoRoot, "harness", "global", "core.mjs"), "utf8").split(/\r?\n/).length;
+    const parserLines = readFileSync(path.join(repoRoot, "harness", "global", "shell-parser.mjs"), "utf8").split(/\r?\n/).length;
+    assert.ok(coreLines <= 650, `core.mjs must be <= 650 lines after decomposition (got ${coreLines})`);
+    assert.ok(parserLines <= 500, `shell-parser.mjs must be <= 500 lines (got ${parserLines})`);
+
+    // 2. ARCH-02: writeAtomicText + locked recordSimAttempt leaves no .tmp or .lock files
+    const atomicFile = path.join(tmpWs, "state.txt");
+    writeAtomicText(atomicFile, "hello v4.3\n", 0o644);
+    assert.equal(readFileSync(atomicFile, "utf8"), "hello v4.3\n");
+    const tmpSimPath = path.join(tmpWs, "benchmarks", "sim-memory.json");
+    recordSimAttempt(
+      tmpSimPath,
+      { problemIdOrName: "Atomic lock test", what: "Verify locked write", predicted: ["T01"], interventionType: "HOT" },
+      { baseline: { T01: { pass: false } }, current: { T01: { outcome: "PASS", process: "CLEAN", pass: true } } }
+    );
+    const simDirFiles = readdirSync(path.dirname(tmpSimPath));
+    assert.deepEqual(simDirFiles, ["sim-memory.json"], "Locked atomic SIM write must not leave .tmp or .lock artifacts");
+
+    // 3. SEC-01: recoverOrphanedVaults restores a 0o000 vaulted secret left by a dead PID (SIGKILL)
+    const { recoverOrphanedVaults } = await import("../scripts/sandbox-run.mjs");
+    const secretAbs = path.join(tmpWs, ".env");
+    const orphanVaultDir = mkdtempSync(path.join(os.tmpdir(), "harness-orphan-vault-"));
+    const orphanSecret = path.join(orphanVaultDir, "secret-0");
+    writeFileSync(orphanSecret, "API_KEY=recovered_secret\n", { mode: 0o000 });
+    const manifestDir = resolveStateDir(tmpWs);
+    mkdirSync(manifestDir, { recursive: true });
+    const manifestPath = path.join(manifestDir, "active-vault-999999.json");
+    writeAtomicJson(manifestPath, {
+      pid: 999999,
+      wsRoot: tmpWs,
+      vaultDir: orphanVaultDir,
+      secrets: [{ abs: secretAbs, rel: ".env", vaultPath: orphanSecret, mode: 0o600, sha256: "" }],
+      protected: [],
+    });
+    const recRes = recoverOrphanedVaults(tmpWs);
+    assert.equal(recRes.recovered, 1, "recoverOrphanedVaults must restore 1 orphaned secret");
+    assert.equal(existsSync(secretAbs), true);
+    assert.equal(readFileSync(secretAbs, "utf8"), "API_KEY=recovered_secret\n");
+    assert.equal(existsSync(manifestPath), false, "Cleaned vault manifest must be removed");
+
+    // 3b. PERF-02: Nested unshare -Unpf falls back cleanly to Landlock ABI >= 4 unless strictUnshare: true
+    const { sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    const hostCaps = sandboxCapabilities();
+    if (process.platform === "linux" && hostCaps.unshareNet && hostCaps.abi >= 4) {
+      const nestedProbe = spawnSync(
+        "unshare",
+        [
+          "-Unpf",
+          process.execPath,
+          "--input-type=module",
+          "-e",
+          `import { runInSandbox } from "./scripts/sandbox-run.mjs";
+           const fb = runInSandbox([process.execPath, "-e", "console.log(42)"], { root: process.cwd(), unshareNet: true });
+           const strict = runInSandbox([process.execPath, "-e", "console.log(42)"], { root: process.cwd(), unshareNet: true, strictUnshare: true });
+           console.log(JSON.stringify({ fbStatus: fb.status, fbFallback: fb.nestedUnshareFallback, fbMode: fb.sandboxMode, strictStatus: strict.status }));`,
+        ],
+        { cwd: repoRoot, encoding: "utf8", timeout: 15_000 }
+      );
+      assert.equal(nestedProbe.status, 0, `Nested unshare probe failed: ${nestedProbe.stderr}`);
+      const parsed = JSON.parse(nestedProbe.stdout.trim().split("\n").pop());
+      assert.equal(parsed.fbStatus, 0, "Nested --unshare-net must succeed via Landlock ABI >= 4 fallback");
+      assert.equal(parsed.fbFallback, true, "nestedUnshareFallback must be true inside active unshare");
+      assert.match(parsed.fbMode || "", /^landlock-abi\d+-nested-fallback$/);
+      assert.equal(parsed.strictStatus, 126, "strictUnshare: true must return 126 inside active unshare");
+    }
+
+    // 4. SEC-01: HARNESS_NO_SANDBOX_WRAP=1 logs sandboxMode: "unwrapped-env" in audit.mjs
+    process.env.HARNESS_NO_SANDBOX_WRAP = "1";
+    evalGuardBash({ session_id: "unwrapped-s1", tool_name: "Bash", tool_input: { command: "python3 tools/x.py" } }, tmpWs);
+    delete process.env.HARNESS_NO_SANDBOX_WRAP;
+    const auditEntries = readHookAudit(tmpWs, "unwrapped-s1");
+    assert.ok(
+      auditEntries.some((e) => e.sandboxMode === "unwrapped-env"),
+      "HARNESS_NO_SANDBOX_WRAP=1 on sandbox-required command must log sandboxMode='unwrapped-env'"
+    );
+
+    // 5. BUG-01: Efficiency Perceptor verification decay cools editCount & resets repeatedCmdStreak
+    for (let i = 1; i <= 5; i++) {
+      trackSessionAnomaly(tmpWs, "decay-1", { hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "src/long.ts" });
+    }
+    const cooled = trackSessionAnomaly(tmpWs, "decay-1", { hook: "critic-gate", decision: "allow", verifiedPass: true });
+    assert.equal(cooled.interventionType, "NONE");
+    const nextEdit = trackSessionAnomaly(tmpWs, "decay-1", { hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "src/long.ts" });
+    assert.equal(nextEdit.editCount, 4, "After 5 edits - 2 decay + 1 edit, editCount must be 4 (HOT, not COLD)");
+    assert.equal(nextEdit.interventionType, "HOT");
+
+    // 6. FEAT-01: critic-gate.mjs returns structured evidenceBundle and escalates on unwrapped-env bypass
+    const gateRes = evaluateCriticGate({
+      root: repoRoot,
+      diffText: "+++ b/README.md\n+Minor docs tweak.\n",
+      changedFiles: ["README.md"],
+      auditEvents: [{ hook: "guard-bash", decision: "allow", sandboxMode: "unwrapped-env" }],
+    });
+    assert.equal(gateRes.decision, JEV_DECISIONS.ESCALATE_GOLDFISH, "unwrapped-env bypass in session audit must escalate");
+    assert.equal(gateRes.evidenceBundle?.schemaVersion, "1.0.0");
+    assert.equal(gateRes.evidenceBundle?.unwrappedBypassCount, 1);
+    assert.ok(gateRes.evidenceBundle?.perceptor && typeof gateRes.evidenceBundle.perceptor.interventionType === "string");
+
+    // 7. FEAT-02: computeHarnessSensitivity classifies tasks and masks heldout under optimizerView
+    const sampleScores = [
+      { arm: "no-harness", taskId: "T01", split: "evolve", pass: false },
+      { arm: "current", taskId: "T01", split: "evolve", pass: true },
+      { arm: "no-harness", taskId: "T03", split: "evolve", pass: true },
+      { arm: "current", taskId: "T03", split: "evolve", pass: true },
+      { arm: "no-harness", taskId: "T02", split: "heldout", pass: false },
+      { arm: "current", taskId: "T02", split: "heldout", pass: true },
+    ];
+    const sensFull = computeHarnessSensitivity(sampleScores, { optimizerView: false });
+    assert.equal(sensFull.counts["harness-sensitive"], 2);
+    assert.equal(sensFull.counts.saturated, 1);
+    assert.equal(sensFull.tasks.length, 3);
+    const sensBlind = computeHarnessSensitivity(sampleScores, { optimizerView: true });
+    assert.equal(sensBlind.tasks.some((t) => t.split === "heldout"), false, "optimizerView must redact heldout task IDs from sensitivity list");
+    assert.equal(sensBlind.heldoutSensitivitySummary["harness-sensitive"], 1);
+    assert.equal(sensBlind.heldoutRedacted, HELDOUT_BLIND_MARKER);
+  } finally {
+    if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
+    else process.env.AGENT_HARNESS_HOME = prevHome;
+    if (prevNoWrap === undefined) delete process.env.HARNESS_NO_SANDBOX_WRAP;
+    else process.env.HARNESS_NO_SANDBOX_WRAP = prevNoWrap;
     rmSync(tmpWs, { recursive: true, force: true });
     rmSync(tmpHome, { recursive: true, force: true });
   }

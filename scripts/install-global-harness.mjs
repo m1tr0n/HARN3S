@@ -39,6 +39,7 @@ const CLAUDE_SETTINGS = process.env.CLAUDE_SETTINGS || path.join(os.homedir(), "
 const CLAUDE_SKILL_DST = path.join(path.dirname(CLAUDE_SETTINGS), "skills", "port-harness");
 export const GROUP = "agent-harness-global";
 const FILES = [
+  ["harness/global/shell-parser.mjs", "shell-parser.mjs"],
   ["harness/global/core.mjs", "core.mjs"],
   ["harness/global/audit.mjs", "audit.mjs"],
   ["harness/global/critic-gate.mjs", "critic-gate.mjs"],

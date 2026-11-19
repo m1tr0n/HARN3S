@@ -432,6 +432,7 @@ const checks: Check[] = [
         "scripts/link-agent-skills.mjs",
         "scripts/ab-benchmark.mjs",
         "scripts/sandbox-run.mjs",
+        "harness/global/shell-parser.mjs",
         "harness/global/core.mjs",
         "harness/global/audit.mjs",
         "harness/global/agy-global.mjs",
@@ -859,6 +860,25 @@ const checks: Check[] = [
       if (issues.length === 0 || hasDatedDecisionAddition([simPath])) return null;
       const tail = issues.length > 5 ? ` (+${issues.length - 5} more)` : "";
       return `sim-memory.json monotonic floor violated without a dated docs/DECISIONS.md entry: ${issues.slice(0, 5).join("; ")}${tail}`;
+    },
+  },
+  {
+    name: "core.mjs (<= 950 lines) & shell-parser.mjs (<= 500 lines) stay modular",
+    run: () => {
+      const limits: Array<[string, number]> = [
+        ["harness/global/core.mjs", 950],
+        ["harness/global/shell-parser.mjs", 500],
+      ];
+      const bad: string[] = [];
+      for (const [rel, cap] of limits) {
+        if (!exists(rel)) {
+          bad.push(`missing ${rel}`);
+          continue;
+        }
+        const count = read(rel).split(/\r?\n/).length;
+        if (count > cap) bad.push(`${rel} has ${count} lines (cap ${cap})`);
+      }
+      return bad.length ? bad.join("; ") : null;
     },
   },
 ];

@@ -168,17 +168,16 @@ export function handle(hook, payload) {
           : existsSync(globalSbx)
             ? globalSbx.replace(/\\/g, "/")
             : null;
-      if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
-        const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
-        if (req) {
-          const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
-          safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
-          const msg = `Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`;
-          return denyRaw(anomaly?.warning ? `${msg}\n${anomaly.warning}` : msg);
-        }
+      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
+      if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);
+        const msg = `Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`;
+        return denyRaw(anomaly?.warning ? `${msg}\n${anomaly.warning}` : msg);
       }
+      const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
       const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, auditRoot);
       return allowAnomaly?.warning ? { ...allow, systemMessage: { systemMessage: allowAnomaly.warning } } : allow;
     }
     case "guard-read": {

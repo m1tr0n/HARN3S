@@ -145,6 +145,7 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
         : "";
 
     const traceId = extractTraceId(event);
+    const sandboxMode = event?.sandboxMode ? sanitizeAuditText(event.sandboxMode).slice(0, 24) : "";
     const entry = {
       ts: String(event?.ts || new Date().toISOString()).slice(0, 30),
       seq,
@@ -157,6 +158,7 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
       targetRel: normalizeTargetRel(event?.targetRel ?? event?.target ?? event?.file, wsRoot).slice(0, 80),
       cmdDigest,
       ...(traceId ? { traceId } : {}),
+      ...(sandboxMode ? { sandboxMode } : {}),
       durationMs: Math.round(Math.max(0, Number(event?.durationMs) || 0) * 100) / 100,
       gitHeadDirty: typeof event?.gitHeadDirty === "boolean" ? event.gitHeadDirty : null,
       prevSha256,
@@ -223,6 +225,7 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
   const defaultState = {
     consecutiveDenials: 0,
     edits: {},
+    lastEditedFile: "",
     visitedKeys: [],
     firstVisitSteps: 0,
     revisitedSteps: 0,
@@ -236,8 +239,34 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
         if (decision === "deny") consecutiveDenials += 1;
         else if (decision === "allow" || decision === "sandbox") consecutiveDenials = 0;
 
-        const edits = { ...(prev?.edits && typeof prev.edits === "object" ? prev.edits : {}) };
-        if (shouldCountEdit) edits[targetRel] = (Number(edits[targetRel]) || 0) + 1;
+        let edits = { ...(prev?.edits && typeof prev.edits === "object" ? prev.edits : {}) };
+        let lastEditedFile = typeof prev?.lastEditedFile === "string" ? prev.lastEditedFile : "";
+        let lastCmdDigest = typeof prev?.lastCmdDigest === "string" ? prev.lastCmdDigest : "";
+        let repeatedCmdStreak = Number(prev?.repeatedCmdStreak) || 0;
+
+        if (event?.resetChurn === true) {
+          consecutiveDenials = 0;
+          repeatedCmdStreak = 0;
+          lastCmdDigest = "";
+          edits = {};
+        } else if (event?.verifiedPass === true) {
+          consecutiveDenials = 0;
+          repeatedCmdStreak = 0;
+          lastCmdDigest = "";
+          for (const k of Object.keys(edits)) {
+            const cooled = Math.max(0, (Number(edits[k]) || 0) - 2);
+            if (cooled === 0) delete edits[k];
+            else edits[k] = cooled;
+          }
+        }
+
+        if (shouldCountEdit) {
+          if (lastEditedFile && targetRel !== lastEditedFile) {
+            repeatedCmdStreak = 0;
+          }
+          lastEditedFile = targetRel;
+          edits[targetRel] = (Number(edits[targetRel]) || 0) + 1;
+        }
         const keys = Object.keys(edits);
         if (keys.length > 200) {
           for (const k of keys.slice(0, keys.length - 200)) delete edits[k];
@@ -256,9 +285,7 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
           }
         }
 
-        let lastCmdDigest = typeof prev?.lastCmdDigest === "string" ? prev.lastCmdDigest : "";
-        let repeatedCmdStreak = Number(prev?.repeatedCmdStreak) || 0;
-        if (cmdDigest && decision !== "deny") {
+        if (cmdDigest && decision !== "deny" && event?.verifiedPass !== true && event?.resetChurn !== true) {
           if (cmdDigest === lastCmdDigest) {
             repeatedCmdStreak += 1;
           } else {
@@ -270,6 +297,7 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
         return {
           consecutiveDenials,
           edits,
+          lastEditedFile,
           visitedKeys,
           firstVisitSteps,
           revisitedSteps,

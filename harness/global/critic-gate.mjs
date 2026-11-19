@@ -12,7 +12,7 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readHookAudit } from "./audit.mjs";
+import { readHookAudit, trackSessionAnomaly } from "./audit.mjs";
 import { loadProtectedPaths } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -494,6 +494,7 @@ export function evaluateCriticGate({
   timeoutMs = 360_000,
   fastPrecheck = false,
   failFast = true,
+  sessionId = "default",
 } = {}) {
   const wsRoot = path.resolve(root);
   const autoCollect = diffText === undefined;
@@ -534,6 +535,13 @@ export function evaluateCriticGate({
     }
   }
   const churnHotspots = computeChurnHotspots(events, wsRoot);
+  const unwrappedBypassCount = events.filter((e) => e?.sandboxMode === "unwrapped-env").length;
+  let perceptor = null;
+  try {
+    perceptor = trackSessionAnomaly(wsRoot, sessionId, null);
+  } catch {
+    perceptor = { anomaly: false, interventionType: "NONE", consecutiveDenials: 0, repeatedCmdStreak: 0, revisitRatio: 0 };
+  }
   const floorGuard = runFloorGuardSensor(rawDiff, files, wsRoot, autoCollect && !staged);
   const shellSyntax = checkShellSyntax({ root: wsRoot, diffText: rawDiff, changedFiles: files });
   const markersNeutralized = countAdiMarkers(rawDiff);
@@ -575,6 +583,7 @@ export function evaluateCriticGate({
   if (hasConflict) reasons.push("conflicting sensor/critic signals detected");
   if (explicitConf === "LOW") reasons.push("Confidence: LOW requires escalation");
   if (sandbox && !sandbox.ok) reasons.push(`sandboxed verification failed (status=${sandbox.status})`);
+  if (unwrappedBypassCount > 0) reasons.push(`unwrapped sandbox bypass detected in session audit (${unwrappedBypassCount}x)`);
 
   const isSecurityOrProtected = securityTouched.length > 0 || protectedTouched.length > 0;
   let decision = JEV_DECISIONS.AUTO_ACCEPT;
@@ -597,6 +606,39 @@ export function evaluateCriticGate({
     confidence: effectiveConf,
   };
 
+  const sandboxModes = [...new Set([
+    ...events.map((e) => e?.sandboxMode).filter(Boolean),
+    ...(sandbox?.results || []).map((r) => r?.mechanism).filter(Boolean),
+  ])];
+  const evidenceBundle = {
+    schemaVersion: "1.0.0",
+    decision,
+    riskLevel,
+    threeAxis,
+    changedFiles: files,
+    changedLines,
+    protectedTouched,
+    securityTouched,
+    unwrappedBypassCount,
+    gateStatus: {
+      floorGuardOk: floorGuard.ok,
+      shellSyntaxOk: shellSyntax.ok,
+      adiMarkersNeutralized: markersNeutralized,
+      sandboxOk: sandbox ? sandbox.ok : null,
+      sandboxStoppedEarly: sandbox ? Boolean(sandbox.stoppedEarly) : false,
+      fastPrecheck: Boolean(fastPrecheck),
+      sandboxModes,
+    },
+    perceptor: {
+      anomaly: Boolean(perceptor?.anomaly),
+      interventionType: perceptor?.interventionType || "NONE",
+      consecutiveDenials: Number(perceptor?.consecutiveDenials) || 0,
+      repeatedCmdStreak: Number(perceptor?.repeatedCmdStreak) || 0,
+      revisitRatio: Number(perceptor?.revisitRatio) || 0,
+      churnHotspots,
+    },
+  };
+
   return {
     decision,
     riskLevel,
@@ -608,6 +650,7 @@ export function evaluateCriticGate({
     protectedTouched,
     securityTouched,
     churnHotspots,
+    unwrappedBypassCount,
     sensors: {
       floorGuard,
       shellSyntax,
@@ -616,6 +659,7 @@ export function evaluateCriticGate({
       conflictingSignals: hasConflict,
     },
     threeAxis,
+    evidenceBundle,
     framedDiff,
   };
 }

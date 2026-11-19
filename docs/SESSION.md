@@ -3,15 +3,14 @@
 Updated: 2026-11-19
 
 ## ✅ Done
-- Upgraded Universal OO-Harness to v4.2 (AutoRL `arXiv:2611.17790` & Swamp CLI synthesis, `+0` runtime context token tax, `harness/global/core.mjs` untouched at `949` lines):
-  - `harness/global/audit.mjs`: W3C `TRACEPARENT`/`HARNESS_TRACE_ID` 16-hex `traceId` correlation (`<= 400 B`/line), AutoRL `Efficiency Perceptor` (`firstVisitSteps`, `revisitedSteps`, `revisitRatio`, `repeatedCmdStreak`), and `NONE | HOT | COLD` intervention graduation.
-  - `harness/global/critic-gate.mjs`: AutoRL Round-3 fail-fast ordering (`floor:check` -> `rules:check` -> `npm test`), `failFast = true` short-circuiting, and `--fast-precheck` (`<5s` sandboxed verification).
-  - `scripts/ab-benchmark.mjs`, `benchmarks/sim-memory.json`, `scripts/harness-metrics.mjs`, `package.json`: `--eval-skill-triggers` (`npm run skills:eval`, 16-prompt corpus + 6 manual-only skill isolation), Cold/Warm hook latency & Peak RSS (`KiB`) profiling, and `HOT/COLD` + `reversionRate` telemetry (`18` `HOT`, `20` `COLD`, `14` `reverted` across `38` SIM attempts, schema-enforced by Check #15).
-  - `tests/harness-v3.test.mjs`: added Test 36 (`56/56` tests) + updated `docs/DECISIONS.md`, `docs/CHANGELOG.md`, `docs/GLOSSARY.md`.
-- Prior v4.1 baseline (`b662623`): `SIM` (`benchmarks/sim-memory.json`), balanced `10/10` `evolve`/`heldout` splits, `--optimizer-view`, `--record-sim`, `--synthesize-models`, and Check #15 Monotonic SIM Floor.
+- Upgraded Universal OO-Harness to v4.3 closing all 8 architectural, reliability, performance, and evaluation gaps (`+0` runtime context token tax, `0` external deps):
+  - `ARCH-01`: extracted `harness/global/shell-parser.mjs` (`358` lines), reducing `harness/global/core.mjs` from `949` -> `623` lines (re-exported API, synced via `install-global-harness.mjs`, protected in `docs/PROTECTED.txt`, enforced by `rules-check.ts` Check #16).
+  - `ARCH-02`, `SEC-01`, `PERF-02`: added `writeAtomicText` + `withFileLock` for `sim-memory.json` & `SESSION.md`; `recoverOrphanedVaults` (`SIGKILL` recovery in `sandbox-run.mjs` & `session-start.mjs`); nested `--unshare-net` -> `Landlock ABI >= 4` fallback; `sandboxMode: "unwrapped-env"` audit telemetry.
+  - `BUG-01`, `PERF-01`, `FEAT-01`, `FEAT-02`: `verifiedPass`/`resetChurn` decay in `audit.mjs`; `npm run test:fast` (`~10s`); `evidenceBundle` in `critic-gate.mjs`; `computeHarnessSensitivity` (`HELDOUT_BLIND`-safe) in `ab-benchmark.mjs`; `Test 37` (`57/57`).
+- Prior v4.2 baseline (`8fca740`): AutoRL `Efficiency Perceptor` (`HOT/COLD`), `TRACEPARENT`, `critic-gate --fast-precheck`, `npm run skills:eval`, Cold/Warm RSS profiling, and `SIM` `HOT/COLD` + `reversionRate`.
 
 ## 🔄 In progress
-- Ready for closed-loop CRSI optimization rounds (`--simulate --split evolve --optimizer-view` -> `--record-sim`), skill trigger audits (`npm run skills:eval`), or fast pre-checks (`npm run critic:gate -- --fast-precheck`).
+- Ready for fast inner-loop development (`npm run test:fast`), closed-loop CRSI optimization (`--simulate --split evolve --optimizer-view`), or live `--runner-preset gemini|claude|codex` evaluations.
 
 ## ⏸ Blocker
 - None.
@@ -20,8 +19,8 @@ Updated: 2026-11-19
 - None.
 
 ## Assumptions
-- `unshare -rn` is blocked by Ubuntu 24.04 AppArmor `uid_map` restriction, so Linux isolation uses `unshare -Unpf` + Landlock ABI 8 (nested `unshare -Unpf` inside an active `unshare -Unpf` fails with `EPERM`, so outer-sandbox runs rely on Landlock `--ro --no-net-if-supported`).
-- Live LLM execution on `benchmarks/tasks.json` requires `--runner <cli>` or `--runner-preset gemini|claude|codex`; offline `--simulate --trials 3`, `--ablate-skills`, and `--eval-skill-triggers` verify deterministic trajectories, `Hack Grader`, `Pass^3`, and skill isolation.
+- `unshare -rn` is blocked by Ubuntu 24.04 AppArmor `uid_map` restriction, so Linux isolation uses `unshare -Unpf` + Landlock ABI 8 (nested `--unshare-net` inside an active `unshare -Unpf` falls back gracefully to Landlock ABI >= 4).
+- Live LLM execution on `benchmarks/tasks.json` requires `--runner <cli>` or `--runner-preset gemini|claude|codex`; offline `--simulate --trials 3`, `--ablate-skills`, and `--eval-skill-triggers` verify deterministic trajectories, `Hack Grader`, `Harness Sensitivity`, and skill isolation.
 
 ## Next command for the owner
-- `npm test && npm run rules:check && npm run floor:check && npm run skills:eval && npm run self-search -- --strict && npm run critic:gate -- --fast-precheck`
+- `npm run test:fast && npm run rules:check && npm run floor:check && npm run skills:eval && npm run self-search -- --strict`
