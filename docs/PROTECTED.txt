@@ -16,6 +16,10 @@ scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
 scripts/ab-benchmark.mjs
 scripts/sandbox-run.mjs
+scripts/bootstrap.mjs
+scripts/harness-incident.mjs
+scripts/harness-sync.mjs
+.github/workflows/harness-ci.yml
 benchmarks/tasks.json
 benchmarks/heldout-tests/t01.mjs
 benchmarks/heldout-tests/t02.mjs

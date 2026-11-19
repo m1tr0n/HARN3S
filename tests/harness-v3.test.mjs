@@ -2560,3 +2560,164 @@ test("37. v4.3 Core Decomposition (shell-parser.mjs), Atomic SIM Lock, SIGKILL V
     rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("38. v5.0 Cross-PC GitHub Sync, Privacy Scrubber, Zero-Conflict Incidents, Force-Push/Broken-Update Rejection, Rollback & Offline Bundle", async () => {
+  const { recordIncident, scanTextForPrivacyLeaks, scrubIncidentData } = await import("../scripts/harness-incident.mjs");
+  const {
+    consolidateIncidentsToSim,
+    exportBundle,
+    importBundle,
+    proposeFix,
+    pullHarnessUpdates,
+    rollbackHarness,
+    runBackgroundCheck,
+  } = await import("../scripts/harness-sync.mjs");
+  const { bootstrapHarness } = await import("../scripts/bootstrap.mjs");
+
+  const repoRoot = path.resolve(".");
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "harness-v50-"));
+  const bareOrigin = path.join(tmpRoot, "origin.git");
+  const pcARepo = path.join(tmpRoot, "pc-a-repo");
+  const pcBHome = path.join(tmpRoot, "pc-b-home");
+  const pcBGemini = path.join(tmpRoot, "pc-b-gemini");
+  const pcBClaude = path.join(tmpRoot, "pc-b-claude", "settings.json");
+  const installEnv = { GEMINI_CONFIG_DIR: pcBGemini, CLAUDE_SETTINGS: pcBClaude };
+
+  try {
+    // 1. Privacy Scrubber strips POSIX/Windows host paths and all credentials
+    const dirtyReason =
+      "Failed in /home/alice/private-app and C:\\Users\\Bob\\work with token sk-proj-1234567890abcdef and ghp_1234567890abcdefghij12345 DATABASE_URL=postgres://admin:supersecret@db.local/prod";
+    assert.ok(scanTextForPrivacyLeaks(dirtyReason).length >= 3, "Raw dirty text must trigger privacy leak scanner");
+    const scrubbed = scrubIncidentData(
+      { hook: "guard-bash", severity: "COLD", reason: dirtyReason, reproHint: "/Users/carol/repo/run.sh" },
+      { workspacePath: "/home/alice/private-app", repoRoot }
+    );
+    assert.equal(scanTextForPrivacyLeaks(JSON.stringify(scrubbed)).length, 0, `Scrubbed incident must have 0 leaks: ${JSON.stringify(scrubbed)}`);
+    assert.ok(!scrubbed.sanitizedReason.includes("alice") && !scrubbed.sanitizedReason.includes("Bob") && !scrubbed.sanitizedReason.includes("supersecret"));
+    // Negative security regressions: JSON-escaped Win paths, forward-slash Win paths, env paths, Bearer & secret assignments
+    for (const leakSample of [
+      JSON.stringify({ p: "C:\\Users\\Bob\\work" }),
+      "C:/Users/Bob/repo",
+      "HOME=/home/alice",
+      "Authorization: Bearer super_secret_token_999",
+      "GITHUB_TOKEN=gh_custom_value_12345",
+    ]) {
+      assert.ok(scanTextForPrivacyLeaks(leakSample).length > 0, `Privacy leak scanner must catch: ${leakSample}`);
+    }
+    // Path traversal via raw.id must stay strictly inside incDir
+    const travInc = recordIncident({ id: "../../../etc/passwd", hook: "guard-bash", reason: "traversal probe" }, { incidentsDir: path.join(tmpRoot, "trav"), repoRoot });
+    assert.ok(!path.relative(path.join(tmpRoot, "trav"), travInc.filePath).startsWith(".."), "Incident path must stay inside incidentsDir");
+    // Background check must fail-closed (not fall back to process.cwd()) when no configured repo exists
+    const bgNoRepo = runBackgroundCheck({ harnessHome: path.join(tmpRoot, "empty-home"), force: true });
+    assert.equal(bgNoRepo.skipped, true);
+    assert.equal(bgNoRepo.reason, "no-configured-repo");
+    // Bootstrap must reject git option/ext:: injection URLs
+    assert.equal(bootstrapHarness({ remoteUrl: "--upload-pack=evil", harnessHome: path.join(tmpRoot, "bad-h") }).ok, false);
+    assert.equal(bootstrapHarness({ remoteUrl: "ext::sh -c id", harnessHome: path.join(tmpRoot, "bad-h") }).ok, false);
+
+    // 2. Zero-conflict multi-PC incidents + deduplication + SIM consolidation
+    const incDir = path.join(tmpRoot, "incidents");
+    const simPath = path.join(tmpRoot, "sim-memory.json");
+    const iA1 = recordIncident({ hook: "guard-bash", severity: "COLD", reason: "Loop on parser case A", machineHash: "aaaa1111" }, { incidentsDir: incDir, repoRoot });
+    const iA2 = recordIncident({ hook: "guard-bash", severity: "COLD", reason: "Loop on parser case A", machineHash: "aaaa1111" }, { incidentsDir: incDir, repoRoot });
+    const iB1 = recordIncident({ hook: "sandbox-run", severity: "ROLLBACK", reason: "Vault recovery triggered", machineHash: "bbbb2222" }, { incidentsDir: incDir, repoRoot });
+    assert.equal(iA1.created, true);
+    assert.equal(iA2.deduplicated, true, "Duplicate open fingerprint must deduplicate");
+    assert.equal(iB1.created, true);
+    assert.equal(readdirSync(incDir).filter((f) => f.endsWith(".json")).length, 2, "Two machines must write distinct conflict-free files");
+
+    const cons = await consolidateIncidentsToSim({ repoRoot, simPath, incidentsDir: incDir });
+    assert.equal(cons.consolidated, 2, "Both incidents must consolidate into SIM");
+    const simJson = JSON.parse(readFileSync(simPath, "utf8"));
+    assert.equal(simJson.problems.length, 2);
+
+    // 3. Local bare GitHub simulator: bootstrap PC-B, pull valid commit, reject broken commit, reject force-push, rollback, propose-fix, bundle
+    const runGit = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    runGit(["init", "--bare", "-b", "main", bareOrigin], tmpRoot);
+    mkdirSync(pcARepo, { recursive: true });
+    // Copy minimal working harness snapshot via git archive HEAD
+    const tarBuf = execFileSync("git", ["archive", "--format=tar", "HEAD"], { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
+    const ext = spawnSync("tar", ["-xf", "-", "-C", pcARepo], { input: tarBuf });
+    assert.equal(ext.status, 0);
+    // Include current v5.0 scripts in the simulated repo
+    for (const rel of ["scripts/bootstrap.mjs", "scripts/harness-incident.mjs", "scripts/harness-sync.mjs", "scripts/install-global-harness.mjs"]) {
+      copyFileSync(path.join(repoRoot, rel), path.join(pcARepo, rel));
+    }
+    runGit(["init", "-b", "main"], pcARepo);
+    runGit(["config", "user.email", "test@local"], pcARepo);
+    runGit(["config", "user.name", "HarnessTest"], pcARepo);
+    runGit(["add", "-A"], pcARepo);
+    runGit(["commit", "-q", "--no-verify", "-m", "v5 base"], pcARepo);
+    runGit(["remote", "add", "origin", bareOrigin], pcARepo);
+    runGit(["push", "-q", "-u", "origin", "main"], pcARepo);
+
+    // Bootstrap PC-B from bareOrigin
+    const boot = bootstrapHarness({ remoteUrl: bareOrigin, harnessHome: pcBHome, installEnv });
+    assert.equal(boot.ok, true, `bootstrapHarness failed: ${boot.reason}`);
+    const pcBRepo = boot.repoDir;
+    const v1Text = readFileSync(path.join(pcBHome, "VERSION"), "utf8").trim();
+
+    // Valid fast-forward update from PC-A -> PC-B pulls safely
+    writeFileSync(path.join(pcARepo, "docs", "NOTES-V5.md"), "# v5 sync ok\n");
+    runGit(["add", "docs/NOTES-V5.md"], pcARepo);
+    runGit(["commit", "-q", "--no-verify", "-m", "docs: valid update"], pcARepo);
+    runGit(["push", "-q", "origin", "main"], pcARepo);
+
+    const pullOk = pullHarnessUpdates({ repoDir: pcBRepo, harnessHome: pcBHome, installEnv });
+    assert.equal(pullOk.ok, true, `Valid pull failed: ${pullOk.reason}`);
+    assert.equal(pullOk.updated, true);
+    assert.notEqual(readFileSync(path.join(pcBHome, "VERSION"), "utf8").trim(), v1Text);
+    assert.equal(readFileSync(path.join(pcBHome, "PREVIOUS_VERSION"), "utf8").trim(), v1Text);
+
+    // proposeFix blocks direct main push and allows crsi/* push
+    const badProp = await proposeFix({ repoDir: pcARepo, branchName: "main", skipTests: true });
+    assert.equal(badProp.ok, false);
+    assert.equal(badProp.blocked, true, "proposeFix must refuse direct push to main");
+    const goodProp = await proposeFix({ repoDir: pcARepo, branchName: "crsi/test-v5", skipTests: true });
+    assert.equal(goodProp.ok, true, `proposeFix on crsi/* failed: ${goodProp.reason}`);
+    assert.equal(goodProp.pushed, true);
+
+    // Broken update (SyntaxError in core.mjs) pushed to origin/main -> PC-B rejects in staging before installing!
+    const validCore = readFileSync(path.join(pcARepo, "harness", "global", "core.mjs"), "utf8");
+    const goodHead = runGit(["rev-parse", "HEAD"], pcARepo).trim();
+    writeFileSync(path.join(pcARepo, "harness", "global", "core.mjs"), "export function broken( { syntax error\n");
+    runGit(["add", "harness/global/core.mjs"], pcARepo);
+    runGit(["commit", "-q", "--no-verify", "-m", "bad: broken core syntax"], pcARepo);
+    runGit(["push", "-q", "origin", "main"], pcARepo);
+
+    const pullBroken = pullHarnessUpdates({ repoDir: pcBRepo, harnessHome: pcBHome, installEnv });
+    assert.equal(pullBroken.ok, false);
+    assert.equal(pullBroken.rejected, true, "Broken syntax update must be rejected in staged check");
+    assert.equal(readFileSync(path.join(pcBHome, "core.mjs"), "utf8"), validCore, "Installed core.mjs on PC-B must stay intact");
+
+    // Non-fast-forward force-push to origin/main -> PC-B blocks!
+    runGit(["reset", "--hard", `${goodHead}~1`], pcARepo);
+    writeFileSync(path.join(pcARepo, "docs", "NOTES-V5.md"), "# Diverged rewritten history\n");
+    runGit(["add", "docs/NOTES-V5.md"], pcARepo);
+    runGit(["commit", "-q", "--no-verify", "-m", "force-pushed rewrite"], pcARepo);
+    runGit(["push", "-q", "--force", "origin", "main"], pcARepo);
+
+    const pullForce = pullHarnessUpdates({ repoDir: pcBRepo, harnessHome: pcBHome, installEnv });
+    assert.equal(pullForce.ok, false);
+    assert.equal(pullForce.blocked, true, "Non-fast-forward force-push history must be rejected");
+
+    // Rollback restores v1Text cleanly
+    const rb = rollbackHarness({ harnessHome: pcBHome });
+    assert.equal(rb.ok, true);
+    assert.equal(rb.version, v1Text);
+
+    // Offline git bundle export & import (Google Drive / USB fallback)
+    runGit(["reset", "--hard", goodHead], pcARepo);
+    writeFileSync(path.join(pcARepo, "docs", "NOTES-V5.md"), "# offline bundle\n");
+    runGit(["add", "docs/NOTES-V5.md"], pcARepo);
+    runGit(["commit", "-q", "--no-verify", "-m", "docs: offline bundle commit"], pcARepo);
+    const bundleFile = path.join(tmpRoot, "offline.bundle");
+    const exp = exportBundle(pcARepo, bundleFile);
+    assert.equal(exp.ok, true);
+    const imp = importBundle(pcBRepo, bundleFile, { harnessHome: pcBHome, installEnv });
+    assert.equal(imp.ok, true, `Offline bundle import failed: ${imp.reason}`);
+    assert.equal(imp.updated, true);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

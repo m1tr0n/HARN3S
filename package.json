@@ -14,6 +14,13 @@
     "skills:link": "node scripts/link-agent-skills.mjs",
     "skills:eval": "node scripts/ab-benchmark.mjs --eval-skill-triggers",
     "harness:global": "node scripts/install-global-harness.mjs",
+    "harness:bootstrap": "node scripts/bootstrap.mjs",
+    "harness:pull": "node scripts/harness-sync.mjs --pull",
+    "harness:rollback": "node scripts/harness-sync.mjs --rollback",
+    "harness:incident": "node scripts/harness-incident.mjs",
+    "harness:propose": "node scripts/harness-sync.mjs --propose-fix",
+    "harness:consolidate": "node scripts/harness-sync.mjs --consolidate-sim",
+    "harness:privacy": "node scripts/harness-sync.mjs --privacy-check",
     "bench:ab": "node scripts/ab-benchmark.mjs",
     "sandbox": "node scripts/sandbox-run.mjs",
     "critic:gate": "node harness/global/critic-gate.mjs"

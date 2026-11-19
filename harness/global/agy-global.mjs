@@ -16,7 +16,7 @@
 // explicit {"decision": ...} — `{}` or no output denies every tool — and a hook that
 // exits non-zero refuses the tool. Every path prints valid JSON and exits 0; a
 // failure inside a guard allows, as the project guards do.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -213,6 +213,23 @@ export function handle(hook, payload) {
     }
     case "start": {
       if (standAside || !ws || !firstCall(payload?.conversationId)) return {};
+      if (process.env.HARNESS_NO_BG_SYNC !== "1") {
+        const homeDir = process.env.AGENT_HARNESS_HOME || HERE;
+        const syncScript = path.join(HERE, "harness-sync.mjs");
+        const cfgFile = path.join(homeDir, "config.json");
+        if (existsSync(syncScript) && existsSync(cfgFile)) {
+          try {
+            const cfg = JSON.parse(readFileSync(cfgFile, "utf8"));
+            const lastPath = path.join(homeDir, "state", "last-sync.json");
+            const last = existsSync(lastPath) ? JSON.parse(readFileSync(lastPath, "utf8")) : {};
+            const intervalMs = (Number(cfg?.checkIntervalHours) > 0 ? Number(cfg.checkIntervalHours) : 6) * 3600 * 1000;
+            if (!last?.checkedAt || Date.now() - Number(last.checkedAt) >= intervalMs) {
+              const bg = spawn(process.execPath, [syncScript, "--background-check"], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
+              bg.unref();
+            }
+          } catch {}
+        }
+      }
       const note = [handoff(handoffInput("SessionStart", payload), ws), gitLine(ws)].filter(Boolean).join("\n");
       safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "SessionStart", decision: "allow", reason: note ? "handoff" : "", durationMs: performance.now() - t0 }, ws);
       return note ? { systemMessage: { systemMessage: note } } : {};

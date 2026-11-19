@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-11-20
+### Added
+- **Cross-PC Bootstrap & Sync Control Plane:**
+  - `scripts/bootstrap.mjs` (`npm run harness:bootstrap`): 1-command install on Linux/macOS/Windows into space-free `~/.agent-harness/repo`, wiring skills, Antigravity/Claude Code global hooks, and `~/.agent-harness/config.json`.
+  - `scripts/harness-sync.mjs` (`harness:pull`, `harness:rollback`, `harness:propose`, `harness:consolidate`, `harness:privacy`): strict fast-forward-only `--pull` with isolated `git archive` staged syntax & core refusal validation, `PREVIOUS_VERSION` snapshot + atomic auto-rollback, PR branch proposer blocking direct `main` push (`crsi/*` + native `fetch` GitHub PR creation), privacy leak gate (`--privacy-check`), SIM incident consolidation (`--consolidate-sim`), non-blocking 6h `--background-check`, and offline `git bundle` export/import.
+  - `scripts/harness-incident.mjs` (`npm run harness:incident`): `scrubIncidentData` / `scanTextForPrivacyLeaks` stripping POSIX/Windows host paths and secrets, writing zero-conflict immutable files under `benchmarks/incidents/<YYYYMMDD>-<machineHash>-<shortId>.json` with fingerprint deduplication.
+- **3-OS Cloud Verification Gate:** `.github/workflows/harness-ci.yml` running `floor:check`, `rules:check`, `skills:eval`, `self-search --strict`, `--privacy-check`, and `test:fast` across `ubuntu-latest`, `macos-latest`, and `windows-latest` (+ full `npm test` on Ubuntu).
+- Non-blocking detached 6h background update trigger in `harness/global/agy-global.mjs` and `harness/global/claude-global.mjs`, synced via `scripts/install-global-harness.mjs`, protected in `docs/PROTECTED.txt` & `scripts/rules-check.ts`, Stage 5 in `.agents/skills/harness-optimizer/SKILL.md` (`0` idle tokens), and `Test 38` in `tests/harness-v3.test.mjs`.
+
 ## [0.4.3] - 2026-11-19
 ### Added
 - `harness/global/shell-parser.mjs` (`358` lines, synced globally via `scripts/install-global-harness.mjs` and protected in `docs/PROTECTED.txt`), decomposing `harness/global/core.mjs` from `949` down to `623` lines (`ARCH-01`) with full re-export compatibility and `rules-check.ts` Check #16 modular line-cap enforcement (`core.mjs <= 950`, `shell-parser.mjs <= 500`).

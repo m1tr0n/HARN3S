@@ -48,3 +48,13 @@ node scripts/ab-benchmark.mjs --record-sim "<problemIdOrName>" --what "<change s
 ```
 - `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, and rejects (`accepted: false`) any candidate causing a `heldout` regression or `Hack Grader` violation.
 - `rules-check.ts` Check #15 (Monotonic SIM Floor) permits appending new attempts/problems without editing `docs/DECISIONS.md`, while blocking deletion or alteration of committed SIM history.
+
+### Stage 5: Cross-PC Incident Triage & Safe PR Sync (`v5.0`)
+When an error, `COLD` loop, vault recovery, or false positive occurs on any PC:
+```bash
+npm run harness:incident -- --hook <name> --severity <COLD|ERROR|FP> --reason "<summary>"
+npm run harness:consolidate
+npm run harness:propose -- --branch crsi/<short-id> --title "<fix title>"
+```
+- Never push directly to `main`; `harness:propose` enforces local `floor:check`, `rules:check`, `test:fast`, and `--privacy-check` (blocking leaked host paths or secrets) before pushing `crsi/*` for 3-OS GitHub Actions CI + owner 1-click Merge.
+- Other PCs pull safely via `npm run harness:pull` (fast-forward only + staged validation + `PREVIOUS_VERSION` auto-rollback).

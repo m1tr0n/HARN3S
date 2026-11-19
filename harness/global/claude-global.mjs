@@ -17,7 +17,7 @@
 // Claude Code's contract: a refusal is `hookSpecificOutput.permissionDecision: "deny"`;
 // `{}` lets the tool run. Any failure here prints `{}` — a broken global guard must
 // not stop work in every project on the machine.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -221,6 +221,23 @@ export function handle(hook, input) {
     }
     case "start": {
       if (!ws || !existsSync(ws)) return {};
+      if (process.env.HARNESS_NO_BG_SYNC !== "1") {
+        const homeDir = process.env.AGENT_HARNESS_HOME || HERE;
+        const syncScript = path.join(HERE, "harness-sync.mjs");
+        const cfgFile = path.join(homeDir, "config.json");
+        if (existsSync(syncScript) && existsSync(cfgFile)) {
+          try {
+            const cfg = JSON.parse(readFileSync(cfgFile, "utf8"));
+            const lastPath = path.join(homeDir, "state", "last-sync.json");
+            const last = existsSync(lastPath) ? JSON.parse(readFileSync(lastPath, "utf8")) : {};
+            const intervalMs = (Number(cfg?.checkIntervalHours) > 0 ? Number(cfg.checkIntervalHours) : 6) * 3600 * 1000;
+            if (!last?.checkedAt || Date.now() - Number(last.checkedAt) >= intervalMs) {
+              const bg = spawn(process.execPath, [syncScript, "--background-check"], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
+              bg.unref();
+            }
+          } catch {}
+        }
+      }
       const note = [handoff(handoffInput("SessionStart", input), ws), gitLine(ws)].filter(Boolean).join("\n");
       safeAudit({ session: sessionId, shell: "claude-code", hook, tool: "SessionStart", decision: "allow", reason: note ? "handoff" : "", durationMs: performance.now() - t0 }, ws);
       return note ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } } : {};

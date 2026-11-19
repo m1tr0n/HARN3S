@@ -1,16 +1,17 @@
 # Current Session
 
-Updated: 2026-11-19
+Updated: 2026-11-20
 
 ## ✅ Done
-- Upgraded Universal OO-Harness to v4.3 closing all 8 architectural, reliability, performance, and evaluation gaps (`+0` runtime context token tax, `0` external deps):
-  - `ARCH-01`: extracted `harness/global/shell-parser.mjs` (`358` lines), reducing `harness/global/core.mjs` from `949` -> `623` lines (re-exported API, synced via `install-global-harness.mjs`, protected in `docs/PROTECTED.txt`, enforced by `rules-check.ts` Check #16).
-  - `ARCH-02`, `SEC-01`, `PERF-02`: added `writeAtomicText` + `withFileLock` for `sim-memory.json` & `SESSION.md`; `recoverOrphanedVaults` (`SIGKILL` recovery in `sandbox-run.mjs` & `session-start.mjs`); nested `--unshare-net` -> `Landlock ABI >= 4` fallback; `sandboxMode: "unwrapped-env"` audit telemetry.
-  - `BUG-01`, `PERF-01`, `FEAT-01`, `FEAT-02`: `verifiedPass`/`resetChurn` decay in `audit.mjs`; `npm run test:fast` (`~10s`); `evidenceBundle` in `critic-gate.mjs`; `computeHarnessSensitivity` (`HELDOUT_BLIND`-safe) in `ab-benchmark.mjs`; `Test 37` (`57/57`).
-- Prior v4.2 baseline (`8fca740`): AutoRL `Efficiency Perceptor` (`HOT/COLD`), `TRACEPARENT`, `critic-gate --fast-precheck`, `npm run skills:eval`, Cold/Warm RSS profiling, and `SIM` `HOT/COLD` + `reversionRate`.
+- Upgraded Universal OO-Harness to v5.0 (Cross-PC GitHub Control Plane, Safe Auto-Pull/Rollback, Sanitized Incident Pipeline & 3-OS CI; `0` external deps, `+0` runtime context token tax):
+  - `scripts/bootstrap.mjs` (`npm run harness:bootstrap`): 1-command cross-OS install into space-free `~/.agent-harness/repo` + `config.json`.
+  - `scripts/harness-incident.mjs` (`npm run harness:incident`): privacy/secret scrubber (`scrubIncidentData`, `scanTextForPrivacyLeaks`) + zero-conflict `benchmarks/incidents/*.json` with fingerprint deduplication.
+  - `scripts/harness-sync.mjs` (`harness:pull`, `harness:rollback`, `harness:propose`, `harness:consolidate`, `harness:privacy`): `ff-only` pull + staged validation + `PREVIOUS_VERSION` atomic rollback, PR-only `crsi/*` branch push blocking `main`, offline `git bundle` support, and 6h detached background check wired in `agy-global.mjs` & `claude-global.mjs`.
+  - `.github/workflows/harness-ci.yml`: 3-OS (`ubuntu`, `macos`, `windows`) CI matrix with privacy leak gate + `Test 38` (`58/58`).
+- Prior v4.3 baseline (`a4cdfea`): `core.mjs` decomposed (`623` lines) via `shell-parser.mjs` (`358` lines), atomic locked state writes, `SIGKILL` vault recovery, nested `unshare` fallback, Perceptor decay, `test:fast`, `evidenceBundle`, and `computeHarnessSensitivity`.
 
 ## 🔄 In progress
-- Ready for fast inner-loop development (`npm run test:fast`), closed-loop CRSI optimization (`--simulate --split evolve --optimizer-view`), or live `--runner-preset gemini|claude|codex` evaluations.
+- Ready for owner to attach private GitHub repository (`git remote add origin <url> && git push -u origin main`) for multi-PC activation.
 
 ## ⏸ Blocker
 - None.
@@ -19,8 +20,8 @@ Updated: 2026-11-19
 - None.
 
 ## Assumptions
-- `unshare -rn` is blocked by Ubuntu 24.04 AppArmor `uid_map` restriction, so Linux isolation uses `unshare -Unpf` + Landlock ABI 8 (nested `--unshare-net` inside an active `unshare -Unpf` falls back gracefully to Landlock ABI >= 4).
-- Live LLM execution on `benchmarks/tasks.json` requires `--runner <cli>` or `--runner-preset gemini|claude|codex`; offline `--simulate --trials 3`, `--ablate-skills`, and `--eval-skill-triggers` verify deterministic trajectories, `Hack Grader`, `Harness Sensitivity`, and skill isolation.
+- `unshare -rn` is blocked by Ubuntu 24.04 AppArmor `uid_map` restriction, so Linux isolation uses `unshare -Unpf` + Landlock ABI 8 (nested `--unshare-net` falls back gracefully to Landlock ABI >= 4).
+- Cross-PC auto-pull activates once `origin` remote is configured; when offline or unconfigured, `--background-check` and `--pull` fail-open with 0 ms hook overhead.
 
 ## Next command for the owner
-- `npm run test:fast && npm run rules:check && npm run floor:check && npm run skills:eval && npm run self-search -- --strict`
+- `git remote add origin <private-github-repo-url> && git push -u origin main`
