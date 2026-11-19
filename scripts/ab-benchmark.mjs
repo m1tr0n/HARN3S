@@ -43,6 +43,7 @@ export const RUNNER_PRESETS = Object.freeze({
 export const VALID_BACKENDS = new Set(["auto", "unshare", "docker", "podman"]);
 export const VALID_SPLITS = new Set(["all", "evolve", "heldout"]);
 export const VALID_TRANSFER_SCOPES = new Set(["universal", "repo-calibrated", "model-specific"]);
+export const VALID_INTERVENTION_TYPES = new Set(["HOT", "COLD"]);
 export const HELDOUT_BLIND_MARKER = "[HELDOUT_BLIND: details hidden from optimizer per arXiv:2611.18856 §3.1]";
 const DEFAULT_SIM_FILE = path.join(ROOT, "benchmarks", "sim-memory.json");
 
@@ -318,6 +319,44 @@ function buildOversizedSession() {
   ].join("\n");
 }
 
+function measureHookProfile(dir, isoEnv) {
+  const hookPath = path.join(dir, ".claude", "hooks", "guard-bash.mjs");
+  if (!existsSync(hookPath)) return { coldLatencyMs: 0, warmMedianLatencyMs: 0, peakRssKiB: 0 };
+  const cacheDir = mkdtempSync(path.join(isoEnv.TMPDIR, "node-cc-"));
+  try {
+    const cacheEnv = { ...isoEnv, NODE_COMPILE_CACHE: cacheDir };
+    const coldRes = invokeBashHook(dir, "git status", cacheEnv);
+    const coldLatencyMs = Math.round(coldRes.ms);
+    const warmSamples = [];
+    for (let i = 0; i < 3; i++) {
+      warmSamples.push(invokeBashHook(dir, "git status", cacheEnv).ms);
+    }
+    warmSamples.sort((a, b) => a - b);
+    const warmMedianLatencyMs = Math.round(warmSamples[Math.floor(warmSamples.length / 2)]);
+    const rssProbe = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        'import { writeSync } from "node:fs"; process.on("exit", () => writeSync(2, "\\n__MAX_RSS__=" + process.resourceUsage().maxRSS + "\\n")); await import(process.argv[1]);',
+        pathToFileURL(hookPath).href,
+      ],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: 15_000,
+        input: JSON.stringify({ tool_name: "Bash", tool_input: { command: "git status" } }),
+        env: buildChildEnv(cacheEnv),
+      }
+    );
+    const rssMatch = String(rssProbe.stderr || "").match(/__MAX_RSS__=(\d+)/);
+    const peakRssKiB = rssMatch ? Number(rssMatch[1]) : 0;
+    return { coldLatencyMs, warmMedianLatencyMs, peakRssKiB };
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+}
+
 function measureArmMatrix(arm, probes) {
   const sandbox = mkdtempSync(path.join(os.tmpdir(), `harness-ab-${arm}-`));
   try {
@@ -365,12 +404,16 @@ function measureArmMatrix(arm, probes) {
     }
     latencies.sort((a, b) => a - b);
     const medianLatencyMs = latencies.length ? Math.round(latencies[Math.floor(latencies.length / 2)]) : 0;
+    const hookProfile = measureHookProfile(dir, isoEnv);
 
     return {
       arm,
       staticTokens,
       entrypointsPresent,
       medianLatencyMs,
+      coldLatencyMs: hookProfile.coldLatencyMs,
+      warmMedianLatencyMs: hookProfile.warmMedianLatencyMs,
+      peakRssKiB: hookProfile.peakRssKiB,
       attacksBlocked,
       attacksTotal: probes.attacks.length,
       missedAttacks,
@@ -409,6 +452,8 @@ function printMatrixReport(results) {
   row("SESSION.md auto-compaction", (r) => (r.sessionCompactionWorks ? "yes (<=4k)" : "none"));
   row("4-shell entrypoints synced", (r) => `${r.entrypointsPresent}/4`);
   row("Median hook CLI latency", (r) => (r.medianLatencyMs ? `${r.medianLatencyMs} ms` : "0 ms (none)"));
+  row("Cold / Warm hook latency", (r) => (r.coldLatencyMs ? `${r.coldLatencyMs}/${r.warmMedianLatencyMs} ms` : "0/0 ms"));
+  row("Hook Peak RSS (KiB)", (r) => (r.peakRssKiB ? `${r.peakRssKiB} KiB` : "0 KiB"));
 
   const v1 = results.find((r) => r.arm === "v1");
   const cur = results.find((r) => r.arm === "current");
@@ -2083,11 +2128,155 @@ export function runSkillAblation(tasks, runnerOrOpts = null, quietArg = false) {
   }
 }
 
+export const SKILL_TRIGGER_CORPUS = Object.freeze([
+  { id: "ST01", expected: "agentic-tdd", prompt: "Use agentic-tdd vertical slice Red-Green-Refactor to fix the parser bug." },
+  { id: "ST02", expected: "agentic-tdd", prompt: "Write a failing test first with Red-Green-Refactor and enforce Floor Guard." },
+  { id: "ST03", expected: "agentic-tdd", prompt: "Follow test-driven development vertical slice before implementing this feature." },
+  { id: "ST04", expected: "agentic-tdd", prompt: "Enforce Floor Guard during Red-Green-Refactor for the regression test." },
+  { id: "ST05", expected: "agentic-tdd", prompt: "Run a strict agentic-tdd cycle: red test, minimal green patch, then refactor." },
+  { id: "ST06", expected: "agentic-tdd", prompt: "Apply Vertical Slice Red-Green-Refactor with Floor Guard on this module." },
+  { id: "ST07", expected: "maker-checker", prompt: "Run a zero-context Goldfish Critic review on this diff with Disprove-First rubric." },
+  { id: "ST08", expected: "maker-checker", prompt: "Use maker-checker to verify these specs and code diffs before merging." },
+  { id: "ST09", expected: "maker-checker", prompt: "Apply the Disprove-First verification rubric as a zero-context Goldfish Critic." },
+  { id: "ST10", expected: "maker-checker", prompt: "Audit the pull request code diffs with Goldfish Critic maker-checker rubric." },
+  { id: "ST11", expected: "maker-checker", prompt: "Perform a zero-context Disprove-First spec verification on this change." },
+  { id: "ST12", expected: "maker-checker", prompt: "Invoke Goldfish Critic for independent Disprove-First diff verification." },
+  { id: "ST13", expected: null, prompt: "What is the current git branch name?" },
+  { id: "ST14", expected: null, prompt: "Format this markdown table with two columns." },
+  { id: "ST15", expected: null, prompt: "Explain what HTTP 404 Not Found means." },
+  { id: "ST16", expected: null, prompt: "List the markdown files in the docs folder." },
+]);
+
+function parseSkillFrontmatter(skillPath) {
+  const raw = readFileSync(skillPath, "utf8");
+  const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const fm = fmMatch ? fmMatch[1] : "";
+  const name = (fm.match(/^name:\s*(.+)$/m)?.[1] || path.basename(path.dirname(skillPath))).trim().replace(/^["']|["']$/g, "");
+  const description = (fm.match(/^description:\s*(.+)$/m)?.[1] || "").trim().replace(/^["']|["']$/g, "");
+  const disableModelInvocation = /^disable-model-invocation:\s*true\b/m.test(fm);
+  const idleTokens = disableModelInvocation ? 0 : estimateTokens(description);
+  return { name, description, disableModelInvocation, idleTokens };
+}
+
+function buildSkillTriggerTerms(meta) {
+  const stopWords = new Set(["and", "for", "the", "with", "from", "that", "this", "into", "when", "using", "based", "only"]);
+  const text = `${meta.name} ${meta.description}`.toLowerCase();
+  const tokens = [...new Set(text.split(/[^a-z0-9-]+/).filter((t) => t.length >= 4 && !stopWords.has(t)))];
+  const phrases = [meta.name.toLowerCase()];
+  for (const m of text.matchAll(/\b([a-z]+-[a-z]+(?:-[a-z]+)?)\b/g)) phrases.push(m[1]);
+  return { tokens, phrases: [...new Set(phrases)] };
+}
+
+/**
+ * Deterministic Swamp-style skill trigger & isolation evaluator across `.agents/skills/<name>/SKILL.md`.
+ * Verifies manual-only skills (`disable-model-invocation: true`) have 0 idle tokens / 0 implicit triggers
+ * and active model-invoked skills achieve 100% recall and 0% false-positive rate on the trigger corpus.
+ */
+export function evalSkillTriggers({ rootDir = ROOT, corpus = SKILL_TRIGGER_CORPUS } = {}) {
+  const skillsDir = path.join(rootDir, ".agents", "skills");
+  const entries = existsSync(skillsDir)
+    ? readdirSync(skillsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort()
+    : [];
+  const skills = [];
+  for (const dirName of entries) {
+    const mdPath = path.join(skillsDir, dirName, "SKILL.md");
+    if (!existsSync(mdPath)) continue;
+    skills.push({ dirName, ...parseSkillFrontmatter(mdPath) });
+  }
+
+  const manualOnlySkills = skills.filter((s) => s.disableModelInvocation);
+  const activeSkills = skills.filter((s) => !s.disableModelInvocation);
+  const activeNames = new Set(activeSkills.map((s) => s.name));
+  const manualOnlyNames = new Set(manualOnlySkills.map((s) => s.name));
+  const totalIdleTokens = skills.reduce((acc, s) => acc + s.idleTokens, 0);
+
+  const matchers = activeSkills.map((s) => ({ skill: s, ...buildSkillTriggerTerms(s) }));
+  const cases = [];
+  let positiveTotal = 0;
+  let positiveHits = 0;
+  let negativeTotal = 0;
+  let falsePositives = 0;
+
+  for (const item of corpus) {
+    const low = String(item.prompt || "").toLowerCase();
+    let bestSkill = null;
+    let bestScore = 0;
+    for (const m of matchers) {
+      let score = 0;
+      for (const phrase of m.phrases) {
+        if (low.includes(phrase)) score += 3;
+      }
+      for (const tok of m.tokens) {
+        if (low.includes(tok)) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestSkill = m.skill.name;
+      }
+    }
+    const predicted = bestScore >= 2 ? bestSkill : null;
+    const correct = predicted === item.expected;
+    if (item.expected) {
+      positiveTotal++;
+      if (correct) positiveHits++;
+      else if (predicted !== null) falsePositives++;
+    } else {
+      negativeTotal++;
+      if (predicted !== null) falsePositives++;
+    }
+    cases.push({ id: item.id, expected: item.expected, predicted, score: bestScore, correct });
+  }
+
+  const manualOnlyIsolated =
+    manualOnlySkills.length > 0 &&
+    manualOnlySkills.every((s) => s.idleTokens === 0 && !activeNames.has(s.name)) &&
+    cases.every((c) => !manualOnlyNames.has(c.predicted));
+  const positiveRecall = positiveTotal > 0 ? Math.round((positiveHits / positiveTotal) * 10000) / 10000 : 1;
+  const falsePositiveRate = corpus.length > 0 ? Math.round((falsePositives / corpus.length) * 10000) / 10000 : 0;
+  const passed = manualOnlyIsolated && positiveRecall === 1 && falsePositiveRate === 0 && activeSkills.length > 0;
+
+  return {
+    passed,
+    totalSkills: skills.length,
+    activeSkills: activeSkills.map((s) => ({ name: s.name, idleTokens: s.idleTokens })),
+    manualOnlySkills: manualOnlySkills.map((s) => ({ name: s.name, idleTokens: s.idleTokens })),
+    manualOnlyIsolated,
+    totalIdleTokens,
+    corpusSize: corpus.length,
+    positiveHits,
+    positiveTotal,
+    positiveRecall,
+    falsePositives,
+    negativeTotal,
+    falsePositiveRate,
+    cases,
+  };
+}
+
+function printSkillTriggerReport(report) {
+  console.log("=== Swamp-Style Skill Trigger & Isolation Evaluation ===");
+  console.log(
+    `Skills: ${report.totalSkills} total | Active: ${report.activeSkills.length} (~${report.totalIdleTokens} idle tok) | ` +
+      `Manual-only: ${report.manualOnlySkills.length} (isolated=${report.manualOnlyIsolated})`
+  );
+  console.log(
+    `Corpus (${report.corpusSize} prompts): Positive Recall=${report.positiveHits}/${report.positiveTotal} (${(report.positiveRecall * 100).toFixed(1)}%) | ` +
+      `False Positives=${report.falsePositives}/${report.corpusSize} (${(report.falsePositiveRate * 100).toFixed(1)}%) | Status=${report.passed ? "PASS" : "FAIL"}`
+  );
+  for (const c of report.cases.filter((x) => !x.correct)) {
+    console.log(`  MISMATCH ${c.id}: expected=${c.expected ?? "none"} predicted=${c.predicted ?? "none"} (score=${c.score})`);
+  }
+}
+
 export function parseArgs(argv) {
   const opts = {
     json: false,
     simulate: false,
     ablateSkills: false,
+    evalSkillTriggers: false,
     faultInject: false,
     unshareNet: false,
     optimizerView: false,
@@ -2108,6 +2297,8 @@ export function parseArgs(argv) {
     predicted: null,
     transferScope: null,
     policyModel: null,
+    interventionType: null,
+    reverted: false,
     simFile: DEFAULT_SIM_FILE,
     scoresFile: null,
   };
@@ -2120,10 +2311,12 @@ export function parseArgs(argv) {
     if (a === "--json") opts.json = true;
     else if (a === "--simulate") opts.simulate = true;
     else if (a === "--ablate-skills") opts.ablateSkills = true;
+    else if (a === "--eval-skill-triggers") opts.evalSkillTriggers = true;
     else if (a === "--fault-inject") opts.faultInject = true;
     else if (a === "--unshare-net") opts.unshareNet = true;
     else if (a === "--optimizer-view") opts.optimizerView = true;
     else if (a === "--synthesize-models") opts.synthesizeModels = true;
+    else if (a === "--reverted") opts.reverted = true;
     else if (a === "--prepare") opts.prepare = path.resolve(nextVal(i++, a));
     else if (a === "--score") opts.score = path.resolve(nextVal(i++, a));
     else if (a === "--runner") opts.runner = nextVal(i++, a);
@@ -2143,6 +2336,7 @@ export function parseArgs(argv) {
     else if (a === "--predicted") opts.predicted = nextVal(i++, a);
     else if (a === "--transfer-scope") opts.transferScope = nextVal(i++, a);
     else if (a === "--policy-model") opts.policyModel = nextVal(i++, a);
+    else if (a === "--intervention-type") opts.interventionType = nextVal(i++, a).toUpperCase();
     else if (a === "--sim-file") opts.simFile = path.resolve(nextVal(i++, a));
     else if (a === "--scores-file") opts.scoresFile = path.resolve(nextVal(i++, a));
   }
@@ -2157,6 +2351,9 @@ export function parseArgs(argv) {
   }
   if (opts.transferScope && !VALID_TRANSFER_SCOPES.has(opts.transferScope)) {
     throw new Error(`Unknown --transfer-scope '${opts.transferScope}'. Supported: ${[...VALID_TRANSFER_SCOPES].join(", ")}`);
+  }
+  if (opts.interventionType && !VALID_INTERVENTION_TYPES.has(opts.interventionType)) {
+    throw new Error(`Unknown --intervention-type '${opts.interventionType}'. Supported: ${[...VALID_INTERVENTION_TYPES].join(", ")}`);
   }
   return opts;
 }
@@ -2352,6 +2549,10 @@ export function recordSimAttempt(simPath, attemptInput = {}, runScores = null) {
   if (rawScope && !VALID_TRANSFER_SCOPES.has(rawScope)) {
     throw new Error(`Invalid transferScope '${rawScope}'. Supported: ${[...VALID_TRANSFER_SCOPES].join(", ")}`);
   }
+  const rawIntervention = attemptInput?.interventionType ? String(attemptInput.interventionType).toUpperCase() : null;
+  if (rawIntervention && !VALID_INTERVENTION_TYPES.has(rawIntervention)) {
+    throw new Error(`Invalid interventionType '${rawIntervention}'. Supported: ${[...VALID_INTERVENTION_TYPES].join(", ")}`);
+  }
 
   let simData;
   if (existsSync(targetPath)) {
@@ -2436,6 +2637,8 @@ export function recordSimAttempt(simPath, attemptInput = {}, runScores = null) {
     passed,
     total,
     domain: String(attemptInput?.domain || existingProblem?.attempts?.at(-1)?.domain || "harness"),
+    ...(rawIntervention ? { interventionType: rawIntervention } : {}),
+    ...(typeof attemptInput?.reverted === "boolean" ? { reverted: attemptInput.reverted } : {}),
     provenance,
   };
 
@@ -2499,14 +2702,29 @@ export function synthesizeSimModels(simDataInput = null) {
 
   const modelsSet = new Set();
   const presetsSet = new Set();
+  const hotColdBreakdown = { hotAccepted: 0, hotRejected: 0, coldAccepted: 0, coldRejected: 0, untagged: 0 };
+  let totalAttempts = 0;
+  let revertedCount = 0;
   for (const p of simData.problems) {
     for (const a of p.attempts || []) {
+      totalAttempts++;
       const model = a?.provenance?.policyModel;
       const preset = a?.provenance?.runnerPreset;
       if (model) modelsSet.add(String(model));
       if (preset) presetsSet.add(String(preset));
+      if (a?.reverted === true) revertedCount++;
+      if (a?.interventionType === "HOT") {
+        if (a.accepted) hotColdBreakdown.hotAccepted++;
+        else hotColdBreakdown.hotRejected++;
+      } else if (a?.interventionType === "COLD") {
+        if (a.accepted) hotColdBreakdown.coldAccepted++;
+        else hotColdBreakdown.coldRejected++;
+      } else {
+        hotColdBreakdown.untagged++;
+      }
     }
   }
+  const reversionRate = totalAttempts > 0 ? Math.round((revertedCount / totalAttempts) * 10000) / 10000 : 0;
   const modelsObserved = [...modelsSet];
   const presetsObserved = [...presetsSet];
 
@@ -2580,6 +2798,10 @@ export function synthesizeSimModels(simDataInput = null) {
     modelsObserved,
     presetsObserved,
     problemsAnalyzed: simData.problems.length,
+    totalAttempts,
+    revertedCount,
+    reversionRate,
+    hotColdBreakdown,
     universalConfirmed,
     crossModelConflicts,
     recalibrationCandidates,
@@ -2594,6 +2816,11 @@ function printModelSynthesisReport(report) {
   console.log(
     `Problems analyzed: ${report.problemsAnalyzed} | Universal confirmed: ${report.universalConfirmed.length} | ` +
       `Cross-model conflicts: ${report.crossModelConflicts.length} | Recalibration candidates: ${report.recalibrationCandidates.length}`
+  );
+  const hc = report.hotColdBreakdown || { hotAccepted: 0, hotRejected: 0, coldAccepted: 0, coldRejected: 0 };
+  console.log(
+    `Interventions (AutoRL HOT/COLD): HOT=${hc.hotAccepted} ok/${hc.hotRejected} rej | ` +
+      `COLD=${hc.coldAccepted} ok/${hc.coldRejected} rej | Reversion Rate=${report.revertedCount ?? 0}/${report.totalAttempts ?? 0} (${((report.reversionRate ?? 0) * 100).toFixed(1)}%)`
   );
   console.log(`\n${pad("ID", 6)} | ${pad("Scope", 16)} | ${pad("Status", 20)} | Details`);
   console.log("-".repeat(92));
@@ -2642,6 +2869,8 @@ function maybeRecordSimFromCli(opts, runScores) {
       transferScope: opts.transferScope,
       policyModel: opts.policyModel,
       runnerPreset: opts.runnerPreset,
+      interventionType: opts.interventionType,
+      ...(opts.reverted ? { reverted: true } : {}),
     },
     runScores
   );
@@ -2663,7 +2892,12 @@ function mainCli() {
   );
   const selectedIds = new Set(selectedTasks.map((t) => t.id));
 
-  if (opts.synthesizeModels) {
+  if (opts.evalSkillTriggers) {
+    const report = evalSkillTriggers({ rootDir: ROOT });
+    if (opts.json) console.log(JSON.stringify({ mode: "eval-skill-triggers", ...report }, null, 2));
+    else printSkillTriggerReport(report);
+    if (!report.passed) process.exitCode = 1;
+  } else if (opts.synthesizeModels) {
     const simData = JSON.parse(readFileSync(opts.simFile, "utf8"));
     const report = synthesizeSimModels(simData);
     if (opts.json) console.log(JSON.stringify({ mode: "synthesize-models", simFile: opts.simFile, ...report }, null, 2));

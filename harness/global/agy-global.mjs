@@ -154,7 +154,7 @@ export function handle(hook, payload) {
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
       const why = refusalFor(command, { protectedPaths, root: ws });
       if (why) {
-        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny" });
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(why);
         if (anomaly?.warning) res.reason = `${res.reason}\n${anomaly.warning}`;
@@ -171,14 +171,15 @@ export function handle(hook, payload) {
       if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
         const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
         if (req) {
-          safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox" });
+          const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
           safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
-          return denyRaw(`Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`);
+          const msg = `Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`;
+          return denyRaw(anomaly?.warning ? `${msg}\n${anomaly.warning}` : msg);
         }
       }
-      safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow" });
+      const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
       safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
-      return allow;
+      return allowAnomaly?.warning ? { ...allow, systemMessage: { systemMessage: allowAnomaly.warning } } : allow;
     }
     case "guard-read": {
       if (standAside) return allow;

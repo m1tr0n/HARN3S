@@ -68,7 +68,9 @@
             "runnerPreset": "gemini",
             "commit": "e204f95",
             "date": "2026-11-16"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": true
         },
         {
           "round": 2,
@@ -100,7 +102,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": true
         },
         {
           "round": 2,
@@ -135,7 +139,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 2,
@@ -170,7 +176,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -215,7 +223,9 @@
             "runnerPreset": "gemini",
             "commit": "cb2cca7",
             "date": "2026-11-16"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 3,
@@ -252,7 +262,9 @@
             "runnerPreset": "gemini",
             "commit": "f8005f2",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         },
         {
           "round": 3,
@@ -289,7 +301,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         }
       ]
     },
@@ -327,7 +341,9 @@
             "runnerPreset": "gemini",
             "commit": "5aeeb64",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 4,
@@ -360,7 +376,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         },
         {
           "round": 4,
@@ -393,7 +411,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         },
         {
           "round": 4,
@@ -426,7 +446,9 @@
             "runnerPreset": "codex",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": true
         }
       ]
     },
@@ -469,7 +491,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 5,
@@ -506,7 +530,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 5,
@@ -541,7 +567,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -589,7 +617,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": true
         },
         {
           "round": 6,
@@ -626,7 +656,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 6,
@@ -663,7 +695,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -706,7 +740,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 7,
@@ -742,7 +778,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 7,
@@ -779,7 +817,9 @@
             "runnerPreset": "codex",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         }
       ]
     },
@@ -822,7 +862,9 @@
             "runnerPreset": "gemini",
             "commit": "cb2cca7",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": true
         },
         {
           "round": 8,
@@ -858,7 +900,9 @@
             "runnerPreset": "gemini",
             "commit": "5aeeb64",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 8,
@@ -893,7 +937,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -935,7 +981,9 @@
             "runnerPreset": "gemini",
             "commit": "7ba7707",
             "date": "2026-11-15"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 9,
@@ -971,7 +1019,9 @@
             "runnerPreset": "gemini",
             "commit": "5aeeb64",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 9,
@@ -1004,7 +1054,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -1051,7 +1103,9 @@
             "runnerPreset": "gemini",
             "commit": "1b5f2cc",
             "date": "2026-11-16"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 10,
@@ -1091,7 +1145,9 @@
             "runnerPreset": "gemini",
             "commit": "5aeeb64",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         },
         {
           "round": 10,
@@ -1130,7 +1186,9 @@
             "runnerPreset": "codex",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -1176,7 +1234,9 @@
             "runnerPreset": "gemini",
             "commit": "7ba7707",
             "date": "2026-11-15"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 11,
@@ -1217,7 +1277,9 @@
             "runnerPreset": "gemini",
             "commit": "5aeeb64",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         },
         {
           "round": 11,
@@ -1256,7 +1318,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         }
       ]
     },
@@ -1300,7 +1364,9 @@
             "runnerPreset": "gemini",
             "commit": "7ba7707",
             "date": "2026-11-16"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 11,
@@ -1335,7 +1401,9 @@
             "runnerPreset": "gemini",
             "commit": "5aeeb64",
             "date": "2026-11-17"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         },
         {
           "round": 11,
@@ -1370,7 +1438,9 @@
             "runnerPreset": "codex",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     },
@@ -1428,7 +1498,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": true
         },
         {
           "round": 12,
@@ -1472,7 +1544,9 @@
             "runnerPreset": "gemini",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "HOT",
+          "reverted": false
         },
         {
           "round": 12,
@@ -1517,7 +1591,9 @@
             "runnerPreset": "claude",
             "commit": "a902e55",
             "date": "2026-11-18"
-          }
+          },
+          "interventionType": "COLD",
+          "reverted": false
         }
       ]
     }

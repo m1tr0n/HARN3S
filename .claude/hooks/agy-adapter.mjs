@@ -259,7 +259,7 @@ export function handle(hook, raw) {
     if (hook === "guard-bash") {
       const rule = bashDenyHit(command, denyRules(settings(), "Bash"));
       if (rule) {
-        const anomaly = safeAnomaly(ROOT, sessionId, { hook, tool, decision: "deny" });
+        const anomaly = safeAnomaly(ROOT, sessionId, { hook, tool, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision: "deny", reason: `Bash(${rule})`, command, durationMs: performance.now() - t0 }, ROOT);
         let msg =
           `Refused: matches the deny rule Bash(${rule}) in .claude/settings.json. ` +
@@ -287,9 +287,11 @@ export function handle(hook, raw) {
         decision = "deny";
         reason = agyOut.reason ?? "";
       }
-      const anomaly = safeAnomaly(ROOT, sessionId, { hook, tool, decision, targetRel });
+      const anomaly = safeAnomaly(ROOT, sessionId, { hook, tool, decision, targetRel, command });
       if (decision === "deny" && anomaly?.warning && agyOut.reason !== FAIL_CLOSED_REASON) {
         agyOut = deny(`${agyOut.reason}\n${anomaly.warning}`);
+      } else if (decision === "allow" && anomaly?.warning && !agyOut.systemMessage) {
+        agyOut = { ...agyOut, systemMessage: { systemMessage: anomaly.warning } };
       }
     } else if (hook === "stop-checks") {
       if (agyOut?.decision === "continue") {

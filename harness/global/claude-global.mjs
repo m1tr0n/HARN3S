@@ -156,7 +156,7 @@ export function handle(hook, input) {
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
       const why = refusalFor(command, { protectedPaths, root: ws });
       if (why) {
-        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny" });
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(why);
         if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
@@ -173,7 +173,7 @@ export function handle(hook, input) {
       if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxScript) {
         const req = sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript });
         if (req) {
-          safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox" });
+          const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
           safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
           return {
             hookSpecificOutput: {
@@ -181,13 +181,16 @@ export function handle(hook, input) {
               permissionDecision: "allow",
               permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
               updatedInput: { ...(input?.tool_input ?? {}), command: req.wrappedCommand },
+              ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
             },
           };
         }
       }
-      safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow" });
+      const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
       safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
-      return {};
+      return allowAnomaly?.warning
+        ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: allowAnomaly.warning } }
+        : {};
     }
     case "guard-read": {
       const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);

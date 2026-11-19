@@ -540,12 +540,14 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
 }
 
 const VALID_TRANSFER_SCOPES = new Set(["universal", "repo-calibrated", "model-specific"]);
+const VALID_INTERVENTION_TYPES = new Set(["HOT", "COLD"]);
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const isStringArray = (v) => Array.isArray(v) && v.every((item) => typeof item === "string");
 
 export function summarizeSimMemory(root = ROOT) {
   const simPath = path.join(root, "benchmarks", "sim-memory.json");
   const byScope = { universal: 0, "repo-calibrated": 0, "model-specific": 0 };
+  const emptyHotCold = { hotAccepted: 0, hotRejected: 0, coldAccepted: 0, coldRejected: 0, untagged: 0 };
   if (!existsSync(simPath)) {
     return {
       exists: false,
@@ -556,6 +558,9 @@ export function summarizeSimMemory(root = ROOT) {
       attempts: 0,
       acceptedAttempts: 0,
       rejectedAttempts: 0,
+      revertedCount: 0,
+      reversionRate: 0,
+      hotColdBreakdown: { ...emptyHotCold },
       byScope,
       modelSpecific: [],
       repoCalibrated: [],
@@ -576,6 +581,9 @@ export function summarizeSimMemory(root = ROOT) {
       attempts: 0,
       acceptedAttempts: 0,
       rejectedAttempts: 0,
+      revertedCount: 0,
+      reversionRate: 0,
+      hotColdBreakdown: { ...emptyHotCold },
       byScope,
       modelSpecific: [],
       repoCalibrated: [],
@@ -595,6 +603,9 @@ export function summarizeSimMemory(root = ROOT) {
       attempts: 0,
       acceptedAttempts: 0,
       rejectedAttempts: 0,
+      revertedCount: 0,
+      reversionRate: 0,
+      hotColdBreakdown: { ...emptyHotCold },
       byScope,
       modelSpecific: [],
       repoCalibrated: [],
@@ -609,9 +620,11 @@ export function summarizeSimMemory(root = ROOT) {
   const seenIds = new Set();
   const modelSpecific = [];
   const repoCalibrated = [];
+  const hotColdBreakdown = { ...emptyHotCold };
   let attempts = 0;
   let acceptedAttempts = 0;
   let rejectedAttempts = 0;
+  let revertedCount = 0;
 
   for (let i = 0; i < (Array.isArray(data.problems) ? data.problems.length : 0); i++) {
     const p = data.problems[i];
@@ -670,8 +683,26 @@ export function summarizeSimMemory(root = ROOT) {
       if (!isPlainObject(a.provenance) || Object.keys(a.provenance).length === 0) {
         errors.push(`${label}.provenance must be a non-empty object`);
       }
+      if (a.interventionType !== undefined && !VALID_INTERVENTION_TYPES.has(a.interventionType)) {
+        errors.push(`${label}.interventionType must be 'HOT' or 'COLD'`);
+      } else if (a.interventionType === "HOT") {
+        if (a.accepted) hotColdBreakdown.hotAccepted++;
+        else hotColdBreakdown.hotRejected++;
+      } else if (a.interventionType === "COLD") {
+        if (a.accepted) hotColdBreakdown.coldAccepted++;
+        else hotColdBreakdown.coldRejected++;
+      } else {
+        hotColdBreakdown.untagged++;
+      }
+      if (a.reverted !== undefined && typeof a.reverted !== "boolean") {
+        errors.push(`${label}.reverted must be boolean`);
+      } else if (a.reverted === true) {
+        revertedCount++;
+      }
     }
   }
+
+  const reversionRate = attempts > 0 ? Math.round((revertedCount / attempts) * 10000) / 10000 : 0;
 
   return {
     exists: true,
@@ -682,6 +713,9 @@ export function summarizeSimMemory(root = ROOT) {
     attempts,
     acceptedAttempts,
     rejectedAttempts,
+    revertedCount,
+    reversionRate,
+    hotColdBreakdown,
     byScope,
     modelSpecific,
     repoCalibrated,
@@ -698,6 +732,11 @@ function auditSimMemory(root = ROOT) {
   }
   console.log(
     `  Problems: ${sim.problems} | Attempts: ${sim.attempts} (accepted: ${sim.acceptedAttempts}, rejected: ${sim.rejectedAttempts})`
+  );
+  const hc = sim.hotColdBreakdown;
+  console.log(
+    `  Interventions (AutoRL HOT/COLD): HOT=${hc.hotAccepted} ok/${hc.hotRejected} rej | ` +
+      `COLD=${hc.coldAccepted} ok/${hc.coldRejected} rej | Reversion Rate=${sim.revertedCount}/${sim.attempts} (${(sim.reversionRate * 100).toFixed(1)}%)`
   );
   console.log(
     `  Transfer Scope (Table 8): universal=${sim.byScope.universal} | repo-calibrated=${sim.byScope["repo-calibrated"]} | model-specific=${sim.byScope["model-specific"]}`

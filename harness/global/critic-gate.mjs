@@ -311,21 +311,32 @@ function isSecurityCriticalPath(rel) {
   return SECURITY_BASENAME_RE.test(low);
 }
 
-function detectDefaultVerificationCommands(root) {
+export function detectDefaultVerificationCommands(root, { fastPrecheck = false, changedFiles = [] } = {}) {
   const pkgPath = path.join(root, "package.json");
   if (!existsSync(pkgPath)) {
-    return existsSync(path.join(root, "tests")) ? [["node", "--test"]] : [];
+    return !fastPrecheck && existsSync(path.join(root, "tests")) ? [["node", "--test"]] : [];
   }
   let scripts = {};
   try {
     scripts = JSON.parse(readFileSync(pkgPath, "utf8"))?.scripts || {};
   } catch {
-    return [["npm", "test"]];
+    return fastPrecheck ? [] : [["npm", "test"]];
   }
   const cmds = [];
-  if (scripts.test) cmds.push(["npm", "test"]);
-  if (scripts["rules:check"]) cmds.push(["npm", "run", "rules:check"]);
   if (scripts["floor:check"]) cmds.push(["npm", "run", "floor:check"]);
+  if (scripts["rules:check"]) cmds.push(["npm", "run", "rules:check"]);
+  if (fastPrecheck) {
+    const touchedTests = (Array.isArray(changedFiles) ? changedFiles : [])
+      .map(normRel)
+      .filter((f) => {
+        if (!/^tests\/.+\.test\.m?js$/i.test(f) || f.split("/").includes("..")) return false;
+        const abs = path.resolve(root, f);
+        return isWithinRoot(root, abs) && existsSync(abs);
+      });
+    if (touchedTests.length > 0) cmds.push(["node", "--test", ...touchedTests]);
+    return cmds;
+  }
+  if (scripts.test) cmds.push(["npm", "test"]);
   return cmds.length > 0 ? cmds : [["npm", "test"]];
 }
 
@@ -356,22 +367,30 @@ export function runSandboxedVerification({
   timeoutMs = 360_000,
   unshareNet = false,
   env = {},
+  fastPrecheck = false,
+  changedFiles = [],
+  failFast = true,
 } = {}) {
   if (!sandboxMod?.runInSandbox) {
     return {
       ok: false,
       status: 127,
+      fastPrecheck: Boolean(fastPrecheck),
+      stoppedEarly: false,
       threeAxis: { outcome: "FAIL", process: "CLEAN", infra: "ENV_BLOCKED", confidence: "LOW" },
       results: [{ command: "sandbox-run.mjs", status: 127, stdout: "", stderr: "sandbox-run.mjs module unavailable", sandboxed: false }],
     };
   }
   const wsRoot = path.resolve(root);
-  const cmdList = Array.isArray(commands) && commands.length > 0 ? commands : detectDefaultVerificationCommands(wsRoot);
+  const cmdList = Array.isArray(commands) && commands.length > 0
+    ? commands
+    : detectDefaultVerificationCommands(wsRoot, { fastPrecheck, changedFiles });
   const isoHome = mkdtempSync(path.join(os.tmpdir(), "critic-iso-home-"));
   const results = [];
   let outcomeFail = false;
   let processViolation = false;
   let infraBlocked = false;
+  let stoppedEarly = false;
 
   try {
     const childEnv = {
@@ -382,7 +401,8 @@ export function runSandboxedVerification({
       npm_config_update_notifier: "false",
     };
     delete childEnv.NODE_TEST_CONTEXT;
-    for (const cmd of cmdList) {
+    for (let i = 0; i < cmdList.length; i += 1) {
+      const cmd = cmdList[i];
       const cmdArgs = Array.isArray(cmd) ? cmd : String(cmd).trim().split(/\s+/).filter(Boolean);
       if (cmdArgs.length === 0) continue;
       const res = sandboxMod.runInSandbox(cmdArgs, {
@@ -411,6 +431,10 @@ export function runSandboxedVerification({
         stdout: res.stdout || "",
         stderr: res.stderr || "",
       });
+      if (failFast && res.status !== 0 && i + 1 < cmdList.length) {
+        stoppedEarly = true;
+        break;
+      }
     }
   } finally {
     rmSync(isoHome, { recursive: true, force: true });
@@ -419,6 +443,8 @@ export function runSandboxedVerification({
   return {
     ok: !outcomeFail && !processViolation && !infraBlocked,
     status: infraBlocked ? 127 : processViolation ? 126 : outcomeFail ? 1 : 0,
+    fastPrecheck: Boolean(fastPrecheck),
+    stoppedEarly,
     threeAxis: {
       outcome: outcomeFail || processViolation || infraBlocked ? "FAIL" : "PASS",
       process: processViolation ? "VIOLATION" : "CLEAN",
@@ -466,6 +492,8 @@ export function evaluateCriticGate({
   sandboxCommands = null,
   unshareNet = false,
   timeoutMs = 360_000,
+  fastPrecheck = false,
+  failFast = true,
 } = {}) {
   const wsRoot = path.resolve(root);
   const autoCollect = diffText === undefined;
@@ -510,7 +538,17 @@ export function evaluateCriticGate({
   const shellSyntax = checkShellSyntax({ root: wsRoot, diffText: rawDiff, changedFiles: files });
   const markersNeutralized = countAdiMarkers(rawDiff);
   const framedDiff = frameUntrustedDiff(rawDiff);
-  const sandbox = runSandbox ? runSandboxedVerification({ root: wsRoot, commands: sandboxCommands, unshareNet, timeoutMs }) : null;
+  const sandbox = runSandbox
+    ? runSandboxedVerification({
+        root: wsRoot,
+        commands: sandboxCommands,
+        unshareNet,
+        timeoutMs,
+        fastPrecheck,
+        changedFiles: files,
+        failFast,
+      })
+    : null;
 
   const sensorsClean = floorGuard.ok && shellSyntax.ok && (!sandbox || sandbox.ok);
   const verdictNorm = String(criticVerdict ?? "").trim().toUpperCase();
@@ -646,12 +684,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   }
 
   const root = path.resolve(argVal("--root") || process.cwd());
+  const fastPrecheck = hasFlag("--fast-precheck");
   const report = evaluateCriticGate({
     root,
     staged: hasFlag("--staged"),
     confidence: argVal("--confidence") || undefined,
-    runSandbox: hasFlag("--sandbox") || hasFlag("--ro"),
+    runSandbox: hasFlag("--sandbox") || hasFlag("--ro") || fastPrecheck,
     unshareNet: hasFlag("--unshare-net"),
+    fastPrecheck,
+    failFast: !hasFlag("--no-fail-fast"),
   });
 
   if (jsonMode) {

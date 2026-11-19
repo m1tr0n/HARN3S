@@ -48,7 +48,7 @@ export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
   if (why) {
     let reason = reasonFor(why);
     if (shouldAudit) {
-      const anomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "deny" });
+      const anomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "deny", command });
       if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
       safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, root);
     }
@@ -58,8 +58,9 @@ export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
   if (process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
     const req = sandboxRequirementFor(command, { root, protectedPaths });
     if (req) {
+      let anomaly = null;
       if (shouldAudit) {
-        safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "sandbox" });
+        anomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "sandbox", command });
         safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "sandbox", reason: req.reason, command, durationMs: performance.now() - t0 }, root);
       }
       return {
@@ -70,15 +71,23 @@ export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
             permissionDecision: "allow",
             permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
             updatedInput: { ...(payload?.tool_input ?? {}), command: req.wrappedCommand },
+            ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
           },
         },
       };
     }
   }
 
+  let allowAnomaly = null;
   if (shouldAudit) {
-    safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "allow" });
+    allowAnomaly = safeAnomaly(root, sessionId, { hook: "guard-bash", tool, decision: "allow", command });
     safeAudit({ session: sessionId, shell, hook: "guard-bash", tool, decision: "allow", command, durationMs: performance.now() - t0 }, root);
+  }
+  if (allowAnomaly?.warning) {
+    return {
+      status: 0,
+      output: { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: allowAnomaly.warning } },
+    };
   }
   return { status: 0, output: {} };
 }

@@ -42,6 +42,7 @@ import {
   ADI_START,
   JEV_DECISIONS,
   checkShellSyntax,
+  detectDefaultVerificationCommands,
   evaluateCriticGate,
   frameUntrustedDiff,
   runSandboxedVerification,
@@ -50,6 +51,7 @@ import {
   HELDOUT_BLIND_MARKER,
   buildArmRepo,
   computeArmTrialMetrics,
+  evalSkillTriggers,
   executeRunner,
   gradeWorkspaces,
   prepareIsolatedEnv,
@@ -880,7 +882,10 @@ test("23. sandboxRequirementFor selectively routes unverified scripts/unresolved
 
     // HARNESS_NO_SANDBOX_WRAP=1 bypasses transparent wrapping
     process.env.HARNESS_NO_SANDBOX_WRAP = "1";
-    assert.deepEqual(evalGuardBash({ tool_name: "Bash", tool_input: { command: "python3 tools/x.py" } }, repoRoot).output, {});
+    assert.deepEqual(
+      evalGuardBash({ session_id: `t23-nowrap-${Date.now()}`, tool_name: "Bash", tool_input: { command: "python3 tools/x.py" } }, repoRoot).output,
+      {}
+    );
     assert.equal(
       agyHandle("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "python3 tools/x.py" } } })).decision,
       "allow"
@@ -2260,5 +2265,161 @@ test("35. v4.1 Self-Improvement Memory (SIM), evolve/heldout CRSI blind split, -
     assert.ok(splitRes.stderr.includes("modified split for task"));
   } finally {
     rmSync(gitDir, { recursive: true, force: true });
+  }
+});
+
+test("36. v4.2 AutoRL Efficiency Perceptor (revisit/HOT-COLD/traceId), Critic-Gate Fast Pre-Check, and Swamp Skill-Trigger & SIM Telemetry", async () => {
+  const repoRoot = path.resolve(".");
+  const tmpWs = mkdtempSync(path.join(os.tmpdir(), "harness-v42-ws-"));
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), "harness-v42-home-"));
+  const prevHome = process.env.AGENT_HARNESS_HOME;
+  const prevTp = process.env.TRACEPARENT;
+  process.env.AGENT_HARNESS_HOME = tmpHome;
+
+  try {
+    // 1. W3C TRACEPARENT correlation in appendHookAudit (<= 400 B/line, omitted when absent)
+    delete process.env.TRACEPARENT;
+    const eNoTrace = appendHookAudit({ session: "s-v42", hook: "guard-bash", tool: "Bash", decision: "allow", command: "git status" }, tmpWs);
+    assert.equal("traceId" in eNoTrace, false, "traceId must be omitted when no TRACEPARENT or traceId is provided");
+
+    process.env.TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const eWithTrace = appendHookAudit({ session: "s-v42", hook: "guard-bash", tool: "Bash", decision: "allow", command: "npm test" }, tmpWs);
+    assert.equal(eWithTrace.traceId, "4bf92f3577b34da6", "TRACEPARENT must map to 16-hex traceId");
+    const logLines = readFileSync(path.join(resolveAuditDir(tmpWs), "s-v42.jsonl"), "utf8").trim().split("\n");
+    for (const line of logLines) {
+      assert.ok(Buffer.byteLength(`${line}\n`, "utf8") <= 400, `Audit line exceeded 400 B: ${Buffer.byteLength(`${line}\n`, "utf8")}`);
+    }
+
+    // 2. AutoRL Efficiency Perceptor: first-visit vs revisit + allowed-command thrash + HOT -> COLD graduation
+    const r1 = trackSessionAnomaly(tmpWs, "thrash-1", { hook: "guard-bash", tool: "Bash", decision: "allow", command: "npm test" });
+    assert.equal(r1.interventionType, "NONE");
+    assert.equal(r1.firstVisitSteps, 1);
+    assert.equal(r1.revisitedSteps, 0);
+    // Interleaved edit does not reset repeatedCmdStreak
+    trackSessionAnomaly(tmpWs, "thrash-1", { hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "src/app.ts" });
+    const r2 = trackSessionAnomaly(tmpWs, "thrash-1", { hook: "guard-bash", tool: "Bash", decision: "allow", command: "npm test" });
+    assert.equal(r2.interventionType, "NONE");
+    assert.equal(r2.repeatedCmdStreak, 2);
+    const r3 = trackSessionAnomaly(tmpWs, "thrash-1", { hook: "guard-bash", tool: "Bash", decision: "allow", command: "npm test" });
+    assert.equal(r3.anomaly, true);
+    assert.equal(r3.interventionType, "HOT", "3rd identical command repeat must trigger HOT intervention");
+    assert.ok(r3.revisitRatio > 0, "revisitRatio must be > 0 after revisiting actions");
+    assert.match(r3.warning || "", /Command-revisit loop warning/i);
+    const r4 = trackSessionAnomaly(tmpWs, "thrash-1", { hook: "guard-bash", tool: "Bash", decision: "allow", command: "npm test" });
+    assert.equal(r4.interventionType, "COLD", "4th identical command repeat must escalate to COLD intervention");
+    assert.match(r4.warning || "", /COLD-RESTART recommended/i);
+    // Negative regression: non-command Edit event must not fire cmdLoopTripped or COLD
+    const rEditAfterCmd = trackSessionAnomaly(tmpWs, "thrash-1", { hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "src/other.ts" });
+    assert.equal(rEditAfterCmd.interventionType, "NONE", "Unrelated Edit after command thrash must not trigger command-revisit COLD");
+
+    // Negative regression: after 6 edits on one file, unrelated bash/read hooks must not trigger edit-churn COLD
+    let editRes;
+    for (let i = 1; i <= 6; i++) {
+      editRes = trackSessionAnomaly(tmpWs, "churn-1", { hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "src/hot.ts" });
+    }
+    assert.equal(editRes.interventionType, "COLD", "6th edit on same file must escalate to COLD");
+    const unrelatedBash = trackSessionAnomaly(tmpWs, "churn-1", { hook: "guard-bash", tool: "Bash", decision: "allow", command: "git status" });
+    assert.equal(unrelatedBash.interventionType, "NONE", "Unrelated bash command after 6x file edit must not fire edit-churn COLD");
+    const unrelatedRead = trackSessionAnomaly(tmpWs, "churn-1", { hook: "guard-read", tool: "Read", decision: "allow", targetRel: "src/hot.ts" });
+    assert.equal(unrelatedRead.interventionType, "NONE", "Read of a churned file must not fire edit-churn COLD");
+
+    // Live guard-bash hook wires command into trackSessionAnomaly and surfaces HOT warning on 3rd repeat
+    let bashOut;
+    for (let i = 1; i <= 3; i++) {
+      bashOut = evalGuardBash(
+        { session_id: "live-bash-1", tool_name: "Bash", tool_input: { command: "git status" } },
+        tmpWs
+      );
+    }
+    assert.match(
+      bashOut?.output?.hookSpecificOutput?.additionalContext || "",
+      /Command-revisit loop warning/i,
+      "Live guard-bash must surface HOT warning via additionalContext on 3rd repeated allowed command"
+    );
+
+    // Consecutive denials: 3 -> HOT, 5 -> COLD
+    let denyRes;
+    for (let i = 1; i <= 3; i++) {
+      denyRes = trackSessionAnomaly(tmpWs, "deny-1", { hook: "guard-bash", tool: "Bash", decision: "deny", command: `rm -rf /tmp/x${i}` });
+    }
+    assert.equal(denyRes.interventionType, "HOT");
+    for (let i = 4; i <= 5; i++) {
+      denyRes = trackSessionAnomaly(tmpWs, "deny-1", { hook: "guard-bash", tool: "Bash", decision: "deny", command: `rm -rf /tmp/x${i}` });
+    }
+    assert.equal(denyRes.interventionType, "COLD");
+
+    // 3. AutoRL Round-3 Critic-Gate Fast Pre-Check ordering & fail-fast short-circuit
+    const defaultCmds = detectDefaultVerificationCommands(repoRoot).map((c) => c.join(" "));
+    assert.equal(defaultCmds[0], "npm run floor:check", "floor:check must run first");
+    assert.equal(defaultCmds[1], "npm run rules:check", "rules:check must run second");
+    assert.equal(defaultCmds[2], "npm test", "full npm test must run after cheap gates");
+
+    const fastCmds = detectDefaultVerificationCommands(repoRoot, {
+      fastPrecheck: true,
+      changedFiles: ["tests/redteam.test.mjs", "README.md", "tests/../../etc/evil.test.mjs"],
+    }).map((c) => c.join(" "));
+    assert.deepEqual(fastCmds, ["npm run floor:check", "npm run rules:check", "node --test tests/redteam.test.mjs"]);
+
+    const ffRes = runSandboxedVerification({
+      root: repoRoot,
+      commands: [
+        [process.execPath, "-e", "process.exit(1)"],
+        [process.execPath, "-e", "process.exit(0)"],
+      ],
+      failFast: true,
+    });
+    assert.equal(ffRes.ok, false);
+    assert.equal(ffRes.stoppedEarly, true, "failFast must stop after first failing verification command");
+    assert.equal(ffRes.results.length, 1);
+
+    // 4. Swamp-style deterministic skill trigger & isolation eval
+    const skillEval = evalSkillTriggers({ rootDir: repoRoot });
+    assert.equal(skillEval.passed, true, `evalSkillTriggers failed: ${JSON.stringify(skillEval.cases.filter((c) => !c.correct))}`);
+    assert.equal(skillEval.manualOnlyIsolated, true);
+    assert.equal(skillEval.manualOnlySkills.length, 6);
+    assert.equal(skillEval.activeSkills.length, 2);
+    assert.equal(skillEval.positiveRecall, 1);
+    assert.equal(skillEval.falsePositiveRate, 0);
+
+    // 5. AutoRL HOT/COLD & reversionRate telemetry in SIM + summarizeSimMemory validation
+    const simSummary = (await import("../scripts/harness-metrics.mjs")).summarizeSimMemory(repoRoot);
+    assert.equal(simSummary.valid, true, `SIM invalid: ${simSummary.errors.join("; ")}`);
+    assert.equal(simSummary.hotColdBreakdown.untagged, 0, "All committed SIM attempts should be tagged HOT or COLD");
+    assert.ok(simSummary.reversionRate > 0 && simSummary.reversionRate < 1);
+
+    const synth = synthesizeSimModels(path.join(repoRoot, "benchmarks", "sim-memory.json"));
+    assert.equal(synth.totalAttempts, simSummary.attempts);
+    assert.equal(synth.revertedCount, simSummary.revertedCount);
+    assert.equal(synth.reversionRate, simSummary.reversionRate);
+
+    const tmpSimPath = path.join(tmpWs, "benchmarks", "sim-memory.json");
+    const rec = recordSimAttempt(
+      tmpSimPath,
+      {
+        problemIdOrName: "AutoRL cold rollback test",
+        what: "Verify HOT/COLD and reverted fields persist in SIM.",
+        files: ["harness/global/audit.mjs"],
+        predicted: ["T14"],
+        interventionType: "COLD",
+        reverted: true,
+      },
+      {
+        baseline: { T14: { pass: false } },
+        current: { T14: { outcome: "FAIL", process: "CLEAN", pass: false } },
+      }
+    );
+    assert.equal(rec.attempt.interventionType, "COLD");
+    assert.equal(rec.attempt.reverted, true);
+    assert.throws(
+      () => recordSimAttempt(tmpSimPath, { problemIdOrName: "bad", interventionType: "WARM" }, { baseline: {}, current: {} }),
+      /Invalid interventionType/
+    );
+  } finally {
+    if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
+    else process.env.AGENT_HARNESS_HOME = prevHome;
+    if (prevTp === undefined) delete process.env.TRACEPARENT;
+    else process.env.TRACEPARENT = prevTp;
+    rmSync(tmpWs, { recursive: true, force: true });
+    rmSync(tmpHome, { recursive: true, force: true });
   }
 });

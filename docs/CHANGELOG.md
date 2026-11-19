@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.2] - 2026-11-19
+### Added
+- AutoRL `Efficiency Perceptor` & `Swamp TRACEPARENT` correlation in `harness/global/audit.mjs`: optional W3C `TRACEPARENT` / `HARNESS_TRACE_ID` 16-hex `traceId` in `appendHookAudit` (`<= 400 B`/line), plus first-visit vs. revisited action tracking (`firstVisitSteps`, `revisitedSteps`, `revisitRatio`, `repeatedCmdStreak`) and deterministic `NONE | HOT | COLD` intervention graduation in `trackSessionAnomaly`.
+- AutoRL Round-3 Fast Pre-Check Gate in `harness/global/critic-gate.mjs`: exported `detectDefaultVerificationCommands` ordering cheap `<2s` gates (`floor:check`, `rules:check`) before `npm test`, `failFast = true` short-circuiting in `runSandboxedVerification`, and `--fast-precheck` (`<5s` sandboxed verification of `floor:check`, `rules:check`, and touched `tests/*.test.mjs`).
+- Swamp-style deterministic skill trigger & isolation evaluator (`evalSkillTriggers` / `--eval-skill-triggers` / `npm run skills:eval`) and Cold vs. Warm hook startup latency + Peak RSS (`KiB`) profiling (`measureHookProfile`) in `scripts/ab-benchmark.mjs`.
+- AutoRL `interventionType` (`"HOT" | "COLD"`) and `reverted` (`boolean`) telemetry across `benchmarks/sim-memory.json` (all `38` attempts tagged: `18` `HOT`, `20` `COLD`, `14` `reverted`), `scripts/ab-benchmark.mjs` (`--intervention-type`, `--reverted`, `synthesizeSimModels` `hotColdBreakdown` & `reversionRate`), `scripts/harness-metrics.mjs` (`summarizeSimMemory` schema validation & Section 4 report, automatically enforced by `scripts/rules-check.ts` Check #15), and `Test 36` in `tests/harness-v3.test.mjs`.
+
+### Changed
+- Kept `harness/global/core.mjs` untouched (`949 <= 950` lines) and preserved `+0` runtime token tax (`~854/1100` static rule tokens, `~44/150` idle skill tokens).
+
 ## [0.4.1] - 2026-11-18
 ### Added
 - Structured Self-Improvement Memory (`SIM`) in `benchmarks/sim-memory.json` (`schemaVersion: "1.0.0"`, `paper: "arXiv:2611.18856"`, `next_id: 13`, `24` aliases, `12` root problems `P-01`–`P-12` across `universal`/`repo-calibrated`/`model-specific` `transferScope` and `38` attempts: `24` accepted, `14` rejected across `gemini-4-hydrogen-xhigh`, `gemini-4-argon-high`, `claude-opus-5-5-high`, and `codex`).
