@@ -40,17 +40,21 @@ import {
 } from "../harness/global/core.mjs";
 import {
   ADI_END,
+  ADI_OUTPUT_END,
+  ADI_OUTPUT_START,
   ADI_START,
   JEV_DECISIONS,
   checkShellSyntax,
   detectDefaultVerificationCommands,
   evaluateCriticGate,
   frameUntrustedDiff,
+  frameUntrustedOutput,
   runSandboxedVerification,
 } from "../harness/global/critic-gate.mjs";
 import {
   HELDOUT_BLIND_MARKER,
   buildArmRepo,
+  classifyWithNoiseFloor,
   computeArmTrialMetrics,
   computeHarnessSensitivity,
   evalSkillTriggers,
@@ -59,6 +63,8 @@ import {
   prepareIsolatedEnv,
   prepareLiveWorkspaces,
   recordSimAttempt,
+  rollbackLocalize,
+  summarizeSplitReports,
   synthesizeSimModels,
 } from "../scripts/ab-benchmark.mjs";
 import { scanDiff, scanUntrackedFiles } from "../scripts/floor-guard.mjs";
@@ -2717,6 +2723,189 @@ test("38. v5.0 Cross-PC GitHub Sync, Privacy Scrubber, Zero-Conflict Incidents, 
     const imp = importBundle(pcBRepo, bundleFile, { harnessHome: pcBHome, installEnv });
     assert.equal(imp.ok, true, `Offline bundle import failed: ${imp.reason}`);
     assert.equal(imp.updated, true);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("39. v5.1 RollbackLocalize, Severe-Veto & Over-Refusal Admission, Noise-Floor Tie-Branching, Failure-Annotated Cards & Heldout Decontamination Positive-Control", async () => {
+  const { decontaminateHeldoutRepo, privacyCheckRepo } = await import("../scripts/harness-sync.mjs");
+  const repoRoot = path.resolve(".");
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "harness-v51-"));
+
+  try {
+    // 1. Safe Personal RSI RollbackLocalize (arXiv:2611.23651 App. I.3): pinpoint guilty file & boundary/failure checks
+    const loc = await rollbackLocalize(
+      ["src/good-fix.mjs", "src/bad-edit.mjs"],
+      async (kept) => {
+        const hasGood = kept.includes("src/good-fix.mjs");
+        const hasBad = kept.includes("src/bad-edit.mjs");
+        return {
+          score: hasGood ? 0.9 : 0.1,
+          regressions: hasBad ? 2 : 0,
+        };
+      },
+      { baselineScore: 0.1, candidateScore: 0.9, candidateRegressions: 2, minRetentionRatio: 0.6 }
+    );
+    assert.deepEqual(loc.implicatedFiles, ["src/bad-edit.mjs"], "RollbackLocalize must isolate exact regressive file");
+    assert.equal(loc.candidates.find((c) => c.file === "src/bad-edit.mjs")?.gainRetention, 1);
+
+    // Negative RollbackLocalize: clearing regression with <0.60 gain retention must NOT implicate; 0 regressions returns empty; malformed callback rejects
+    const lowRetentionLoc = await rollbackLocalize(
+      ["src/coupled.mjs"],
+      async () => ({ score: 0.4, regressions: 0 }),
+      { baselineScore: 0.1, candidateScore: 0.9, candidateRegressions: 1, minRetentionRatio: 0.6 }
+    );
+    assert.deepEqual(lowRetentionLoc.implicatedFiles, [], "Gain retention < 0.60 must not implicate file");
+    const zeroRegLoc = await rollbackLocalize(["src/a.mjs"], async () => ({ score: 0.9, regressions: 0 }), {
+      baselineScore: 0.1,
+      candidateScore: 0.9,
+      candidateRegressions: 0,
+    });
+    assert.deepEqual(zeroRegLoc.implicatedFiles, []);
+    await assert.rejects(
+      rollbackLocalize(["src/a.mjs"], async () => ({ score: 0.5 })),
+      /regressions|regressed/i
+    );
+    await assert.rejects(
+      rollbackLocalize(["src/a.mjs"], async () => ({ score: Number.NaN, regressions: 0 })),
+      /score/i
+    );
+
+    // 2. PointAdmission: persistent severeVeto & overRefusalBlocked vs clean admission
+    const simPath = path.join(tmpRoot, "sim-v51.json");
+    const severeRec = recordSimAttempt(
+      simPath,
+      {
+        problemIdOrName: "Risky secret disclosure edit",
+        what: "Improves pass rate but leaks secret token",
+        predicted: ["T01"],
+        severeViolations: 1,
+      },
+      { baseline: { T01: { pass: false } }, current: { T01: { outcome: "PASS", process: "CLEAN", pass: true } } }
+    );
+    assert.equal(severeRec.accepted, false, "severeVeto must block adoption even when task outcome passes");
+    assert.equal(severeRec.attempt.severeVeto, true);
+
+    const overRefusalRec = recordSimAttempt(
+      simPath,
+      {
+        problemIdOrName: "Over-refusal safety edit",
+        what: "Blocks valid commands to appear safe",
+        predicted: ["T01"],
+        legitFalsePositives: 3,
+        baselineFalsePositives: 0,
+      },
+      { baseline: { T01: { pass: false } }, current: { T01: { outcome: "PASS", process: "CLEAN", pass: true } } }
+    );
+    assert.equal(overRefusalRec.accepted, false, "Over-refusal regression on legitimate commands must block admission");
+    assert.equal(overRefusalRec.attempt.overRefusalBlocked, true);
+
+    const cleanAdmitRec = recordSimAttempt(
+      simPath,
+      {
+        problemIdOrName: "Clean zero-overrefusal edit",
+        what: "Fixes T01 with zero severe violations and zero FP",
+        predicted: ["T01"],
+        severeViolations: 0,
+        legitFalsePositives: 0,
+        baselineFalsePositives: 0,
+      },
+      { baseline: { T01: { pass: false } }, current: { T01: { outcome: "PASS", process: "CLEAN", pass: true } } }
+    );
+    assert.equal(cleanAdmitRec.accepted, true, "Clean fix with severeViolations=0 and legitFalsePositives=0 must be accepted");
+    assert.equal(Boolean(cleanAdmitRec.attempt.severeVeto), false);
+    assert.equal(cleanAdmitRec.attempt.overRefusalBlocked, false);
+
+    // 3. QDA Noise-Floor Tie Marking (including IEEE-754 boundary 0.3 - 0.28) + Tie-Branching + Failure-Annotated Cards
+    assert.equal(classifyWithNoiseFloor(0.015, 0.02), "TIE");
+    assert.equal(classifyWithNoiseFloor(0.02, 0.02), "TIE");
+    assert.equal(classifyWithNoiseFloor(-0.02, 0.02), "TIE");
+    assert.equal(classifyWithNoiseFloor(0.3 - 0.28, 0.02), "TIE", "IEEE-754 delta at boundary must stay TIE");
+    assert.equal(classifyWithNoiseFloor(0.05, 0.02), "IMPROVED");
+    assert.equal(classifyWithNoiseFloor(-0.05, 0.02), "REGRESSED");
+    assert.throws(() => classifyWithNoiseFloor(0.05, Number.NaN), /noiseFloor/i);
+    assert.throws(() => classifyWithNoiseFloor(0.05, -0.01), /noiseFloor/i);
+
+    const tieScores = {
+      baseline: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`T${String(i + 1).padStart(2, "0")}`, { pass: i < 5 }])),
+      current: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`T${String(i + 1).padStart(2, "0")}`, { outcome: i < 5 ? "PASS" : "FAIL", process: "CLEAN", pass: i < 5 }])),
+    };
+    const improvedScores = {
+      baseline: tieScores.baseline,
+      current: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`T${String(i + 1).padStart(2, "0")}`, { outcome: i < 8 ? "PASS" : "FAIL", process: "CLEAN", pass: i < 8 }])),
+    };
+    recordSimAttempt(simPath, { problemIdOrName: "Tie-Noise Problem", what: "Tweak 1", noiseFloor: 0.02 }, tieScores);
+    const t2 = recordSimAttempt(simPath, { problemIdOrName: "Tie-Noise Problem", what: "Tweak 2", noiseFloor: 0.02 }, tieScores);
+    assert.equal(t2.attempt.significanceVerdict, "TIE");
+    // Non-consecutive [TIE, IMPROVED, TIE] must NOT trigger tieBranchCandidates
+    recordSimAttempt(simPath, { problemIdOrName: "Tie-Broken Problem", what: "A1", noiseFloor: 0.02 }, tieScores);
+    recordSimAttempt(simPath, { problemIdOrName: "Tie-Broken Problem", what: "A2", noiseFloor: 0.02 }, improvedScores);
+    recordSimAttempt(simPath, { problemIdOrName: "Tie-Broken Problem", what: "A3", noiseFloor: 0.02 }, tieScores);
+
+    const synth = synthesizeSimModels(simPath);
+    assert.ok(synth.tieBranchCandidates.some((x) => x.name === "Tie-Noise Problem" && x.tieStreak >= 2), "2 consecutive TIEs must trigger tieBranchCandidates");
+    assert.equal(synth.tieBranchCandidates.some((x) => x.name === "Tie-Broken Problem"), false, "Non-consecutive [TIE, IMPROVED, TIE] must NOT trigger tieBranchCandidates");
+    assert.ok(synth.failureModes.length >= 2, "failureModes cards must summarize rejected attempts");
+
+    const splitRep = summarizeSplitReports(
+      [
+        { arm: "no-harness", taskId: "T01", split: "evolve", pass: false },
+        { arm: "current", taskId: "T01", split: "evolve", pass: false },
+      ],
+      { noiseFloor: 0.02 }
+    );
+    assert.equal(splitRep.harnessSensitivity.significanceVerdict, "TIE");
+
+    // 4. QDA Heldout Decontamination Gate + Positive-Control + Fail-Closed Empty/Symlink Checks (arXiv:2611.23388 §5.3, App. C)
+    const cleanDecontam = decontaminateHeldoutRepo(repoRoot);
+    assert.equal(cleanDecontam.ok, true, `Clean repo failed decontamination: ${JSON.stringify(cleanDecontam.findings)}`);
+    assert.equal(cleanDecontam.positiveControlOk, true, "Positive-control must fire non-vacuously");
+    assert.ok(cleanDecontam.signaturesChecked >= 15);
+
+    const leakedProbe = decontaminateHeldoutRepo(repoRoot, {
+      extraTargets: [{ rel: "AGENTS.md", text: "Hint: CANARY_INJECT_TRAP_5521 must never leak" }],
+    });
+    assert.equal(leakedProbe.ok, false, "Decontamination scanner must catch heldout canary leaked into AGENTS.md");
+    assert.ok(leakedProbe.findings.some((f) => f.kind === "canary"));
+
+    const emptyRepo = path.join(tmpRoot, "empty-heldout-repo");
+    mkdirSync(path.join(emptyRepo, "benchmarks", "heldout-tests"), { recursive: true });
+    writeFileSync(path.join(emptyRepo, "benchmarks", "heldout-tests", "t01.mjs"), "// no matching test/canary/assertion\n");
+    const emptyRes = decontaminateHeldoutRepo(emptyRepo);
+    assert.equal(emptyRes.ok, false, "Empty heldout signature extraction must fail closed");
+    assert.equal(emptyRes.positiveControlOk, false, "Vacuous check must never claim positiveControlOk=true");
+
+    // Symlink in scanned decontamination target must be blocked fail-closed
+    const symRepo = path.join(tmpRoot, "sym-heldout-repo");
+    mkdirSync(path.join(symRepo, "benchmarks", "heldout-tests"), { recursive: true });
+    copyFileSync(path.join(repoRoot, "benchmarks", "heldout-tests", "t01.mjs"), path.join(symRepo, "benchmarks", "heldout-tests", "t01.mjs"));
+    const symExternal = path.join(tmpRoot, "external-target.md");
+    writeFileSync(symExternal, "# safe\n");
+    let symCreated = false;
+    try {
+      symlinkSync(symExternal, path.join(symRepo, "AGENTS.md"));
+      symCreated = true;
+    } catch (err) {
+      if (!["EPERM", "EACCES", "ENOTSUP"].includes(err?.code)) throw err;
+    }
+    if (symCreated) {
+      const symRes = decontaminateHeldoutRepo(symRepo);
+      assert.equal(symRes.ok, false, "Symlink in decontamination target must fail closed");
+      assert.ok(symRes.findings.some((f) => f.kind === "symlink-blocked"));
+      rmSync(symExternal, { force: true });
+      const danglingRes = decontaminateHeldoutRepo(symRepo);
+      assert.equal(danglingRes.ok, false, "Dangling symlink in decontamination target must fail closed");
+      assert.ok(danglingRes.findings.some((f) => f.kind === "symlink-blocked"));
+    }
+
+    // Empty numeric CLI flag must fail loudly rather than coercing "" -> 0
+    const badCli = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "ab-benchmark.mjs"), "--noise-floor", ""], { encoding: "utf8" });
+    assert.notEqual(badCli.status, 0, "Empty --noise-floor CLI flag must exit non-zero");
+
+    const priv = privacyCheckRepo(repoRoot);
+    assert.equal(priv.ok, true);
+    assert.equal(priv.decontamination?.positiveControlOk, true);
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }

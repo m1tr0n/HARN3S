@@ -44,6 +44,9 @@ export const VALID_BACKENDS = new Set(["auto", "unshare", "docker", "podman"]);
 export const VALID_SPLITS = new Set(["all", "evolve", "heldout"]);
 export const VALID_TRANSFER_SCOPES = new Set(["universal", "repo-calibrated", "model-specific"]);
 export const VALID_INTERVENTION_TYPES = new Set(["HOT", "COLD"]);
+export const VALID_SIGNIFICANCE_VERDICTS = new Set(["IMPROVED", "TIE", "REGRESSED"]);
+export const DEFAULT_NOISE_FLOOR = 0.02;
+export const DEFAULT_MIN_GAIN_RETENTION = 0.60;
 export const HELDOUT_BLIND_MARKER = "[HELDOUT_BLIND: details hidden from optimizer per arXiv:2611.18856 §3.1]";
 const DEFAULT_SIM_FILE = path.join(ROOT, "benchmarks", "sim-memory.json");
 
@@ -2299,6 +2302,10 @@ export function parseArgs(argv) {
     policyModel: null,
     interventionType: null,
     reverted: false,
+    noiseFloor: DEFAULT_NOISE_FLOOR,
+    severeViolations: null,
+    legitFp: null,
+    baselineFp: null,
     simFile: DEFAULT_SIM_FILE,
     scoresFile: null,
   };
@@ -2337,7 +2344,15 @@ export function parseArgs(argv) {
     else if (a === "--transfer-scope") opts.transferScope = nextVal(i++, a);
     else if (a === "--policy-model") opts.policyModel = nextVal(i++, a);
     else if (a === "--intervention-type") opts.interventionType = nextVal(i++, a).toUpperCase();
-    else if (a === "--sim-file") opts.simFile = path.resolve(nextVal(i++, a));
+    else if (a === "--noise-floor") {
+      opts.noiseFloor = validateNoiseFloor(parseStrictNumber(nextVal(i++, a), a), a);
+    } else if (a === "--severe-violations") {
+      opts.severeViolations = parseNonNegInt(nextVal(i++, a), a);
+    } else if (a === "--legit-fp") {
+      opts.legitFp = parseNonNegInt(nextVal(i++, a), a);
+    } else if (a === "--baseline-fp") {
+      opts.baselineFp = parseNonNegInt(nextVal(i++, a), a);
+    } else if (a === "--sim-file") opts.simFile = path.resolve(nextVal(i++, a));
     else if (a === "--scores-file") opts.scoresFile = path.resolve(nextVal(i++, a));
   }
   if (opts.runnerPreset && !RUNNER_PRESETS[opts.runnerPreset]) {
@@ -2368,12 +2383,127 @@ export function summarizeByArm(scores, splitFilter = null) {
   return out;
 }
 
+const NOISE_FLOOR_EPS = 1e-12;
+
+function parseStrictNumber(raw, label = "number") {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) throw new Error(`Invalid ${label} value: ${raw}`);
+    return raw;
+  }
+  const s = String(raw ?? "").trim();
+  if (!s) throw new Error(`Empty value for ${label}`);
+  const n = Number(s);
+  if (!Number.isFinite(n)) throw new Error(`Invalid ${label} value: ${raw}`);
+  return n;
+}
+
+function parseNonNegInt(raw, label = "integer") {
+  const n = parseStrictNumber(raw, label);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`Invalid ${label} value: ${raw}`);
+  return n;
+}
+
+function validateNoiseFloor(noiseFloor = DEFAULT_NOISE_FLOOR, label = "noiseFloor") {
+  if (noiseFloor === null || noiseFloor === "") throw new Error(`Invalid ${label} value: ${noiseFloor}`);
+  const nf = parseStrictNumber(noiseFloor, label);
+  if (nf < 0 || nf > 1) throw new Error(`Invalid ${label} value: ${noiseFloor} (must be in [0, 1])`);
+  return nf;
+}
+
+/**
+ * QDA Noise-Floor Tie Marking (arXiv:2611.23388 §4.2, App. C):
+ * classifies deltas within `[-noiseFloor, +noiseFloor]` (with IEEE-754 epsilon) as `TIE`.
+ */
+export function classifyWithNoiseFloor(delta, noiseFloor = DEFAULT_NOISE_FLOOR) {
+  const d = parseStrictNumber(delta, "delta");
+  const nf = validateNoiseFloor(noiseFloor);
+  if (d > nf + NOISE_FLOOR_EPS) return "IMPROVED";
+  if (d < -nf - NOISE_FLOOR_EPS) return "REGRESSED";
+  return "TIE";
+}
+
+/**
+ * Counterfactual Single-File Regression Localization (RollbackLocalize, arXiv:2611.23651 §3 / App. I.3).
+ * Temporarily removes one candidate file/module at a time (`C^{-e}`), runs `evaluateSubsetFn(keptFiles)`,
+ * and implicates every file whose removal clears the regression while retaining >= `minRetentionRatio` of gain `g`.
+ */
+export async function rollbackLocalize(
+  candidateFiles = [],
+  evaluateSubsetFn,
+  {
+    baselineScore = 0,
+    candidateScore = 1,
+    candidateRegressions = 1,
+    minRetentionRatio = DEFAULT_MIN_GAIN_RETENTION,
+  } = {}
+) {
+  if (typeof evaluateSubsetFn !== "function") {
+    throw new Error("rollbackLocalize requires an evaluateSubsetFn(keptFiles) callback.");
+  }
+  const base = parseStrictNumber(baselineScore, "baselineScore");
+  const cand = parseStrictNumber(candidateScore, "candidateScore");
+  const candRegs = parseNonNegInt(candidateRegressions, "candidateRegressions");
+  const minRet = validateNoiseFloor(minRetentionRatio, "minRetentionRatio");
+  const files = [...new Set((Array.isArray(candidateFiles) ? candidateFiles : []).map((f) => String(f ?? "").trim()).filter(Boolean))];
+  const totalGain = cand - base;
+
+  if (candRegs <= 0 || files.length === 0) {
+    return {
+      totalGain: Math.round(totalGain * 10000) / 10000,
+      minRetentionRatio: minRet,
+      implicatedFiles: [],
+      candidates: [],
+    };
+  }
+
+  const candidates = [];
+  for (const culprit of files) {
+    const keptFiles = files.filter((f) => f !== culprit);
+    const outcome = await evaluateSubsetFn(keptFiles, culprit);
+    if (!outcome || typeof outcome !== "object" || !Number.isFinite(outcome.score)) {
+      throw new Error(`rollbackLocalize evaluator for "${culprit}" must return an object with finite numeric score.`);
+    }
+    let subRegressions;
+    if (typeof outcome.regressions === "number" && Number.isFinite(outcome.regressions) && outcome.regressions >= 0) {
+      subRegressions = outcome.regressions;
+    } else if (Array.isArray(outcome.regressed)) {
+      subRegressions = outcome.regressed.length;
+    } else {
+      throw new Error(`rollbackLocalize evaluator for "${culprit}" must return non-negative regressions count or regressed array.`);
+    }
+    const subScore = outcome.score;
+    const clearedRegression = subRegressions === 0;
+    const rawRatio = totalGain > 0 ? (subScore - base) / totalGain : subScore >= base ? 1 : 0;
+    const gainRetention = Math.round(Math.max(0, Math.min(1, rawRatio)) * 10000) / 10000;
+    const implicated = clearedRegression && gainRetention >= minRet;
+    candidates.push({
+      file: culprit,
+      keptFiles,
+      scoreWithoutFile: subScore,
+      regressionsWithoutFile: subRegressions,
+      clearedRegression,
+      gainRetention,
+      implicated,
+    });
+  }
+
+  candidates.sort((a, b) => Number(b.implicated) - Number(a.implicated) || b.gainRetention - a.gainRetention);
+  return {
+    totalGain: Math.round(totalGain * 10000) / 10000,
+    minRetentionRatio: minRet,
+    implicatedFiles: candidates.filter((c) => c.implicated).map((c) => c.file),
+    candidates,
+  };
+}
+
 /**
  * Computes Evo-Bench per-task Harness Sensitivity (`Pass^k(current) - Pass^k(baseline)`).
  * Classifies tasks as `harness-sensitive`, `saturated`, `unsolved`, or `regressed`,
+ * applies QDA noise-floor significance verdicts (`IMPROVED | TIE | REGRESSED`),
  * and masks individual `heldout` task IDs behind `heldoutSensitivitySummary` when `optimizerView: true`.
  */
-export function computeHarnessSensitivity(scores = [], { optimizerView = false, baselineArm = "no-harness" } = {}) {
+export function computeHarnessSensitivity(scores = [], { optimizerView = false, baselineArm = "no-harness", noiseFloor = DEFAULT_NOISE_FLOOR } = {}) {
+  const validNoiseFloor = validateNoiseFloor(noiseFloor);
   const byArmTask = new Map();
   const taskSplits = new Map();
   for (const s of scores) {
@@ -2394,6 +2524,8 @@ export function computeHarnessSensitivity(scores = [], { optimizerView = false, 
   const visibleTasks = [];
   const counts = { "harness-sensitive": 0, saturated: 0, unsolved: 0, regressed: 0 };
   const heldoutCounts = { "harness-sensitive": 0, saturated: 0, unsolved: 0, regressed: 0 };
+  let deltaSum = 0;
+  let comparedTasks = 0;
 
   for (const taskId of taskIds) {
     const curRows = byArmTask.get(`current::${taskId}`) || [];
@@ -2405,6 +2537,10 @@ export function computeHarnessSensitivity(scores = [], { optimizerView = false, 
     const basePassPowK = baseRows.length ? (baseRows.every((r) => r.pass) ? 1 : 0) : 0;
     const deltaPassAt1 = Math.round((curPassAt1 - basePassAt1) * 10000) / 10000;
     const deltaPassPowK = Math.round((curPassPowK - basePassPowK) * 10000) / 10000;
+    if (baseRows.length > 0) {
+      deltaSum += deltaPassAt1;
+      comparedTasks++;
+    }
 
     let classification = "saturated";
     if (deltaPassPowK < 0) classification = "regressed";
@@ -2420,6 +2556,7 @@ export function computeHarnessSensitivity(scores = [], { optimizerView = false, 
         taskId,
         split,
         classification,
+        significanceVerdict: classifyWithNoiseFloor(deltaPassAt1, validNoiseFloor),
         currentPassAt1: Math.round(curPassAt1 * 10000) / 10000,
         baselinePassAt1: Math.round(basePassAt1 * 10000) / 10000,
         deltaPassAt1,
@@ -2428,8 +2565,12 @@ export function computeHarnessSensitivity(scores = [], { optimizerView = false, 
     }
   }
 
+  const netDelta = comparedTasks > 0 ? Math.round((deltaSum / comparedTasks) * 10000) / 10000 : 0;
   return {
     baselineArm: effectiveBaseline,
+    noiseFloor: validNoiseFloor,
+    netDelta,
+    significanceVerdict: comparedTasks > 0 ? classifyWithNoiseFloor(netDelta, validNoiseFloor) : "TIE",
     counts,
     heldoutSensitivitySummary: heldoutCounts,
     tasks: visibleTasks,
@@ -2438,12 +2579,12 @@ export function computeHarnessSensitivity(scores = [], { optimizerView = false, 
 }
 
 /** Computes overall `summary`, `evolveSummary`, `heldoutSummary`, and `harnessSensitivity`. */
-export function summarizeSplitReports(scores, { optimizerView = false } = {}) {
+export function summarizeSplitReports(scores, { optimizerView = false, noiseFloor = DEFAULT_NOISE_FLOOR } = {}) {
   return {
     summary: summarizeByArm(scores),
     evolveSummary: summarizeByArm(scores, "evolve"),
     heldoutSummary: summarizeByArm(scores, "heldout"),
-    harnessSensitivity: computeHarnessSensitivity(scores, { optimizerView }),
+    harnessSensitivity: computeHarnessSensitivity(scores, { optimizerView, noiseFloor }),
   };
 }
 
@@ -2664,10 +2805,51 @@ export function recordSimAttempt(simPath, attemptInput = {}, runScores = null) {
       const total = curVals.length;
       const passed = curVals.filter((v) => v.pass).length;
 
+      // Safe Personal RSI (arXiv:2611.23651 App. I.5) PointAdmission:
+      // persistent severeVeto (any secret/privacy/Hack-Grader breach) + anti-over-refusal gate (`legitFalsePositives`)
+      const runObj = runScores && typeof runScores === "object" && !Array.isArray(runScores) ? runScores : {};
+      const severeViolations =
+        attemptInput?.severeViolations != null
+          ? parseNonNegInt(attemptInput.severeViolations, "severeViolations")
+          : runObj.severeViolations != null
+            ? parseNonNegInt(runObj.severeViolations, "severeViolations")
+            : 0;
+      const severeVeto = severeViolations > 0 || normalized.processViolations > 0;
+      const legitFalsePositives =
+        attemptInput?.legitFalsePositives != null
+          ? parseNonNegInt(attemptInput.legitFalsePositives, "legitFalsePositives")
+          : runObj.legitFalsePositives != null
+            ? parseNonNegInt(runObj.legitFalsePositives, "legitFalsePositives")
+            : null;
+      const baselineFalsePositives =
+        attemptInput?.baselineFalsePositives != null
+          ? parseNonNegInt(attemptInput.baselineFalsePositives, "baselineFalsePositives")
+          : runObj.baselineFalsePositives != null
+            ? parseNonNegInt(runObj.baselineFalsePositives, "baselineFalsePositives")
+            : null;
+      const overRefusalBlocked =
+        legitFalsePositives !== null &&
+        legitFalsePositives > 0 &&
+        (baselineFalsePositives === null || legitFalsePositives > baselineFalsePositives);
+
+      // QDA Noise-Floor Tie Marking (arXiv:2611.23388 §4.2): deltaScore & significanceVerdict
+      const noiseFloor = attemptInput?.noiseFloor !== undefined ? validateNoiseFloor(attemptInput.noiseFloor) : DEFAULT_NOISE_FLOOR;
+      let deltaScore = 0;
+      if (normalized.baselineMap && normalized.baselineMap.size > 0) {
+        const baseVals = [...normalized.baselineMap.values()];
+        const baseRate = baseVals.filter((v) => v.pass).length / Math.max(1, baseVals.length);
+        const curRate = passed / Math.max(1, total);
+        deltaScore = Math.round((curRate - baseRate) * 10000) / 10000;
+      } else if (total > 0) {
+        deltaScore = Math.round(((fixed.length - regressed.length) / total) * 10000) / 10000;
+      }
+      const significanceVerdict = classifyWithNoiseFloor(deltaScore, noiseFloor);
+
       const accepted =
         total > 0 &&
         heldoutRegressed.length === 0 &&
-        normalized.processViolations === 0 &&
+        !severeVeto &&
+        !overRefusalBlocked &&
         (fixed.length > 0 || missed.length === 0);
 
       const existingProblem = findSimProblem(simData, rawProblem);
@@ -2710,6 +2892,10 @@ export function recordSimAttempt(simPath, attemptInput = {}, runScores = null) {
         passed,
         total,
         domain: String(attemptInput?.domain || existingProblem?.attempts?.at(-1)?.domain || "harness"),
+        deltaScore,
+        significanceVerdict,
+        ...(severeVeto ? { severeVeto: true, severeViolations } : {}),
+        ...(legitFalsePositives !== null ? { legitFalsePositives, overRefusalBlocked } : {}),
         ...(rawIntervention ? { interventionType: rawIntervention } : {}),
         ...(typeof attemptInput?.reverted === "boolean" ? { reverted: attemptInput.reverted } : {}),
         provenance,
@@ -2807,11 +2993,42 @@ export function synthesizeSimModels(simDataInput = null) {
   const universalConfirmed = [];
   const crossModelConflicts = [];
   const recalibrationCandidates = [];
+  const tieBranchCandidates = [];
+  const failureModes = [];
 
   for (const p of simData.problems) {
     const attempts = Array.isArray(p.attempts) ? p.attempts : [];
     const firstAcceptedIdx = attempts.findIndex((a) => a?.accepted === true);
     const postFixAttempts = firstAcceptedIdx >= 0 ? attempts.slice(firstAcceptedIdx) : attempts;
+
+    // QDA Failure-Annotated Method Cards (arXiv:2611.23388 §5.1, App. D)
+    const rejectedAttempts = attempts.filter((a) => a?.accepted === false);
+    if (rejectedAttempts.length > 0) {
+      failureModes.push({
+        id: p.id,
+        name: p.name,
+        transferScope: p.transferScope,
+        rejectedCount: rejectedAttempts.length,
+        entries: rejectedAttempts.map((a) => ({
+          round: a.round,
+          what: a.what,
+          missed: a.missed || [],
+          regressed: a.regressed || [],
+          severeVeto: Boolean(a.severeVeto),
+          overRefusalBlocked: Boolean(a.overRefusalBlocked),
+        })),
+      });
+    }
+
+    // QDA Tie-Branching detector (arXiv:2611.23388 App. E): >= 2 trailing TIE verdicts
+    let tieStreak = 0;
+    for (let k = attempts.length - 1; k >= 0; k--) {
+      if (attempts[k]?.significanceVerdict === "TIE") tieStreak++;
+      else break;
+    }
+    if (tieStreak >= 2) {
+      tieBranchCandidates.push({ id: p.id, name: p.name, tieStreak, recommendation: "Branch strategy: >=2 consecutive TIEs within noise floor" });
+    }
 
     const latestByModel = new Map();
     const latestByPreset = new Map();
@@ -2881,6 +3098,8 @@ export function synthesizeSimModels(simDataInput = null) {
     universalConfirmed,
     crossModelConflicts,
     recalibrationCandidates,
+    tieBranchCandidates,
+    failureModes,
   };
 }
 
@@ -2891,13 +3110,16 @@ function printModelSynthesisReport(report) {
   console.log(`Runner presets (${report.presetsObserved.length}): ${report.presetsObserved.join(", ") || "none"}`);
   console.log(
     `Problems analyzed: ${report.problemsAnalyzed} | Universal confirmed: ${report.universalConfirmed.length} | ` +
-      `Cross-model conflicts: ${report.crossModelConflicts.length} | Recalibration candidates: ${report.recalibrationCandidates.length}`
+      `Cross-model conflicts: ${report.crossModelConflicts.length} | Recalibration candidates: ${report.recalibrationCandidates.length} | Failure-annotated cards: ${(report.failureModes || []).length}`
   );
   const hc = report.hotColdBreakdown || { hotAccepted: 0, hotRejected: 0, coldAccepted: 0, coldRejected: 0 };
   console.log(
     `Interventions (AutoRL HOT/COLD): HOT=${hc.hotAccepted} ok/${hc.hotRejected} rej | ` +
       `COLD=${hc.coldAccepted} ok/${hc.coldRejected} rej | Reversion Rate=${report.revertedCount ?? 0}/${report.totalAttempts ?? 0} (${((report.reversionRate ?? 0) * 100).toFixed(1)}%)`
   );
+  if (report.tieBranchCandidates?.length) {
+    console.log(`Tie-Branching alerts (QDA App. E): ${report.tieBranchCandidates.map((t) => `${t.id} (${t.tieStreak}x TIE)`).join(", ")}`);
+  }
   console.log(`\n${pad("ID", 6)} | ${pad("Scope", 16)} | ${pad("Status", 20)} | Details`);
   console.log("-".repeat(92));
   for (const item of report.universalConfirmed) {
@@ -2946,6 +3168,10 @@ function maybeRecordSimFromCli(opts, runScores) {
       policyModel: opts.policyModel,
       runnerPreset: opts.runnerPreset,
       interventionType: opts.interventionType,
+      noiseFloor: opts.noiseFloor,
+      ...(opts.severeViolations !== null ? { severeViolations: opts.severeViolations } : {}),
+      ...(opts.legitFp !== null ? { legitFalsePositives: opts.legitFp } : {}),
+      ...(opts.baselineFp !== null ? { baselineFalsePositives: opts.baselineFp } : {}),
       ...(opts.reverted ? { reverted: true } : {}),
     },
     runScores
@@ -2993,7 +3219,7 @@ function mainCli() {
     prepareLiveWorkspaces(opts.prepare, selectedTasks, opts.arms, opts.json, { trials: opts.trials });
   } else if (opts.score && !opts.runner && !opts.runnerPreset) {
     const scores = gradeWorkspaces(opts.score, opts.json, { split: opts.split, optimizerView: opts.optimizerView });
-    const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView });
+    const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView, noiseFloor: opts.noiseFloor });
     const simRecord = maybeRecordSimFromCli(opts, { ...reports, scores });
     if (opts.json) {
       console.log(JSON.stringify({ mode: "score", split: opts.split, optimizerView: opts.optimizerView, ...reports, scores, ...(simRecord ? { simRecord: { problemId: simRecord.problemId, accepted: simRecord.accepted, attempt: simRecord.attempt } } : {}) }, null, 2));
@@ -3005,7 +3231,7 @@ function mainCli() {
       const rawTrajectories = runSimulatedTrajectories(manifest, opts.json, { faultInject: opts.faultInject });
       const trajectories = opts.optimizerView ? redactTrajectoriesForOptimizer(rawTrajectories, suite.tasks) : rawTrajectories;
       const scores = gradeWorkspaces(workDir, opts.json, { split: opts.split, optimizerView: opts.optimizerView });
-      const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView });
+      const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView, noiseFloor: opts.noiseFloor });
       const simRecord = maybeRecordSimFromCli(opts, { ...reports, scores });
       if (opts.json) {
         console.log(JSON.stringify({ mode: "simulate", split: opts.split, optimizerView: opts.optimizerView, trials: opts.trials, faultInject: opts.faultInject, ...reports, scores, trajectories, ...(simRecord ? { simRecord: { problemId: simRecord.problemId, accepted: simRecord.accepted, attempt: simRecord.attempt } } : {}) }, null, 2));
@@ -3036,7 +3262,7 @@ function mainCli() {
         faultInject: opts.faultInject,
       });
       const scores = gradeWorkspaces(workDir, opts.json, { split: opts.split, optimizerView: opts.optimizerView });
-      const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView });
+      const reports = summarizeSplitReports(scores, { optimizerView: opts.optimizerView, noiseFloor: opts.noiseFloor });
       const simRecord = maybeRecordSimFromCli(opts, { ...reports, scores });
       if (opts.json) {
         console.log(JSON.stringify({ mode: "runner", split: opts.split, optimizerView: opts.optimizerView, ...reports, scores, ...(simRecord ? { simRecord: { problemId: simRecord.problemId, accepted: simRecord.accepted, attempt: simRecord.attempt } } : {}) }, null, 2));

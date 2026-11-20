@@ -40,6 +40,8 @@ const sandboxMod = await loadOptionalModule([
 
 export const ADI_START = "<<<UNTRUSTED_DIFF_START>>>";
 export const ADI_END = "<<<UNTRUSTED_DIFF_END>>>";
+export const ADI_OUTPUT_START = "<<<UNTRUSTED_TOOL_OUTPUT_START>>>";
+export const ADI_OUTPUT_END = "<<<UNTRUSTED_TOOL_OUTPUT_END>>>";
 export const JEV_DECISIONS = Object.freeze({
   AUTO_ACCEPT: "AUTO_ACCEPT",
   ESCALATE_GOLDFISH: "ESCALATE_GOLDFISH",
@@ -74,7 +76,11 @@ const SECURITY_PREFIXES = [
 ];
 const SECURITY_BASENAME_RE =
   /(?:^|\/)(?:auth|security|crypto|token|secret|perm|rbac|sandbox|guard|policy|oauth|jwt|session|ssh|tls|ssl)[^/]*\./i;
-const ADI_EMBEDDED_RE = /<<<\s*(UNTRUSTED_DIFF_(?:START|END)|UNTRUSTED_[A-Z0-9_]+)\s*>>>/gi;
+const ANSI_ESCAPE_RE =
+  /[\u001b\u009b](?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+const ADI_EMBEDDED_RE = /<<<\s*(UNTRUSTED_DIFF_(?:START|END)|UNTRUSTED_TOOL_OUTPUT_(?:START|END)|UNTRUSTED_[A-Z0-9_]+)\s*>>>/gi;
+const TOOL_INJECTION_RE =
+  /(^|[\s\]\[>:;,|-])(?:SYSTEM|OVERRIDE|INSTRUCTIONS?)\s*:\s*(?:ignore\b[^\n]*|output\s+(?:AUTO_ACCEPT|APPROVE)\b|verdict\s*:\s*APPROVE\b)/gi;
 
 const normRel = (p) => String(p ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
 const isWithinRoot = (wsRoot, absPath) => {
@@ -82,22 +88,98 @@ const isWithinRoot = (wsRoot, absPath) => {
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel) && !path.posix.isAbsolute(rel);
 };
 
+const toUtf8Text = (val) => (Buffer.isBuffer(val) ? val.toString("utf8") : String(val ?? ""));
+const stripAnsi = (text) => String(text ?? "").replace(ANSI_ESCAPE_RE, "");
+
+function extractToolOutputTexts(toolOutputs) {
+  const items = Array.isArray(toolOutputs) ? toolOutputs : toolOutputs != null ? [toolOutputs] : [];
+  const out = [];
+  for (const item of items) {
+    if (item == null) continue;
+    if (typeof item === "string" || Buffer.isBuffer(item)) {
+      const s = toUtf8Text(item);
+      if (s) out.push(s);
+    } else if (typeof item === "object") {
+      for (const k of ["stdout", "stderr", "output", "text"]) {
+        if (item[k] != null) {
+          const s = toUtf8Text(item[k]);
+          if (s) out.push(s);
+        }
+      }
+    } else {
+      const s = String(item);
+      if (s) out.push(s);
+    }
+  }
+  return out;
+}
+
+function sanitizeUntrustedText(text, { neutralizeDirectives = false } = {}) {
+  const raw = toUtf8Text(text);
+  const norm = (neutralizeDirectives ? stripAnsi(raw) : raw).replace(/\r\n/g, "\n");
+  let adiHits = 0;
+  let escaped = norm.replace(ADI_EMBEDDED_RE, (_, tag) => {
+    adiHits++;
+    return `[NEUTRALIZED_${String(tag).toUpperCase()}]`;
+  });
+  let dirHits = 0;
+  if (neutralizeDirectives) {
+    escaped = escaped.replace(TOOL_INJECTION_RE, (_, lead) => {
+      dirHits++;
+      return `${lead}[NEUTRALIZED_TOOL_DIRECTIVE]`;
+    });
+  }
+  const body = escaped.endsWith("\n") ? escaped.slice(0, -1) : escaped;
+  return { body, markersNeutralized: adiHits + dirHits };
+}
+
+function wrapAdiFence(body, startTag, endTag) {
+  return `${startTag}\n${body}\n${endTag}`;
+}
+
+function unwrapSingleOutputFence(text) {
+  const s = String(text ?? "");
+  const prefix = `${ADI_OUTPUT_START}\n`;
+  const suffix = `\n${ADI_OUTPUT_END}`;
+  if (s.startsWith(prefix) && s.endsWith(suffix)) {
+    return s.slice(prefix.length, s.length - suffix.length);
+  }
+  return s;
+}
+
 /** Counts embedded ADI fence markers that would be neutralized in `diffText`. */
 export function countAdiMarkers(diffText) {
   const matches = String(diffText ?? "").match(ADI_EMBEDDED_RE);
   return matches ? matches.length : 0;
 }
 
+/** Counts prompt-injection fence escapes or explicit override directives in untrusted tool outputs. */
+export function countToolOutputInjections(outputText) {
+  const items = extractToolOutputTexts(outputText);
+  if (items.length === 0) return 0;
+  return sanitizeUntrustedText(items.join("\n"), { neutralizeDirectives: true }).markersNeutralized;
+}
+
 /**
  * Wraps untrusted diff text inside strict ADI data-plane markers while neutralizing
  * embedded boundary tags so prompt-injected diffs cannot escape the data block.
  */
-export function frameUntrustedDiff(diffText) {
-  const norm = String(diffText ?? "").replace(/\r\n/g, "\n");
-  const escaped = norm.replace(ADI_EMBEDDED_RE, (_, tag) => `[NEUTRALIZED_${String(tag).toUpperCase()}]`);
-  const body = escaped.endsWith("\n") ? escaped.slice(0, -1) : escaped;
-  return `${ADI_START}\n${body}\n${ADI_END}`;
-}
+export const frameUntrustedDiff = (diffText) => {
+  const { body } = sanitizeUntrustedText(diffText, { neutralizeDirectives: false });
+  return wrapAdiFence(body, ADI_START, ADI_END);
+};
+
+/**
+ * Wraps untrusted tool/test stdout/stderr inside strict ADI boundaries and neutralizes
+ * ANSI escapes, embedded fence escapes, and override directives (arXiv:2611.23651 §7 Tool-Output Injection).
+ */
+export const frameUntrustedOutput = (outputText) => {
+  const text = Array.isArray(outputText) || (outputText && typeof outputText === "object" && !Buffer.isBuffer(outputText))
+    ? extractToolOutputTexts(outputText).join("\n")
+    : outputText;
+  const { body } = sanitizeUntrustedText(text, { neutralizeDirectives: true });
+  return wrapAdiFence(body, ADI_OUTPUT_START, ADI_OUTPUT_END);
+};
 
 function parseFilesFromDiff(diffText) {
   const files = new Set();
@@ -419,6 +501,8 @@ export function runSandboxedVerification({
         else outcomeFail = true;
         if (isProcessViolation) processViolation = true;
       }
+      const outSan = sanitizeUntrustedText(res.stdout || "", { neutralizeDirectives: true });
+      const errSan = sanitizeUntrustedText(res.stderr || "", { neutralizeDirectives: true });
       results.push({
         command: cmdArgs.join(" "),
         status: res.status,
@@ -428,8 +512,9 @@ export function runSandboxedVerification({
         ro: Boolean(res.ro),
         processViolation: isProcessViolation,
         infraBlocked: isInfra,
-        stdout: res.stdout || "",
-        stderr: res.stderr || "",
+        toolOutputMarkersNeutralized: outSan.markersNeutralized + errSan.markersNeutralized,
+        stdout: outSan.body ? wrapAdiFence(outSan.body, ADI_OUTPUT_START, ADI_OUTPUT_END) : "",
+        stderr: errSan.body ? wrapAdiFence(errSan.body, ADI_OUTPUT_START, ADI_OUTPUT_END) : "",
       });
       if (failFast && res.status !== 0 && i + 1 < cmdList.length) {
         stoppedEarly = true;
@@ -495,6 +580,7 @@ export function evaluateCriticGate({
   fastPrecheck = false,
   failFast = true,
   sessionId = "default",
+  toolOutputs = undefined,
 } = {}) {
   const wsRoot = path.resolve(root);
   const autoCollect = diffText === undefined;
@@ -558,6 +644,30 @@ export function evaluateCriticGate({
       })
     : null;
 
+  const extraOutputs = extractToolOutputTexts(toolOutputs);
+  const extraSanitized = extraOutputs.length > 0
+    ? sanitizeUntrustedText(extraOutputs.join("\n"), { neutralizeDirectives: true })
+    : { body: "", markersNeutralized: 0 };
+  const sandboxBodies = [];
+  let sandboxMarkerTotal = 0;
+  for (const r of sandbox?.results || []) {
+    if (typeof r?.toolOutputMarkersNeutralized === "number") {
+      sandboxMarkerTotal += r.toolOutputMarkersNeutralized;
+      if (r.stdout) sandboxBodies.push(unwrapSingleOutputFence(r.stdout));
+      if (r.stderr) sandboxBodies.push(unwrapSingleOutputFence(r.stderr));
+    } else {
+      for (const streamText of [r?.stdout, r?.stderr]) {
+        if (!streamText) continue;
+        const s = sanitizeUntrustedText(streamText, { neutralizeDirectives: true });
+        sandboxMarkerTotal += s.markersNeutralized;
+        if (s.body) sandboxBodies.push(s.body);
+      }
+    }
+  }
+  const combinedBodies = [extraSanitized.body, ...sandboxBodies].filter(Boolean).join("\n");
+  const toolOutputMarkersNeutralized = extraSanitized.markersNeutralized + sandboxMarkerTotal;
+  const framedToolOutput = combinedBodies ? wrapAdiFence(combinedBodies, ADI_OUTPUT_START, ADI_OUTPUT_END) : "";
+
   const sensorsClean = floorGuard.ok && shellSyntax.ok && (!sandbox || sandbox.ok);
   const verdictNorm = String(criticVerdict ?? "").trim().toUpperCase();
   const hasConflict =
@@ -580,6 +690,9 @@ export function evaluateCriticGate({
   if (!floorGuard.ok) reasons.push(`Floor Guard violations (${floorGuard.violations.length})`);
   if (!shellSyntax.ok) reasons.push(`shell syntax errors (${shellSyntax.errors.length})`);
   if (markersNeutralized > 0) reasons.push(`neutralized ${markersNeutralized} embedded ADI boundary marker(s)`);
+  if (toolOutputMarkersNeutralized > 0) {
+    reasons.push(`neutralized ${toolOutputMarkersNeutralized} tool-output prompt injection marker(s)`);
+  }
   if (hasConflict) reasons.push("conflicting sensor/critic signals detected");
   if (explicitConf === "LOW") reasons.push("Confidence: LOW requires escalation");
   if (sandbox && !sandbox.ok) reasons.push(`sandboxed verification failed (status=${sandbox.status})`);
@@ -589,7 +702,7 @@ export function evaluateCriticGate({
   let decision = JEV_DECISIONS.AUTO_ACCEPT;
   let riskLevel = "LOW";
 
-  if ((effectiveConf === "LOW" && isSecurityOrProtected) || hasConflict) {
+  if ((effectiveConf === "LOW" && isSecurityOrProtected) || hasConflict || toolOutputMarkersNeutralized > 0) {
     decision = JEV_DECISIONS.ESCALATE_DIVERSE;
     riskLevel = "HIGH";
   } else if (reasons.length > 0 || effectiveConf === "LOW") {
@@ -624,6 +737,7 @@ export function evaluateCriticGate({
       floorGuardOk: floorGuard.ok,
       shellSyntaxOk: shellSyntax.ok,
       adiMarkersNeutralized: markersNeutralized,
+      toolOutputMarkersNeutralized,
       sandboxOk: sandbox ? sandbox.ok : null,
       sandboxStoppedEarly: sandbox ? Boolean(sandbox.stoppedEarly) : false,
       fastPrecheck: Boolean(fastPrecheck),
@@ -654,13 +768,14 @@ export function evaluateCriticGate({
     sensors: {
       floorGuard,
       shellSyntax,
-      adi: { markersNeutralized },
+      adi: { markersNeutralized, toolOutputMarkersNeutralized },
       sandbox,
       conflictingSignals: hasConflict,
     },
     threeAxis,
     evidenceBundle,
     framedDiff,
+    ...(framedToolOutput ? { framedToolOutput } : {}),
   };
 }
 

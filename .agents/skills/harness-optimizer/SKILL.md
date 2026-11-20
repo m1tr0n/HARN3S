@@ -24,7 +24,8 @@ Review the four `self-search` sections plus the blind benchmark:
 1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify always-on rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 1,100` tokens total, and `docs/DECISIONS.md`, `docs/SESSION.md` (`<= 4,000` chars), and every rule file stay under 24,000 bytes.
 2. **Progressive Disclosure Audit:** Verify orchestrator skills carry `disable-model-invocation: true` and `agents/openai.yaml`.
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
-4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. Keep `heldout` item details redacted (`HELDOUT_BLIND`, `--optimizer-view` per `arXiv:2611.18856` §3.1) to prevent overfitting.
+4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `failureModes` (Failure-Annotated Method Cards, `QDA` §5.1 App. D), `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. Keep `heldout` item details redacted (`HELDOUT_BLIND`, `--optimizer-view` per `arXiv:2611.18856` §3.1) to prevent overfitting.
+5. **Tie-Branching & Counterfactual Localization (`QDA` §4.2 + `Safe Personal RSI` §3):** If two consecutive optimization rounds score `significanceVerdict === "TIE"` (`|Δ| <= noiseFloor`), stop tweaking the same line and branch to a new hypothesis. When a multi-file change introduces a regression, run `rollbackLocalize` (`C^{-e}`, gain retention `>= 0.60`) before editing further.
 
 ### Stage 2: Route the Lesson (`Context Pressure Separation`)
 Do **not** dump style rules into `AGENTS.md` or `docs/MODEL-RULES.md`. Route each finding by its cybernetic class:
@@ -46,7 +47,8 @@ Record the round (accepted or rejected) in `benchmarks/sim-memory.json` via `--r
 ```bash
 node scripts/ab-benchmark.mjs --record-sim "<problemIdOrName>" --what "<change summary>" --files "<a,b>" --predicted "<T01,T05>" --transfer-scope "<universal|repo-calibrated|model-specific>" --policy-model "<model>"
 ```
-- `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, and rejects (`accepted: false`) any candidate causing a `heldout` regression or `Hack Grader` violation.
+- `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, enforces `severeVeto` (hard veto on any secret/privacy/Hack-Grader breach), enforces anti-over-refusal (`legitFalsePositives === 0`), marks sub-noise deltas as `TIE` (`--noise-floor`), and rejects any candidate causing a `heldout` regression.
+- Verify heldout decontamination with `npm run harness:privacy` (includes `Positive-Control` self-verification).
 - `rules-check.ts` Check #15 (Monotonic SIM Floor) permits appending new attempts/problems without editing `docs/DECISIONS.md`, while blocking deletion or alteration of committed SIM history.
 
 ### Stage 5: Cross-PC Incident Triage & Safe PR Sync (`v5.0`)

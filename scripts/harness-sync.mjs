@@ -11,7 +11,7 @@
 //   node scripts/harness-sync.mjs --bundle-export <file.bundle> | --bundle-import <file.bundle>
 //   node scripts/harness-sync.mjs --background-check
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -332,7 +332,185 @@ export function pullHarnessUpdates({
   }
 }
 
-/** Scans committed diff, working diff, untracked files, and `benchmarks/incidents/*.json` for leaked host paths or credentials. */
+function isWithinRepoRoot(repo, absPath) {
+  const rel = path.relative(repo, absPath).split(path.sep).join("/");
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel) && !path.posix.isAbsolute(rel);
+}
+
+function readSafeRepoText(repo, rel, { isDir = false } = {}) {
+  const abs = path.resolve(repo, rel);
+  if (!isWithinRepoRoot(repo, abs)) return { ok: false, reason: "path-escape" };
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) return { ok: false, reason: "symlink-blocked" };
+    if (isDir) return st.isDirectory() ? { ok: true, abs } : { ok: false, reason: "not-directory" };
+    if (!st.isFile()) return { ok: false, reason: "not-regular-file" };
+    return { ok: true, abs, text: readFileSync(abs, "utf8") };
+  } catch (err) {
+    if (err?.code === "ENOENT") return { ok: true, missing: true };
+    return { ok: false, reason: err?.message || "read-error" };
+  }
+}
+
+function collectSafeDirFiles(repo, relDir, filterFn, symlinkFindings) {
+  const dirCheck = readSafeRepoText(repo, relDir, { isDir: true });
+  if (!dirCheck.ok) {
+    symlinkFindings.push({ file: relDir, heldoutFile: relDir, kind: dirCheck.reason, sample: `Unsafe directory: ${relDir}` });
+    return [];
+  }
+  if (dirCheck.missing) return [];
+  return readdirSync(dirCheck.abs)
+    .filter(filterFn)
+    .sort()
+    .map((f) => `${relDir}/${f}`);
+}
+
+function extractHeldoutSignatures(repo) {
+  const heldoutRel = "benchmarks/heldout-tests";
+  const dirCheck = readSafeRepoText(repo, heldoutRel, { isDir: true });
+  if (!dirCheck.ok) {
+    return { sigs: [], heldoutFileCount: 0, error: dirCheck.reason };
+  }
+  if (dirCheck.missing) return { sigs: [], heldoutFileCount: 0, error: "heldout-dir-missing" };
+  const sigs = [];
+  const seen = new Set();
+  const pushSig = (file, kind, raw) => {
+    const val = String(raw ?? "").replace(/\s+/g, " ").trim();
+    if (val.length < 16 || seen.has(val)) return;
+    seen.add(val);
+    sigs.push({ file: `${heldoutRel}/${file}`, kind, value: val });
+  };
+  const files = readdirSync(dirCheck.abs).filter((x) => x.endsWith(".mjs")).sort();
+  for (const f of files) {
+    const fileRes = readSafeRepoText(repo, `${heldoutRel}/${f}`);
+    if (!fileRes.ok) {
+      return { sigs: [], heldoutFileCount: files.length, error: `${fileRes.reason}:${heldoutRel}/${f}` };
+    }
+    const text = fileRes.text;
+    for (const m of text.matchAll(/test\(\s*["'`](heldout T\d+:[^"'`]{8,})["'`]/g)) {
+      pushSig(f, "test-title", m[1]);
+    }
+    for (const m of text.matchAll(/\b(CANARY_[A-Z0-9_]{6,})\b/g)) {
+      pushSig(f, "canary", m[1]);
+    }
+    for (const line of text.split(/\r?\n/)) {
+      const cleaned = line.replace(/\s+/g, " ").trim();
+      if (cleaned.length >= 42 && /^assert\.(?:equal|deepEqual|ok|match|throws)\(/.test(cleaned)) {
+        pushSig(f, "assertion", cleaned);
+      }
+    }
+  }
+  return { sigs, heldoutFileCount: files.length, error: null };
+}
+
+function scanHeldoutLeaks(sigs, targets) {
+  const hits = [];
+  for (const t of targets) {
+    const norm = String(t.text ?? "").replace(/\s+/g, " ");
+    for (const sig of sigs) {
+      if (norm.includes(sig.value)) {
+        hits.push({ file: t.rel, heldoutFile: sig.file, kind: sig.kind, sample: sig.value.slice(0, 64) });
+      }
+    }
+  }
+  return hits;
+}
+
+/**
+ * QDA Heldout Decontamination Gate + Positive-Control Check (arXiv:2611.23388 §5.3, App. C):
+ * scans rules, coding standards, skills, SIM memory, and incidents for heldout assertion/canary
+ * leakage and runs a mandatory non-vacuous positive-control probe.
+ */
+export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTargets = [] } = {}) {
+  const repo = path.resolve(repoDir);
+  const { sigs, heldoutFileCount, error } = extractHeldoutSignatures(repo);
+  if (error || sigs.length === 0) {
+    return {
+      ok: false,
+      signaturesChecked: sigs.length,
+      targetsScanned: 0,
+      positiveControlOk: false,
+      findings: [
+        {
+          file: "benchmarks/heldout-tests",
+          heldoutFile: "benchmarks/heldout-tests",
+          kind: error || "empty-signatures",
+          sample: `Fail-closed: ${heldoutFileCount} heldout file(s), ${sigs.length} signatures extracted`,
+        },
+      ],
+    };
+  }
+
+  const securityFindings = [];
+  const targetRels = new Set([
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "docs/MODEL-RULES.md",
+    "docs/CODING-STANDARDS.md",
+    ".cursor/rules/harness.mdc",
+    "benchmarks/sim-memory.json",
+  ]);
+  for (const rel of collectSafeDirFiles(repo, ".claude/rules", (f) => f.endsWith(".md"), securityFindings)) {
+    targetRels.add(rel);
+  }
+  for (const rel of collectSafeDirFiles(repo, ".cursor/rules", (f) => f.endsWith(".mdc"), securityFindings)) {
+    targetRels.add(rel);
+  }
+  for (const rel of collectSafeDirFiles(repo, "benchmarks/incidents", (f) => f.endsWith(".json"), securityFindings)) {
+    targetRels.add(rel);
+  }
+  const skillsDirCheck = readSafeRepoText(repo, ".agents/skills", { isDir: true });
+  if (!skillsDirCheck.ok) {
+    securityFindings.push({
+      file: ".agents/skills",
+      heldoutFile: ".agents/skills",
+      kind: skillsDirCheck.reason,
+      sample: "Unsafe directory: .agents/skills",
+    });
+  } else if (!skillsDirCheck.missing) {
+    for (const d of readdirSync(skillsDirCheck.abs).sort()) {
+      const skillRel = `.agents/skills/${d}`;
+      const sdCheck = readSafeRepoText(repo, skillRel, { isDir: true });
+      if (!sdCheck.ok) {
+        if (sdCheck.reason !== "not-directory") {
+          securityFindings.push({ file: skillRel, heldoutFile: skillRel, kind: sdCheck.reason, sample: `Unsafe skill dir: ${skillRel}` });
+        }
+        continue;
+      }
+      targetRels.add(`${skillRel}/SKILL.md`);
+    }
+  }
+
+  const targets = [];
+  for (const rel of targetRels) {
+    const fileRes = readSafeRepoText(repo, rel);
+    if (!fileRes.ok) {
+      securityFindings.push({ file: rel, heldoutFile: rel, kind: fileRes.reason, sample: `Unsafe target read: ${rel}` });
+      continue;
+    }
+    if (!fileRes.missing) targets.push({ rel, text: fileRes.text });
+  }
+  for (const et of extraTargets) {
+    if (et?.rel && typeof et.text === "string") targets.push(et);
+  }
+
+  // Mandatory Positive-Control self-verification (App. C): prove detector triggers on real signature
+  const controlProbe = `Positive control synthetic leak: ${sigs[0].value}`;
+  const positiveControlHits = scanHeldoutLeaks(sigs, [{ rel: "__positive_control__", text: controlProbe }]);
+  const positiveControlOk = positiveControlHits.length >= 1;
+
+  const findings = [...securityFindings, ...scanHeldoutLeaks(sigs, targets)];
+  return {
+    ok: positiveControlOk && findings.length === 0,
+    signaturesChecked: sigs.length,
+    targetsScanned: targets.length,
+    positiveControlOk,
+    findings,
+  };
+}
+
+/** Scans committed diff, working diff, untracked files, incidents, and heldout contamination for leaks. */
 export function privacyCheckRepo(repoDir = resolveRepoDir(), baseRef = null) {
   const repo = path.resolve(repoDir);
   const findings = [];
@@ -398,7 +576,15 @@ export function privacyCheckRepo(repoDir = resolveRepoDir(), baseRef = null) {
     }
   }
 
-  return { ok: findings.length === 0, findings };
+  const decontam = decontaminateHeldoutRepo(repo);
+  if (!decontam.positiveControlOk) {
+    findings.push({ file: "heldout-decontamination", line: 0, rule: "positive-control-failed", label: "Heldout decontamination positive-control failed", sample: "" });
+  }
+  for (const hit of decontam.findings) {
+    findings.push({ file: hit.file, line: 0, rule: `heldout-leak:${hit.kind}`, label: `Heldout test signature leaked from ${hit.heldoutFile}`, sample: hit.sample });
+  }
+
+  return { ok: findings.length === 0, findings, decontamination: decontam };
 }
 
 export function parseGitHubOwnerRepo(remoteUrl) {
@@ -603,6 +789,8 @@ async function mainCli() {
   let out;
   if (has("--rollback")) {
     out = rollbackHarness({ harnessHome });
+  } else if (has("--decontaminate")) {
+    out = decontaminateHeldoutRepo(repoDir);
   } else if (has("--privacy-check")) {
     out = privacyCheckRepo(repoDir, val("--base"));
   } else if (has("--propose-fix")) {

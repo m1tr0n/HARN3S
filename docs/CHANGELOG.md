@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.1] - 2026-11-20
+### Added
+- **Safe Personal RSI (`arXiv:2611.23651`) & QDA Closed-Loop Harness (`arXiv:2611.23388`) Integrations (`+0` runtime context tokens, `0` external deps):**
+  - Counterfactual regression localization `rollbackLocalize` (`C^{-e}` per-file ablation with gain retention threshold `>= 0.60`) in `scripts/ab-benchmark.mjs`.
+  - `PointAdmission` hard guards in `scripts/ab-benchmark.mjs` (`recordSimAttempt`): persistent `severeVeto` (blocks admission on any secret/privacy/Hack-Grader breach regardless of score) + anti-over-refusal `overRefusalBlocked` (`--legit-fp`, `--baseline-fp`).
+  - `Noise-Floor Tie Marking` (`classifyWithNoiseFloor`, `DEFAULT_NOISE_FLOOR = 0.02`, `--noise-floor`, `IMPROVED | TIE | REGRESSED`), `tieBranchCandidates` (`>= 2` consecutive TIEs), and `failureModes` (Failure-Annotated Method Cards across rejected SIM attempts) in `scripts/ab-benchmark.mjs` (`summarizeSplitReports`, `synthesizeSimModels`).
+  - `Heldout Decontamination Gate` + mandatory `Positive-Control` self-verification (`decontaminateHeldoutRepo`, `--decontaminate`, automatically run in `npm run harness:privacy`) in `scripts/harness-sync.mjs`.
+  - Shared `sanitizeUntrustedText`, `frameUntrustedOutput`, and tool-output ANSI/ADI/directive detection & escalation (`toolOutputMarkersNeutralized`) in `harness/global/critic-gate.mjs`, plus `RedTeam D` in `tests/redteam.test.mjs`, updated `.agents/skills/harness-optimizer/SKILL.md` (`0` idle tokens), and `Test 39` in `tests/harness-v3.test.mjs`.
+
 ## [0.5.0] - 2026-11-20
 ### Added
 - **Cross-PC Bootstrap & Sync Control Plane:**
