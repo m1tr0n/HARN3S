@@ -19,6 +19,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { summarizeActorTelemetry } from "../harness/global/audit.mjs";
 import { keyOf } from "../harness/global/core.mjs";
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
@@ -380,6 +381,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     let sandboxWraps = 0;
     let warnings = 0;
     const editedFiles = new Map();
+    const parsedEvents = [];
 
     for (const fileInfo of auditInfo.files) {
       const lines = readFileSync(fileInfo.path, "utf8").split(/\r?\n/).filter(Boolean);
@@ -390,6 +392,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
         } catch {
           continue;
         }
+        parsedEvents.push(ev);
         events++;
         const decision = String(ev.decision || "").toLowerCase();
         const shell = String(ev.shell || "").toLowerCase();
@@ -421,10 +424,14 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
       if (count >= 4 && count > (hotspotsMap.get(rel) || 0)) hotspotsMap.set(rel, count);
     }
     const churnHotspots = [...hotspotsMap.entries()].sort((a, b) => b[1] - a[1]);
+    const actorTelemetry = summarizeActorTelemetry(parsedEvents);
 
     log(`  Audit logs (${auditInfo.files.length} session file(s)): ${auditInfo.auditDir}`);
     log(
       `  Events: ${events} | Hook denials: ${denials} (agy-adapter: ${agyDenials}) | Sandbox wraps: ${sandboxWraps} | Warnings: ${warnings}`
+    );
+    log(
+      `  Actors (Condition 1/2): root=${actorTelemetry.root.events} (${actorTelemetry.root.denials} deny) | subagent=${actorTelemetry.sub.events} (${actorTelemetry.sub.denials} deny) | Output offloads: ${actorTelemetry.truncations}`
     );
     if (churnHotspots.length > 0) {
       log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
@@ -443,6 +450,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
       agyDenials,
       sandboxWraps,
       warnings,
+      actorTelemetry,
       churnHotspots,
     };
   }

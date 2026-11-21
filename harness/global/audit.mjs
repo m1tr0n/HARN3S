@@ -74,6 +74,35 @@ function normalizeDecision(raw) {
   return "warn";
 }
 
+function normalizeActor(event) {
+  const raw = String(event?.actor ?? process.env.HARNESS_ACTOR ?? "").trim().toLowerCase();
+  if (raw === "sub" || raw === "subagent" || raw === "worker" || process.env.CLAUDE_SUBAGENT === "1") return "sub";
+  return "root";
+}
+
+/**
+ * Condition-1 vs Condition-2 telemetry split (`root` vs `subagent` + output offloads,
+ * alphaXiv:2611.harness-cg §3.3 Fig. 5, Table 5, Table 19).
+ */
+export function summarizeActorTelemetry(events = []) {
+  const out = {
+    root: { events: 0, denials: 0, warnings: 0 },
+    sub: { events: 0, denials: 0, warnings: 0 },
+    truncations: 0,
+  };
+  if (!Array.isArray(events)) return out;
+  for (const ev of events) {
+    if (!ev || typeof ev !== "object") continue;
+    const bucket = String(ev.actor || "").toLowerCase() === "sub" ? out.sub : out.root;
+    bucket.events++;
+    const dec = String(ev.decision || "").toLowerCase();
+    if (dec === "deny") bucket.denials++;
+    else if (dec === "warn") bucket.warnings++;
+    if (ev.truncated === true) out.truncations++;
+  }
+  return out;
+}
+
 function readTailState(logPath) {
   let fd = null;
   try {
@@ -146,6 +175,8 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
 
     const traceId = extractTraceId(event);
     const sandboxMode = event?.sandboxMode ? sanitizeAuditText(event.sandboxMode).slice(0, 24) : "";
+    const actor = normalizeActor(event);
+    const truncated = Boolean(event?.truncated);
     const entry = {
       ts: String(event?.ts || new Date().toISOString()).slice(0, 30),
       seq,
@@ -159,6 +190,8 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
       cmdDigest,
       ...(traceId ? { traceId } : {}),
       ...(sandboxMode ? { sandboxMode } : {}),
+      ...(actor === "sub" ? { actor: "sub" } : {}),
+      ...(truncated ? { truncated: true } : {}),
       durationMs: Math.round(Math.max(0, Number(event?.durationMs) || 0) * 100) / 100,
       gitHeadDirty: typeof event?.gitHeadDirty === "boolean" ? event.gitHeadDirty : null,
       prevSha256,

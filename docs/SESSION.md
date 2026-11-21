@@ -1,16 +1,17 @@
 # Current Session
 
-Updated: 2026-11-20
+Updated: 2026-11-21
 
 ## ✅ Done
-- Upgraded Universal OO-Harness to v5.1 (Safe Personal RSI `arXiv:2611.23651` & QDA Closed-Loop Harness `arXiv:2611.23388` integrations; `0` external deps, `+0` runtime context token tax):
-  - `scripts/ab-benchmark.mjs`: counterfactual `rollbackLocalize` (`C^{-e}`, gain retention `>= 0.60`), `severeVeto` + `overRefusalBlocked` (`PointAdmission`), `classifyWithNoiseFloor` (`IMPROVED | TIE | REGRESSED`), `tieBranchCandidates` (`>= 2` consecutive TIEs), and `failureModes` SIM method cards.
-  - `scripts/harness-sync.mjs`: `decontaminateHeldoutRepo` with mandatory `Positive-Control` self-check wired into `npm run harness:privacy` and `--decontaminate`.
-  - `harness/global/critic-gate.mjs` & `tests/redteam.test.mjs`: `frameUntrustedOutput` + tool-output ADI/directive injection neutralization & escalation (`RedTeam D`), `.agents/skills/harness-optimizer/SKILL.md` (`0` idle tokens), and `Test 39` (`60` total tests).
-- Prior v5.0 baseline (`4cfdc4e`, synced to `origin/main`): cross-PC `bootstrap.mjs`, `harness-incident.mjs`, `harness-sync.mjs`, 3-OS CI, and `6h` background sync.
+- Upgraded Universal OO-Harness to v5.2 (`alphaXiv:2611.harness-cg` zero-training harness controls; `0` external deps, `+0` static rule tokens):
+  - `scripts/sandbox-run.mjs` & `harness/global/critic-gate.mjs`: `offloadOversizedOutput` (`DEFAULT_MAX_OUTPUT_CHARS = 20000`, `--max-output`, `--no-truncate`), atomic `0o600` spill-to-file + error-line extraction applied strictly after full-stream ADI sanitization (`outputTruncated`).
+  - `scripts/harness-sync.mjs`: upgraded `decontaminateHeldoutRepo` with $H_{13}$ 13-word & $J_3$ trigram Jaccard (`>= 0.35`) heldout prompt decontamination and mandatory `ngramPositiveControlOk`.
+  - `.claude/hooks/handoff.mjs`: deterministic stage-gated `unlock -> handoff` checkpoint (`writeStageCheckpoint`, `--checkpoint`, `SessionStart` passport) for cross-model/quota handoff without prompt-only recursion hints.
+  - `harness/global/audit.mjs` & `scripts/harness-metrics.mjs`: `root` vs `subagent` & `truncated` Condition 1/2 telemetry (`summarizeActorTelemetry`) and `Test 40` (`61` total tests).
+- Prior v5.1 baseline (`1c80677`, synced to `origin/main`): `rollbackLocalize`, `PointAdmission`, noise-floor `TIE` branching, failure-annotated SIM cards, `Positive-Control` decontamination, and tool-output ADI framing.
 
 ## 🔄 In progress
-- Verify v5.1 with Goldfish Critic, commit on `main`, sync `~/.agent-harness`, and push to `origin/main`.
+- Verify v5.2 with full `npm test` and Goldfish Critic, commit on `main`, sync `~/.agent-harness`, and push to `origin/main`.
 
 ## ⏸ Blocker
 - None.

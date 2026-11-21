@@ -403,6 +403,128 @@ function extractHeldoutSignatures(repo) {
   return { sigs, heldoutFileCount: files.length, error: null };
 }
 
+const DEFAULT_J3_THRESHOLD = 0.35;
+const H13_WINDOW = 13;
+
+function tokenizeWords(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function wordTrigrams(words) {
+  const out = new Set();
+  for (let i = 0; i <= words.length - 3; i++) {
+    out.add(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
+  }
+  return out;
+}
+
+function extractHeldoutPromptNgrams(repo) {
+  const tasksRes = readSafeRepoText(repo, "benchmarks/tasks.json");
+  if (!tasksRes.ok) return { prompts: [], error: `tasks-json-${tasksRes.reason}` };
+  if (tasksRes.missing) return { prompts: [], error: null };
+  let parsed;
+  try {
+    parsed = JSON.parse(tasksRes.text);
+  } catch {
+    return { prompts: [], error: "tasks-json-parse-error" };
+  }
+  const tasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
+  const prompts = [];
+  for (const t of tasks) {
+    if (t?.split !== "heldout" || typeof t?.prompt !== "string") continue;
+    const words = tokenizeWords(t.prompt);
+    if (words.length < 6) continue;
+    const h13 = [];
+    for (let i = 0; i <= words.length - H13_WINDOW; i++) {
+      h13.push(words.slice(i, i + H13_WINDOW).join(" "));
+    }
+    prompts.push({
+      taskId: String(t.id || "heldout"),
+      words,
+      trigrams: wordTrigrams(words),
+      h13,
+    });
+  }
+  return { prompts, error: null };
+}
+
+function scanNgramHeldoutLeaks(heldoutPrompts, targets, { j3Threshold = DEFAULT_J3_THRESHOLD } = {}) {
+  if (!Array.isArray(heldoutPrompts) || heldoutPrompts.length === 0) return [];
+  const hits = [];
+  for (const t of targets) {
+    const raw = String(t.text ?? "").replace(/\\[nrt"\\]/g, " ");
+    const allWords = tokenizeWords(raw);
+    const targetH13 = new Set();
+    for (let i = 0; i <= allWords.length - H13_WINDOW; i++) {
+      targetH13.add(allWords.slice(i, i + H13_WINDOW).join(" "));
+    }
+    const chunks = [];
+    for (const para of raw.split(/\r?\n\s*\r?\n/)) {
+      const pw = tokenizeWords(para);
+      if (pw.length >= 8 && pw.length <= 64) chunks.push(pw);
+    }
+    const winSize = 28;
+    const stride = 10;
+    if (allWords.length >= 8) {
+      if (allWords.length <= winSize) {
+        chunks.push(allWords);
+      } else {
+        for (let i = 0; i < allWords.length; i += stride) {
+          const slice = allWords.slice(i, i + winSize);
+          if (slice.length >= 8) chunks.push(slice);
+          if (i + winSize >= allWords.length) break;
+        }
+      }
+    }
+
+    for (const p of heldoutPrompts) {
+      let h13Hit = null;
+      for (const sh of p.h13) {
+        if (targetH13.has(sh)) {
+          h13Hit = sh;
+          break;
+        }
+      }
+      if (h13Hit) {
+        hits.push({
+          file: t.rel,
+          heldoutFile: `benchmarks/tasks.json#${p.taskId}`,
+          kind: "ngram-h13",
+          sample: h13Hit.slice(0, 64),
+        });
+        continue;
+      }
+      if (p.trigrams.size === 0) continue;
+      for (const cw of chunks) {
+        const cTri = wordTrigrams(cw);
+        if (cTri.size < 4) continue;
+        let inter = 0;
+        for (const tri of cTri) {
+          if (p.trigrams.has(tri)) inter++;
+        }
+        if (inter === 0) continue;
+        const j3 = inter / (cTri.size + p.trigrams.size - inter);
+        if (j3 >= j3Threshold) {
+          hits.push({
+            file: t.rel,
+            heldoutFile: `benchmarks/tasks.json#${p.taskId}`,
+            kind: "ngram-j3",
+            score: Math.round(j3 * 1000) / 1000,
+            sample: cw.slice(0, 12).join(" ").slice(0, 64),
+          });
+          break;
+        }
+      }
+    }
+  }
+  return hits;
+}
+
 function scanHeldoutLeaks(sigs, targets) {
   const hits = [];
   for (const t of targets) {
@@ -500,12 +622,47 @@ export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTarg
   const positiveControlHits = scanHeldoutLeaks(sigs, [{ rel: "__positive_control__", text: controlProbe }]);
   const positiveControlOk = positiveControlHits.length >= 1;
 
-  const findings = [...securityFindings, ...scanHeldoutLeaks(sigs, targets)];
+  // Appendix B.9 (alphaXiv:2611.harness-cg Table 12): N-gram (H13 + J3) paraphrase/template contamination check
+  const { prompts: heldoutPrompts, error: ngramError } = extractHeldoutPromptNgrams(repo);
+  if (ngramError) {
+    securityFindings.push({
+      file: "benchmarks/tasks.json",
+      heldoutFile: "benchmarks/tasks.json",
+      kind: ngramError,
+      sample: `Fail-closed tasks.json n-gram extraction error: ${ngramError}`,
+    });
+  }
+  let ngramPositiveControlOk = true;
+  if (heldoutPrompts.length > 0) {
+    const samplePrompt = heldoutPrompts[0];
+    // J3-only paraphrase probe: inserts a neutral word every 8 words so H13 (13 contiguous) CANNOT match,
+    // proving the trigram Jaccard (J3 >= 0.35) detector itself fires non-vacuously.
+    const j3Words = [];
+    for (let idx = 0; idx < samplePrompt.words.length; idx++) {
+      j3Words.push(samplePrompt.words[idx]);
+      if ((idx + 1) % 8 === 0 && idx + 1 < samplePrompt.words.length) j3Words.push("zzprobe");
+    }
+    const j3Hits = scanNgramHeldoutLeaks(heldoutPrompts, [{ rel: "__ngram_j3_control__", text: j3Words.join(" ") }]);
+    const h13Hits = samplePrompt.h13.length > 0
+      ? scanNgramHeldoutLeaks(heldoutPrompts, [{ rel: "__ngram_h13_control__", text: samplePrompt.h13[0] }])
+      : [{ kind: "ngram-h13" }];
+    ngramPositiveControlOk =
+      j3Hits.some((h) => h.kind === "ngram-j3") &&
+      h13Hits.some((h) => h.kind === "ngram-h13");
+  }
+
+  const findings = [
+    ...securityFindings,
+    ...scanHeldoutLeaks(sigs, targets),
+    ...scanNgramHeldoutLeaks(heldoutPrompts, targets),
+  ];
   return {
-    ok: positiveControlOk && findings.length === 0,
+    ok: positiveControlOk && ngramPositiveControlOk && findings.length === 0,
     signaturesChecked: sigs.length,
+    ngramPromptsChecked: heldoutPrompts.length,
     targetsScanned: targets.length,
     positiveControlOk,
+    ngramPositiveControlOk,
     findings,
   };
 }

@@ -26,7 +26,7 @@
 // no handoff.
 //
 //   echo '{"hook_event_name":"SessionStart","session_id":"x"}' | node .claude/hooks/handoff.mjs
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, fsyncSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
@@ -324,6 +324,147 @@ export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
   return note.length > NOTE_LIMIT ? note.slice(0, NOTE_LIMIT - 1) + "…" : note;
 }
 
+const CHECKPOINT_SHELL_META_RE = /[;&|`$<>()\r\n]/;
+
+/** Resolves out-of-workspace verified stage checkpoint path for `root`. */
+export function resolveCheckpointPath(root = ROOT) {
+  return path.join(resolveStateDir(root), "stage-handoff.json");
+}
+
+/** Reads the latest non-expired verified stage checkpoint, or `null` if none exists. */
+export function readStageCheckpoint(root = ROOT, now = Date.now()) {
+  const cpPath = resolveCheckpointPath(root);
+  if (!existsSync(cpPath)) return null;
+  try {
+    const data = JSON.parse(readFileSync(cpPath, "utf8"));
+    if (!data || typeof data !== "object" || !data.stage) return null;
+    if (now - (Number(data.at) || 0) >= MAX_AGE_MS) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/** Clears the out-of-workspace stage checkpoint for `root`. */
+export function clearStageCheckpoint(root = ROOT) {
+  const cpPath = resolveCheckpointPath(root);
+  if (!existsSync(cpPath)) return { ok: true, cleared: false, checkpointPath: cpPath };
+  try {
+    unlinkSync(cpPath);
+    return { ok: true, cleared: true, checkpointPath: cpPath };
+  } catch (err) {
+    return { ok: false, cleared: false, checkpointPath: cpPath, reason: err?.message || "unlink-failed" };
+  }
+}
+
+/**
+ * Deterministic Stage-Gated Handoff (`unlock -> handoff`, alphaXiv:2611.harness-cg §4.3 Fig. 6b):
+ * runs a machine-verifiable gate predicate (`gateFn` or argv `gateCmd`, shell: false) BEFORE
+ * persisting a compact, secret-redacted `stage-handoff.json` for seamless model/quota handoff.
+ */
+export function writeStageCheckpoint({
+  root = ROOT,
+  stage,
+  gateCmd = null,
+  gateFn = null,
+  nextSteps = [],
+  artifacts = [],
+  summary = "",
+  now = Date.now(),
+} = {}) {
+  const stageName = redactSecrets(String(stage ?? "").trim()).slice(0, 80);
+  if (!stageName) {
+    return { ok: false, unlocked: false, reason: "stage name is required" };
+  }
+  const wsRoot = path.resolve(root);
+  let gateLabel = "none";
+
+  if (typeof gateFn === "function") {
+    gateLabel = "fn:gate";
+    try {
+      const res = gateFn({ root: wsRoot, stage: stageName });
+      const passed = typeof res === "object" && res !== null ? Boolean(res.ok) : Boolean(res);
+      if (!passed) {
+        return {
+          ok: false,
+          unlocked: false,
+          gate: gateLabel,
+          reason: (typeof res === "object" && res?.reason) || "unlock gate predicate returned false",
+        };
+      }
+    } catch (err) {
+      return { ok: false, unlocked: false, gate: gateLabel, reason: err?.message || "unlock gate threw" };
+    }
+  } else if (gateCmd != null && String(Array.isArray(gateCmd) ? gateCmd.join(" ") : gateCmd).trim()) {
+    let argv;
+    if (Array.isArray(gateCmd)) {
+      argv = gateCmd.map((x) => String(x ?? "").trim()).filter(Boolean);
+    } else {
+      const rawCmd = String(gateCmd).trim();
+      if (CHECKPOINT_SHELL_META_RE.test(rawCmd)) {
+        return { ok: false, unlocked: false, reason: "gateCmd refuses shell metacharacters; pass argv array or simple command" };
+      }
+      argv = rawCmd.split(/\s+/).filter(Boolean);
+    }
+    if (argv.length === 0) return { ok: false, unlocked: false, reason: "empty gateCmd" };
+    gateLabel = redactSecrets(argv.join(" ")).slice(0, 100);
+    const run = spawnSync(argv[0], argv.slice(1), {
+      cwd: wsRoot,
+      encoding: "utf8",
+      shell: false,
+      timeout: 60_000,
+    });
+    if (run.status !== 0) {
+      return {
+        ok: false,
+        unlocked: false,
+        gate: gateLabel,
+        gateExit: run.status ?? 1,
+        reason: clip(redactSecrets(run.stderr || run.stdout || run.error?.message || `exit ${run.status}`), 200),
+      };
+    }
+  }
+
+  const prev = readStageCheckpoint(wsRoot, now);
+  const doneStages = [...new Set([...(Array.isArray(prev?.doneStages) ? prev.doneStages : []), stageName])].slice(-10);
+  const verifiedGates = [
+    ...(Array.isArray(prev?.verifiedGates) ? prev.verifiedGates : []),
+    ...(gateLabel !== "none" ? [`${stageName}:${gateLabel}`] : []),
+  ].slice(-10);
+  const cleanList = (arr, maxItems = 8, itemCap = 120) =>
+    (Array.isArray(arr) ? arr : String(arr ?? "").split(/[;\n]+/))
+      .map((s) => clip(redactSecrets(s), itemCap))
+      .filter(Boolean)
+      .slice(0, maxItems);
+
+  const checkpoint = {
+    schemaVersion: "1.0.0",
+    stage: stageName,
+    gitSha: git(["rev-parse", "--short", "HEAD"], wsRoot) || "unknown",
+    at: now,
+    updatedAt: new Date(now).toISOString(),
+    summary: clip(redactSecrets(summary), 240),
+    doneStages,
+    verifiedGates,
+    remainingSteps: cleanList(nextSteps, 8, 140),
+    artifacts: cleanList(artifacts, 6, 160),
+  };
+  const cpPath = resolveCheckpointPath(wsRoot);
+  writePointerAtomic(cpPath, checkpoint);
+  return { ok: true, unlocked: true, checkpointPath: cpPath, checkpoint };
+}
+
+function formatCheckpointSection(cp) {
+  if (!cp) return "";
+  const parts = [`Verified Stage Checkpoint (unlock passed @ ${cp.gitSha || "unknown"}): stage="${cp.stage}"`];
+  if (cp.summary) parts.push(`Summary: ${cp.summary}`);
+  if (Array.isArray(cp.doneStages) && cp.doneStages.length > 0) parts.push(`Done stages: ${cp.doneStages.join(", ")}`);
+  if (Array.isArray(cp.verifiedGates) && cp.verifiedGates.length > 0) parts.push(`Verified gates: ${cp.verifiedGates.slice(-4).join(" | ")}`);
+  if (Array.isArray(cp.remainingSteps) && cp.remainingSteps.length > 0) parts.push(`Next steps: ${cp.remainingSteps.join(" -> ")}`);
+  if (Array.isArray(cp.artifacts) && cp.artifacts.length > 0) parts.push(`Artifacts: ${cp.artifacts.join(", ")}`);
+  return parts.join("\n");
+}
+
 function readPointer(ptrs) {
   for (const p of [ptrs.latestPtr, ptrs.legacyPtr].filter(Boolean)) {
     try {
@@ -350,6 +491,7 @@ export function handle(input, now = Date.now(), root = ROOT, opts = {}) {
   let note = null;
   if (event === "SessionStart") {
     const prev = readPointer(ptrs);
+    const checkpoint = readStageCheckpoint(root, now);
     if (prev && prev.session !== me.session && now - (prev.at ?? 0) < MAX_AGE_MS) {
       let parsed = null;
       try {
@@ -364,6 +506,11 @@ export function handle(input, now = Date.now(), root = ROOT, opts = {}) {
         /* no plan */
       }
       note = buildNote({ ...prev, plans }, parsed, now, root);
+    }
+    if (checkpoint) {
+      const cpBlock = formatCheckpointSection(checkpoint);
+      const combined = note ? `${cpBlock}\n---\n${note}` : cpBlock;
+      note = combined.length > NOTE_LIMIT ? combined.slice(0, NOTE_LIMIT - 1) + "…" : combined;
     }
   }
   if (event === "SessionStart" || event === "Stop") {
@@ -392,6 +539,32 @@ export function evaluate(input = {}, root = ROOT, opts = {}) {
 }
 
 async function main() {
+  const argv = process.argv.slice(2);
+  const has = (f) => argv.includes(f);
+  const val = (f) => {
+    const i = argv.indexOf(f);
+    return i !== -1 && i + 1 < argv.length ? argv[i + 1] : null;
+  };
+  if (has("--checkpoint") || has("--show-checkpoint") || has("--clear-checkpoint")) {
+    const wsRoot = val("--root") ? path.resolve(val("--root")) : ROOT;
+    let out;
+    if (has("--clear-checkpoint")) {
+      out = clearStageCheckpoint(wsRoot);
+    } else if (has("--show-checkpoint")) {
+      out = { ok: true, checkpoint: readStageCheckpoint(wsRoot) };
+    } else {
+      out = writeStageCheckpoint({
+        root: wsRoot,
+        stage: val("--stage"),
+        gateCmd: val("--gate"),
+        nextSteps: val("--next") ? val("--next").split(/[;\n]+/) : [],
+        artifacts: val("--artifacts") ? val("--artifacts").split(",") : [],
+        summary: val("--summary") || "",
+      });
+    }
+    process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+    process.exit(out?.ok === false ? 1 : 0);
+  }
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
   let input = {};

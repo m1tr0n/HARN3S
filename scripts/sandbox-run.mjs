@@ -209,7 +209,119 @@ cmd = policy["cmd"]
 os.execvp(cmd[0], cmd)
 `;
 
-const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|root|ro|rw)(?:=|$)/;
+const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|root|ro|rw)(?:=|$)/;
+
+/** Default per-stream output cap (alphaXiv:2611.harness-cg App. A.1: 20,000-char context offloading). */
+export const DEFAULT_MAX_OUTPUT_CHARS = 20_000;
+const MIN_MAX_OUTPUT_CHARS = 256;
+const OUTPUT_ERROR_LINE_RE =
+  /\b(?:Error|Exception|FAIL|AssertionError|EACCES|ENOENT|SyntaxError|TypeError|ReferenceError|RangeError|Traceback)\b|✖|❌|Command exited with code [1-9]/i;
+
+/**
+ * Context Offloading helper (alphaXiv:2611.harness-cg §2 Fig. 2a, App. A.1):
+ * bounds oversized tool/sandbox streams to `maxChars` by keeping head, extracted error lines,
+ * and tail while atomically spilling the full raw output (`0o600`) to `spillDir` when provided.
+ */
+export function offloadOversizedOutput(
+  text,
+  { maxChars = DEFAULT_MAX_OUTPUT_CHARS, spillDir = null, label = "output" } = {}
+) {
+  if (typeof maxChars !== "number" || !Number.isInteger(maxChars) || maxChars < MIN_MAX_OUTPUT_CHARS) {
+    throw new RangeError(`Invalid maxChars (${maxChars}); must be an integer >= ${MIN_MAX_OUTPUT_CHARS}.`);
+  }
+  const raw = Buffer.isBuffer(text) ? text.toString("utf8") : String(text ?? "");
+  if (raw.length <= maxChars) {
+    return {
+      text: raw,
+      truncated: false,
+      originalChars: raw.length,
+      keptChars: raw.length,
+      omittedChars: 0,
+      spillPath: null,
+    };
+  }
+
+  let spillPath = null;
+  if (spillDir) {
+    let tmp = null;
+    try {
+      mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+      const safeLabel = String(label || "output").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 24) || "output";
+      const hash = createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12);
+      const target = path.join(spillDir, `${Date.now()}-${hash}-${safeLabel}.log`);
+      tmp = `${target}.${process.pid}.tmp`;
+      writeFileSync(tmp, raw, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmp, target);
+      tmp = null;
+      spillPath = target;
+    } catch {
+      if (tmp) {
+        try { rmSync(tmp, { force: true }); } catch {}
+      }
+      spillPath = null;
+    }
+  }
+
+  const headBudget = Math.max(64, Math.floor(maxChars * 0.4));
+  const tailBudget = Math.max(64, Math.floor(maxChars * 0.25));
+  const errBudget = Math.max(0, Math.floor(maxChars * 0.2));
+  const head = raw.slice(0, headBudget).trimEnd();
+  const tail = raw.slice(raw.length - tailBudget).trimStart();
+  const middle = raw.slice(headBudget, Math.max(headBudget, raw.length - tailBudget));
+
+  let errorBlock = "";
+  if (errBudget >= 40 && middle) {
+    const seen = new Set();
+    const picked = [];
+    let used = 0;
+    for (const line of middle.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || !OUTPUT_ERROR_LINE_RE.test(trimmed) || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      if (used + trimmed.length + 1 > errBudget) break;
+      picked.push(trimmed);
+      used += trimmed.length + 1;
+    }
+    if (picked.length > 0) errorBlock = `\n[EXTRACTED_ERROR_LINES]\n${picked.join("\n")}`;
+  }
+
+  const omittedEstimate = Math.max(0, raw.length - head.length - tail.length);
+  const banner = `\n[OUTPUT_OFFLOADED: ${raw.length} chars > ${maxChars} cap; omitted ~${omittedEstimate} chars${spillPath ? `; full_log=${spillPath}` : ""}]${errorBlock}\n`;
+  let combined = `${head}${banner}${tail}`;
+  if (combined.length > maxChars) {
+    const spare = Math.max(0, maxChars - banner.length);
+    const hLen = Math.floor(spare * 0.6);
+    const tLen = Math.max(0, spare - hLen);
+    combined = `${raw.slice(0, hLen)}${banner}${tLen > 0 ? raw.slice(raw.length - tLen) : ""}`;
+    if (combined.length > maxChars) combined = combined.slice(0, maxChars);
+  }
+  return {
+    text: combined,
+    truncated: true,
+    originalChars: raw.length,
+    keptChars: combined.length,
+    omittedChars: Math.max(0, raw.length - combined.length),
+    spillPath,
+  };
+}
+
+function applySandboxOutputCap(resultObj, options, wsRoot) {
+  if (options?.stdio === "inherit" || options?.noTruncate) {
+    return { ...resultObj, outputTruncated: false, spillPaths: [] };
+  }
+  const maxChars = options?.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+  const spillDir = path.join(vaultStateDir(wsRoot), "outputs");
+  const out = offloadOversizedOutput(resultObj.stdout ?? "", { maxChars, spillDir, label: "stdout" });
+  const err = offloadOversizedOutput(resultObj.stderr ?? "", { maxChars, spillDir, label: "stderr" });
+  const spillPaths = [out.spillPath, err.spillPath].filter(Boolean);
+  return {
+    ...resultObj,
+    stdout: out.text,
+    stderr: err.text,
+    outputTruncated: out.truncated || err.truncated,
+    spillPaths,
+  };
+}
 
 /** Probes Linux Landlock ABI + `unshare -Unpf` + macOS Seatbelt or falls back to `userspace-confinement`. */
 export function sandboxCapabilities(options = {}) {
@@ -1338,7 +1450,7 @@ export function runInSandbox(cmdArgs, options = {}) {
           })
         );
         const childErr = res.stderr ?? (res.error ? `${res.error.message}\n` : "");
-        return {
+        return applySandboxOutputCap({
           status: res.status ?? 1,
           stdout: res.stdout ?? "",
           stderr: options.stdio === "inherit" ? childErr : `${fallbackWarning}${childErr}`,
@@ -1348,7 +1460,7 @@ export function runInSandbox(cmdArgs, options = {}) {
           unshareNet: false,
           ephemeral,
           ro,
-        };
+        }, options, root);
       } catch (err) {
         return {
           status: 126,
@@ -1401,7 +1513,7 @@ export function runInSandbox(cmdArgs, options = {}) {
         timeout: options.timeout ?? 60_000,
         env,
       });
-      return {
+      return applySandboxOutputCap({
         status: res.status ?? 1,
         stdout: res.stdout ?? "",
         stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
@@ -1411,7 +1523,7 @@ export function runInSandbox(cmdArgs, options = {}) {
         unshareNet: false,
         ephemeral,
         ro,
-      };
+      }, options, root);
     }
 
     const policyFile = path.join(sandboxTmp, ".policy.json");
@@ -1432,7 +1544,7 @@ export function runInSandbox(cmdArgs, options = {}) {
       : nestedUnshareFallback
         ? `landlock-abi${caps.abi}-nested-fallback`
         : `landlock-abi${caps.abi}`;
-    return {
+    return applySandboxOutputCap({
       status: res.status ?? 1,
       stdout: res.stdout ?? "",
       stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
@@ -1444,7 +1556,7 @@ export function runInSandbox(cmdArgs, options = {}) {
       unshareNet: useUnshareNet,
       ephemeral,
       ro,
-    };
+    }, options, root);
   } finally {
     rmSync(sandboxTmp, { recursive: true, force: true });
   }
@@ -1461,6 +1573,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let allowUnsandboxed = false;
   let strictKernel = false;
   let checkOnly = false;
+  let maxOutputChars = null;
+  let noTruncate = false;
   const extraRo = [];
   const extraRw = [];
   const cmd = [];
@@ -1476,11 +1590,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (a === "--read-only") { ro = true; continue; }
     if (a === "--strict-kernel") { strictKernel = true; continue; }
     if (a === "--allow-unsandboxed") { allowUnsandboxed = true; continue; }
-    const eq = /^--(root|ro|rw)=(.*)$/.exec(a);
+    if (a === "--no-truncate") { noTruncate = true; continue; }
+    const eq = /^--(root|ro|rw|max-output)=(.*)$/.exec(a);
     if (eq) {
       if (eq[1] === "root") root = path.resolve(eq[2]);
       else if (eq[1] === "ro") extraRo.push(eq[2]);
-      else extraRw.push(eq[2]);
+      else if (eq[1] === "rw") extraRw.push(eq[2]);
+      else {
+        const s = String(eq[2]).trim();
+        const n = s ? Number(s) : Number.NaN;
+        if (!Number.isInteger(n) || n < MIN_MAX_OUTPUT_CHARS) {
+          console.error(`sandbox-run: invalid --max-output value '${eq[2]}' (must be integer >= ${MIN_MAX_OUTPUT_CHARS})`);
+          process.exit(2);
+        }
+        maxOutputChars = n;
+      }
       continue;
     }
     if (a === "--ro") {
@@ -1492,14 +1616,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
       continue;
     }
-    if (a === "--root" || a === "--rw") {
+    if (a === "--root" || a === "--rw" || a === "--max-output") {
       if (i + 1 >= args.length) {
         console.error(`sandbox-run: missing value for ${a}`);
         process.exit(2);
       }
       const val = args[++i];
       if (a === "--root") root = path.resolve(val);
-      else extraRw.push(val);
+      else if (a === "--rw") extraRw.push(val);
+      else {
+        const s = String(val).trim();
+        const n = s ? Number(s) : Number.NaN;
+        if (!Number.isInteger(n) || n < MIN_MAX_OUTPUT_CHARS) {
+          console.error(`sandbox-run: invalid --max-output value '${val}' (must be integer >= ${MIN_MAX_OUTPUT_CHARS})`);
+          process.exit(2);
+        }
+        maxOutputChars = n;
+      }
       continue;
     }
     cmd.push(...args.slice(i));
@@ -1512,10 +1645,28 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(caps.supported ? 0 : 126);
   }
   if (cmd.length === 0) {
-    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]");
+    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
     process.exit(2);
   }
-  const r = runInSandbox(cmd, { root, noNet, noNetIfSupported, unshareNet, ephemeral, ro, extraRo, extraRw, allowUnsandboxed, strictKernel, stdio: "inherit" });
-  if (r.status === 126 && r.stderr) process.stderr.write(r.stderr);
+  const usePipe = !noTruncate && maxOutputChars !== null;
+  const r = runInSandbox(cmd, {
+    root,
+    noNet,
+    noNetIfSupported,
+    unshareNet,
+    ephemeral,
+    ro,
+    extraRo,
+    extraRw,
+    allowUnsandboxed,
+    strictKernel,
+    ...(usePipe ? { maxOutputChars, stdio: "pipe" } : { noTruncate, stdio: "inherit" }),
+  });
+  if (usePipe) {
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+  } else if (r.status === 126 && r.stderr) {
+    process.stderr.write(r.stderr);
+  }
   process.exit(r.status);
 }

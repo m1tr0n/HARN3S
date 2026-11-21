@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.2] - 2026-11-21
+### Added
+- **Compositional Generalization Harness Controls (`alphaXiv:2611.harness-cg`, `+0` static rule tokens, `0` external deps):**
+  - Bounded Context Offloading (`DEFAULT_MAX_OUTPUT_CHARS = 20000`, `offloadOversizedOutput`, `--max-output`, `--no-truncate`) with atomic `0o600` spill-to-file & error-line extraction in `scripts/sandbox-run.mjs` and post-sanitization offloading in `harness/global/critic-gate.mjs` (`outputTruncated`).
+  - N-gram Heldout Decontamination ($H_{13}$ 13-word contiguous overlap + $J_3$ trigram Jaccard `>= 0.35` against `benchmarks/tasks.json` `heldout` prompts + mandatory `ngramPositiveControlOk`) in `scripts/harness-sync.mjs`.
+  - Deterministic Stage-Gated Handoff (`writeStageCheckpoint`, `readStageCheckpoint`, `clearStageCheckpoint`, CLI `--checkpoint --stage <id> [--gate <cmd>]`) with `shell: false` unlock predicates and automatic `SessionStart` injection in `.claude/hooks/handoff.mjs` (no prompt-only recursion hints per Table 6).
+  - Condition-1 vs Condition-2 telemetry (`actor: "root" | "sub"`, `truncated`, `summarizeActorTelemetry`) in `harness/global/audit.mjs` and `scripts/harness-metrics.mjs`, plus `Test 40` in `tests/harness-v3.test.mjs`.
+
 ## [0.5.1] - 2026-11-20
 ### Added
 - **Safe Personal RSI (`arXiv:2611.23651`) & QDA Closed-Loop Harness (`arXiv:2611.23388`) Integrations (`+0` runtime context tokens, `0` external deps):**

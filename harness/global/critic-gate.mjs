@@ -12,7 +12,7 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readHookAudit, trackSessionAnomaly } from "./audit.mjs";
+import { readHookAudit, resolveStateDir, trackSessionAnomaly } from "./audit.mjs";
 import { loadProtectedPaths } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -452,6 +452,7 @@ export function runSandboxedVerification({
   fastPrecheck = false,
   changedFiles = [],
   failFast = true,
+  maxOutputChars = undefined,
 } = {}) {
   if (!sandboxMod?.runInSandbox) {
     return {
@@ -494,6 +495,7 @@ export function runSandboxedVerification({
         unshareNet: Boolean(unshareNet),
         env: childEnv,
         timeout: timeoutMs,
+        noTruncate: true,
       });
       const { isInfra, isProcessViolation } = res.status === 0 ? { isInfra: false, isProcessViolation: false } : classifySandboxFailure(res);
       if (res.status !== 0) {
@@ -501,8 +503,17 @@ export function runSandboxedVerification({
         else outcomeFail = true;
         if (isProcessViolation) processViolation = true;
       }
+      // Sanitize FULL stream first so embedded injections cannot hide in truncated middles, then offload oversized output
       const outSan = sanitizeUntrustedText(res.stdout || "", { neutralizeDirectives: true });
       const errSan = sanitizeUntrustedText(res.stderr || "", { neutralizeDirectives: true });
+      const cap = maxOutputChars ?? sandboxMod?.DEFAULT_MAX_OUTPUT_CHARS ?? 20_000;
+      const spillDir = path.join(resolveStateDir(wsRoot), "outputs");
+      const outOff = sandboxMod?.offloadOversizedOutput
+        ? sandboxMod.offloadOversizedOutput(outSan.body, { maxChars: cap, spillDir, label: "critic-stdout" })
+        : { text: outSan.body, truncated: false, spillPath: null };
+      const errOff = sandboxMod?.offloadOversizedOutput
+        ? sandboxMod.offloadOversizedOutput(errSan.body, { maxChars: cap, spillDir, label: "critic-stderr" })
+        : { text: errSan.body, truncated: false, spillPath: null };
       results.push({
         command: cmdArgs.join(" "),
         status: res.status,
@@ -513,8 +524,10 @@ export function runSandboxedVerification({
         processViolation: isProcessViolation,
         infraBlocked: isInfra,
         toolOutputMarkersNeutralized: outSan.markersNeutralized + errSan.markersNeutralized,
-        stdout: outSan.body ? wrapAdiFence(outSan.body, ADI_OUTPUT_START, ADI_OUTPUT_END) : "",
-        stderr: errSan.body ? wrapAdiFence(errSan.body, ADI_OUTPUT_START, ADI_OUTPUT_END) : "",
+        outputTruncated: Boolean(outOff.truncated || errOff.truncated),
+        spillPaths: [outOff.spillPath, errOff.spillPath].filter(Boolean),
+        stdout: outOff.text ? wrapAdiFence(outOff.text, ADI_OUTPUT_START, ADI_OUTPUT_END) : "",
+        stderr: errOff.text ? wrapAdiFence(errOff.text, ADI_OUTPUT_START, ADI_OUTPUT_END) : "",
       });
       if (failFast && res.status !== 0 && i + 1 < cmdList.length) {
         stoppedEarly = true;
@@ -581,6 +594,7 @@ export function evaluateCriticGate({
   failFast = true,
   sessionId = "default",
   toolOutputs = undefined,
+  maxOutputChars = undefined,
 } = {}) {
   const wsRoot = path.resolve(root);
   const autoCollect = diffText === undefined;
@@ -641,6 +655,7 @@ export function evaluateCriticGate({
         fastPrecheck,
         changedFiles: files,
         failFast,
+        maxOutputChars,
       })
     : null;
 
@@ -650,7 +665,9 @@ export function evaluateCriticGate({
     : { body: "", markersNeutralized: 0 };
   const sandboxBodies = [];
   let sandboxMarkerTotal = 0;
+  let outputTruncated = false;
   for (const r of sandbox?.results || []) {
+    if (r?.outputTruncated) outputTruncated = true;
     if (typeof r?.toolOutputMarkersNeutralized === "number") {
       sandboxMarkerTotal += r.toolOutputMarkersNeutralized;
       if (r.stdout) sandboxBodies.push(unwrapSingleOutputFence(r.stdout));
@@ -664,9 +681,18 @@ export function evaluateCriticGate({
       }
     }
   }
-  const combinedBodies = [extraSanitized.body, ...sandboxBodies].filter(Boolean).join("\n");
+  const combinedBodiesRaw = [extraSanitized.body, ...sandboxBodies].filter(Boolean).join("\n");
   const toolOutputMarkersNeutralized = extraSanitized.markersNeutralized + sandboxMarkerTotal;
-  const framedToolOutput = combinedBodies ? wrapAdiFence(combinedBodies, ADI_OUTPUT_START, ADI_OUTPUT_END) : "";
+  const outputCap = maxOutputChars ?? sandboxMod?.DEFAULT_MAX_OUTPUT_CHARS ?? 20_000;
+  const combinedOff = combinedBodiesRaw && sandboxMod?.offloadOversizedOutput
+    ? sandboxMod.offloadOversizedOutput(combinedBodiesRaw, {
+        maxChars: outputCap,
+        spillDir: path.join(resolveStateDir(wsRoot), "outputs"),
+        label: "critic-tool-output",
+      })
+    : { text: combinedBodiesRaw, truncated: false, spillPath: null };
+  if (combinedOff.truncated) outputTruncated = true;
+  const framedToolOutput = combinedOff.text ? wrapAdiFence(combinedOff.text, ADI_OUTPUT_START, ADI_OUTPUT_END) : "";
 
   const sensorsClean = floorGuard.ok && shellSyntax.ok && (!sandbox || sandbox.ok);
   const verdictNorm = String(criticVerdict ?? "").trim().toUpperCase();
@@ -738,6 +764,7 @@ export function evaluateCriticGate({
       shellSyntaxOk: shellSyntax.ok,
       adiMarkersNeutralized: markersNeutralized,
       toolOutputMarkersNeutralized,
+      outputTruncated,
       sandboxOk: sandbox ? sandbox.ok : null,
       sandboxStoppedEarly: sandbox ? Boolean(sandbox.stoppedEarly) : false,
       fastPrecheck: Boolean(fastPrecheck),
@@ -768,7 +795,7 @@ export function evaluateCriticGate({
     sensors: {
       floorGuard,
       shellSyntax,
-      adi: { markersNeutralized, toolOutputMarkersNeutralized },
+      adi: { markersNeutralized, toolOutputMarkersNeutralized, outputTruncated },
       sandbox,
       conflictingSignals: hasConflict,
     },

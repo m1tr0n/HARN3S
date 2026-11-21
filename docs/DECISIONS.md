@@ -32,6 +32,13 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Prompt-only instruction updates without deterministic pre-dispatch hooks, PTQ/vLLM logprob instrumentation, or uncompacted 1M-context single-session history.
 - **Status:** active.
 
+## 2026-11-21 — Upgrade to Universal OO-Harness v5.2 (Bounded Output Context Offloading, N-Gram Heldout Decontamination, Stage-Gated Handoff & Root/Subagent Telemetry)
+
+- **Decision:** Upgraded Universal OO-Harness to v5.2 integrating 4 verified zero-training mechanisms from `alphaXiv:2611.harness-cg` (*Language Model Harnesses Can Be Compositional Generalizers*, MIT CSAIL) with `+0` static rule tokens and `0` external dependencies: (1) exported `DEFAULT_MAX_OUTPUT_CHARS` (`20000`) and `offloadOversizedOutput` (head + extracted error lines + tail + atomic `0o600` spill-to-file under `~/.agent-harness/state/<ws>/outputs/`) in `scripts/sandbox-run.mjs` (`--max-output`, `--no-truncate`) and wired output offloading into `harness/global/critic-gate.mjs` (`runSandboxedVerification`, `evaluateCriticGate` `framedToolOutput` & `evidenceBundle.gateStatus.outputTruncated`) after ADI sanitization; (2) upgraded `decontaminateHeldoutRepo` in `scripts/harness-sync.mjs` with Appendix B.9 n-gram contamination metrics ($H_{13}$ 13-word contiguous overlap and $J_3$ trigram Jaccard similarity `>= 0.35`) against `benchmarks/tasks.json` `heldout` prompts with mandatory `ngramPositiveControlOk` self-verification; (3) added deterministic stage-gated handoff (`writeStageCheckpoint`, `readStageCheckpoint`, `clearStageCheckpoint`, CLI `--checkpoint --stage <id> [--gate <cmd>] [--next <csv>] [--artifacts <csv>]`, `SessionStart` injection inside `NOTE_LIMIT = 2800`) in `.claude/hooks/handoff.mjs` without adding prompt-only recursion hints to `AGENTS.md` (per Table 6 negative result); (4) added Condition-1 vs Condition-2 telemetry (`actor: "root" | "sub"`, `truncated: boolean`, `summarizeActorTelemetry`) in `harness/global/audit.mjs` and surfaced root/subagent & truncation breakdown in `scripts/harness-metrics.mjs` (`npm run self-search`), plus `Test 40` in `tests/harness-v3.test.mjs`.
+- **Why:** Prevents noisy test/tool output floods from causing root-context rot, closes paraphrased/template heldout leakage missed by exact-substring matching, enables reliable cross-model/quota-exhaustion resumption via machine-verified stage gates, and isolates root vs delegated subagent failure rates.
+- **Rejected alternatives:** Prompt-only recursion hints in `AGENTS.md` (empirically degrades solve rates by 7–8 pp per Table 6), duplicating host Python REPL/`llm_query_batched` inside Node.js hooks, or weight-level RL/SFT training (`8xH100`).
+- **Status:** active.
+
 
 
 
