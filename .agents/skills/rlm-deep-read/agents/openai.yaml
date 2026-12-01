@@ -1,0 +1,5 @@
+interface:
+  display_name: "rlm-deep-read"
+  short_description: "Recursive Language Model (RLM) slicer for oversized logs, dumps, and specs without polluting root context."
+policy:
+  allow_implicit_invocation: false

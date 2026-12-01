@@ -1,0 +1,5 @@
+interface:
+  display_name: "autopilot-build"
+  short_description: "Universal multi-tier feature autopilot (Argon Brain -> Flash-Lite / Neon / Hydrogen High & XHigh Executors + Goldfish Re"
+policy:
+  allow_implicit_invocation: false

@@ -1,9 +1,21 @@
-#!/usr/bin/env sh
-# Universal fallback pre-commit guard for shells without live PreToolUse hooks
-# (such as OpenAI Codex CLI, Cursor, or manual commits).
-# Enforces rules:check (PROTECTED.txt + DECISIONS.md + SESSION.md) and Floor Guard.
+#!/bin/sh
+# rules:check and Floor Guard before every commit.
+set -eu
 
-set -e
+# Always run the zero-dependency checker directly: `npm run rules:check` can be overridden in package.json.
+if [ -f scripts/rules-check.mjs ]; then
+  echo "[pre-commit] node scripts/rules-check.mjs"
+  node scripts/rules-check.mjs
+else
+  echo "[pre-commit] scripts/rules-check.mjs not found - refusing commit" >&2
+  exit 1
+fi
 
-node scripts/rules-check.ts
+echo "[pre-commit] node scripts/floor-guard.mjs --staged"
 node scripts/floor-guard.mjs --staged
+
+# Chain a project pre-commit hook that existed before harness adoption (backed up by adopt.mjs).
+if [ -f .githooks/pre-commit.pre-harness.bak ]; then
+  echo "[pre-commit] chaining .githooks/pre-commit.pre-harness.bak"
+  sh .githooks/pre-commit.pre-harness.bak
+fi

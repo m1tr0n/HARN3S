@@ -23,7 +23,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "./audit.mjs";
 import {
   FAIL_CLOSED_REASON,
+  REFUSAL_RULES,
   SECRET_READ,
+  classifyCommandRefusal,
+  classifyWriteRefusal,
   extractReadCandidates,
   firstCall,
   gitLine,
@@ -31,12 +34,10 @@ import {
   isSecretPath,
   loadProtectedPaths,
   reasonFor,
-  refusalFor,
   sandboxRequirementFor,
-  writeRefusalFor,
 } from "./core.mjs";
 
-export { isSecretName, isSecretPath, refusalFor } from "./core.mjs";
+export { REFUSAL_RULES, classifyCommandRefusal, classifyWriteRefusal, isSecretName, isSecretPath, refusalFor } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const allow = { decision: "allow" };
@@ -138,25 +139,34 @@ function hasPendingDecision(ws) {
 
 export function handle(hook, payload) {
   const t0 = performance.now();
+  const envSub = process.env.HARNESS_ACTOR === "sub";
   if (PRE_TOOL.has(hook) && (!payload || typeof payload !== "object" || Array.isArray(payload))) {
-    safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON, durationMs: performance.now() - t0 }, process.cwd());
+    safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", ...(envSub ? { actor: "sub" } : {}), reason: FAIL_CLOSED_REASON, durationMs: performance.now() - t0 }, process.cwd());
     return denyRaw(FAIL_CLOSED_REASON);
   }
   const ws = workspaceOf(payload);
   const auditRoot = ws || process.cwd();
   const sessionId = payload?.conversationId ?? "default";
   const toolName = String(payload?.toolCall?.name ?? hook);
+  const isSub = Boolean(
+    payload?.parentConversationId ||
+    payload?.isSubagent ||
+    payload?.subagentType ||
+    payload?.agentName ||
+    envSub
+  );
+  const actorPatch = isSub ? { actor: "sub" } : {};
   const standAside = projectHarness(ws, hook);
   switch (hook) {
     case "guard-command": {
       if (standAside) return allow;
       const command = String(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? "");
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
-      const why = refusalFor(command, { protectedPaths, root: ws });
-      if (why) {
+      const refusal = classifyCommandRefusal(command, { protectedPaths, root: ws });
+      if (refusal) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
-        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, auditRoot);
-        const res = deny(why);
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, ...actorPatch, reason: refusal.reason, command, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(refusal.reason);
         if (anomaly?.warning) res.reason = `${res.reason}\n${anomaly.warning}`;
         return res;
       }
@@ -171,13 +181,13 @@ export function handle(hook, payload) {
       const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
       if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
-        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", ...actorPatch, reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);
         const msg = `Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`;
         return denyRaw(anomaly?.warning ? `${msg}\n${anomaly.warning}` : msg);
       }
       const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
       const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, auditRoot);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", ...actorPatch, command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, auditRoot);
       return allowAnomaly?.warning ? { ...allow, systemMessage: { systemMessage: allowAnomaly.warning } } : allow;
     }
     case "guard-read": {
@@ -187,13 +197,13 @@ export function handle(hook, payload) {
       const targetRel = candidates[0] || "";
       if (blocked) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
-        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SECRET_FILE_READ, ...actorPatch, reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(SECRET_READ);
         if (anomaly?.warning) res.reason = `${res.reason}\n${anomaly.warning}`;
         return res;
       }
       safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", targetRel });
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", targetRel, durationMs: performance.now() - t0 }, auditRoot);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", ...actorPatch, targetRel, durationMs: performance.now() - t0 }, auditRoot);
       return allow;
     }
     case "guard-write": {
@@ -201,14 +211,14 @@ export function handle(hook, payload) {
       const inputObj = payload?.toolCall?.args ?? payload?.tool_input ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
-      const why = writeRefusalFor(target, root, { hasDecision: () => hasPendingDecision(root) });
-      if (why) {
+      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => hasPendingDecision(root) });
+      if (refusal) {
         const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
-        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", reason: why, targetRel: target, durationMs: performance.now() - t0 }, root);
-        return denyRaw(anomaly?.warning ? `${why}\n${anomaly.warning}` : why);
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, ...actorPatch, reason: refusal.reason, targetRel: target, durationMs: performance.now() - t0 }, root);
+        return denyRaw(anomaly?.warning ? `${refusal.reason}\n${anomaly.warning}` : refusal.reason);
       }
       safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "allow", targetRel: target });
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", targetRel: target, durationMs: performance.now() - t0 }, root);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", ...actorPatch, targetRel: target, durationMs: performance.now() - t0 }, root);
       return allow;
     }
     case "start": {
@@ -231,13 +241,13 @@ export function handle(hook, payload) {
         }
       }
       const note = [handoff(handoffInput("SessionStart", payload), ws), gitLine(ws)].filter(Boolean).join("\n");
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "SessionStart", decision: "allow", reason: note ? "handoff" : "", durationMs: performance.now() - t0 }, ws);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "SessionStart", decision: "allow", ...actorPatch, reason: note ? "handoff" : "", durationMs: performance.now() - t0 }, ws);
       return note ? { systemMessage: { systemMessage: note } } : {};
     }
     case "stop": {
       if (!standAside && ws) {
         handoff(handoffInput("Stop", payload), ws);
-        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "Stop", decision: "allow", durationMs: performance.now() - t0 }, ws);
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: "Stop", decision: "allow", ...actorPatch, durationMs: performance.now() - t0 }, ws);
       }
       return {};
     }
@@ -248,13 +258,14 @@ export function handle(hook, payload) {
 
 async function main() {
   const hook = process.argv[2] ?? "";
+  const envSub = process.env.HARNESS_ACTOR === "sub";
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
   let answer;
   try {
     if (PRE_TOOL.has(hook)) {
       if (!raw.trim()) {
-        safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON }, process.cwd());
+        safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", ...(envSub ? { actor: "sub" } : {}), reason: FAIL_CLOSED_REASON }, process.cwd());
         answer = denyRaw(FAIL_CLOSED_REASON);
       } else {
         const parsed = JSON.parse(raw);
@@ -265,7 +276,7 @@ async function main() {
     }
   } catch {
     if (PRE_TOOL.has(hook)) {
-      safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", reason: FAIL_CLOSED_REASON }, process.cwd());
+      safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", ...(envSub ? { actor: "sub" } : {}), reason: FAIL_CLOSED_REASON }, process.cwd());
       answer = denyRaw(FAIL_CLOSED_REASON);
     } else {
       answer = {};

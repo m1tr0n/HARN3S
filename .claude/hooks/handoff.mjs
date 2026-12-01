@@ -273,11 +273,11 @@ function ago(ms) {
   return h < 48 ? `${h} h` : `${Math.round(h / 24)} days`;
 }
 
-/** Antigravity's plan files (`task.md`, `implementation_plan.md`) tails if written. */
+/** Antigravity's plan files (`task.md`, `implementation_plan.md`, `legaltech_kz_plan.md`) tails if written. */
 function antigravityPlans(dir) {
   if (!dir) return [];
   const plans = [];
-  for (const name of ["task.md", "implementation_plan.md"]) {
+  for (const name of ["task.md", "implementation_plan.md", "legaltech_kz_plan.md"]) {
     const file = path.join(dir, name);
     if (!existsSync(file)) continue;
     try {
@@ -286,6 +286,22 @@ function antigravityPlans(dir) {
     } catch {}
   }
   return plans;
+}
+
+/** Extracts substantive `## 🚫 Dead ends (ruled out)` entries from `docs/SESSION.md` (Pattern 19). */
+function extractSessionDeadEnds(root = ROOT) {
+  const sessionFile = path.join(root, "docs", "SESSION.md");
+  if (!existsSync(sessionFile)) return "";
+  try {
+    const raw = readFileSync(sessionFile, "utf8");
+    const m = raw.match(/(?:^|\r?\n)## 🚫 Dead ends \(ruled out\)\r?\n([\s\S]*?)(?=\r?\n## |$)/);
+    if (!m) return "";
+    const body = m[1].trim();
+    if (!body || /^(?:-\s*)?none\.?$/i.test(body)) return "";
+    return clipMarkdown(redactSecrets(body), 400, false);
+  } catch {
+    return "";
+  }
 }
 
 export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
@@ -369,6 +385,7 @@ export function writeStageCheckpoint({
   gateFn = null,
   nextSteps = [],
   artifacts = [],
+  deadEnds = [],
   summary = "",
   now = Date.now(),
 } = {}) {
@@ -448,6 +465,7 @@ export function writeStageCheckpoint({
     verifiedGates,
     remainingSteps: cleanList(nextSteps, 8, 140),
     artifacts: cleanList(artifacts, 6, 160),
+    deadEnds: cleanList(deadEnds, 6, 180),
   };
   const cpPath = resolveCheckpointPath(wsRoot);
   writePointerAtomic(cpPath, checkpoint);
@@ -462,6 +480,7 @@ function formatCheckpointSection(cp) {
   if (Array.isArray(cp.verifiedGates) && cp.verifiedGates.length > 0) parts.push(`Verified gates: ${cp.verifiedGates.slice(-4).join(" | ")}`);
   if (Array.isArray(cp.remainingSteps) && cp.remainingSteps.length > 0) parts.push(`Next steps: ${cp.remainingSteps.join(" -> ")}`);
   if (Array.isArray(cp.artifacts) && cp.artifacts.length > 0) parts.push(`Artifacts: ${cp.artifacts.join(", ")}`);
+  if (Array.isArray(cp.deadEnds) && cp.deadEnds.length > 0) parts.push(`Dead ends (do not retry): ${cp.deadEnds.join("; ")}`);
   return parts.join("\n");
 }
 
@@ -507,9 +526,13 @@ export function handle(input, now = Date.now(), root = ROOT, opts = {}) {
       }
       note = buildNote({ ...prev, plans }, parsed, now, root);
     }
-    if (checkpoint) {
-      const cpBlock = formatCheckpointSection(checkpoint);
-      const combined = note ? `${cpBlock}\n---\n${note}` : cpBlock;
+    const sessionDeadEnds = extractSessionDeadEnds(root);
+    const parts = [];
+    if (checkpoint) parts.push(formatCheckpointSection(checkpoint));
+    if (sessionDeadEnds) parts.push(`Dead ends in SESSION.md (ruled out — do not retry):\n${sessionDeadEnds}`);
+    if (note) parts.push(note);
+    if (parts.length > 0) {
+      const combined = parts.join("\n---\n");
       note = combined.length > NOTE_LIMIT ? combined.slice(0, NOTE_LIMIT - 1) + "…" : combined;
     }
   }
@@ -559,6 +582,7 @@ async function main() {
         gateCmd: val("--gate"),
         nextSteps: val("--next") ? val("--next").split(/[;\n]+/) : [],
         artifacts: val("--artifacts") ? val("--artifacts").split(",") : [],
+        deadEnds: val("--dead-ends") ? val("--dead-ends").split(/[;\n]+/) : [],
         summary: val("--summary") || "",
       });
     }

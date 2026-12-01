@@ -1,5 +1,5 @@
 interface:
   display_name: "rcc-compaction"
-  short_description: "Recurrent Context Compression (RCC) for docs/SESSION.md with SHA-256 provenance digest."
+  short_description: "Recurrent Context Compression (RCC) & Pattern 19 Dead-End Compaction for docs/SESSION.md."
 policy:
   allow_implicit_invocation: false

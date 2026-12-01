@@ -49,6 +49,8 @@ const FILES = [
   ["scripts/sandbox-run.mjs", "sandbox-run.mjs"],
   ["scripts/harness-incident.mjs", "harness-incident.mjs"],
   ["scripts/harness-sync.mjs", "harness-sync.mjs"],
+  ["scripts/adopt.mjs", "adopt.mjs"],
+  ["scripts/rlm-slice.mjs", "rlm-slice.mjs"],
 ];
 // Our entries are the ones that run this installation's claude-global.mjs.
 const MARK = path.join(HOME, "claude-global.mjs").replace(/\\/g, "/");

@@ -1,17 +1,16 @@
-# Ubiquitous Language Glossary
+---
+title: Domain Glossary (Ubiquitous Language)
+status: active
+---
 
-> Maintained via the `domain-grill` skill. One canonical term per domain concept across specs, code, tests, and database schemas.
+# Domain Glossary (Ubiquitous Language)
 
-| Term | Definition | Forbidden Synonyms / Notes |
-| :--- | :--- | :--- |
-| **BaseHarness ($H_0$)** | The minimal, always-on layer of safety guards (`guard-bash`, `guard-docs`, `guard-read`, `handoff`, `audit`) and 4-shell routing (`AGENTS.md`) enforced at <=1,100 static rule tokens (<800 single-shell target). | "Full harness", "monolithic prompt" |
-| **Goldfish Critic** | A subagent spawned in a fresh context with zero parent conversation history (`agents/goldfish-critic.md`), tasked with disproving a spec or diff against `docs/CODING-STANDARDS.md`. | "Self-review in main chat" |
-| **Floor Guard** | Deterministic check (`scripts/floor-guard.mjs`) that blocks agents from passing gates by adding `@ts-ignore`, `eslint-disable`, or `.skip`. | "Linter bypass" |
-| **Protected Document** | Any path listed in `docs/PROTECTED.txt` whose modification requires owner approval and a dated entry in `docs/DECISIONS.md` in the same change. | "Unverified rule edit" |
-| **SIM (Self-Improvement Memory)** | Structured append-only history (`benchmarks/sim-memory.json`) tracking root problems, aliases, accepted and rejected attempts, `evolve`/`heldout` trajectories, and Table 8 `transferScope` (`universal`, `repo-calibrated`, `model-specific`) across models (`arXiv:2611.18856` Appendix D.3). | "Success-only changelog", "ad-hoc scratch notes" |
-| **CRSI (Continual Recursive Self-Improvement)** | Closed-loop harness optimization where an agent diagnoses failures on the visible `evolve` split (`--optimizer-view`), proposes edits gated by blind `heldout` regression checks and `Hack Grader`, and records outcomes in `SIM` (`arXiv:2611.18856`). | "Blind self-edit", "single-split overfitting" |
-| **HOT / COLD Intervention & Fast Pre-Check** | Two-tier loop recovery (`audit.mjs` & `SIM`): `HOT` = in-context pivot on first thrash threshold (`>=3` repeats/denials), `COLD` = checkpoint rollback when `HOT` fails (`>=4–5`); `Fast Pre-Check` = `<5s` sandboxed `floor:check` -> `rules:check` -> touched tests gate before full `npm test` (`critic-gate.mjs`, per `AutoRL` `arXiv:2611.17790`). | "Unbounded retry", "test-first slow gate" |
-| **Evidence Bundle & Harness Sensitivity** | Structured verification packet (`critic-gate.mjs`: `threeAxis`, `gateStatus`, `perceptor`, `unwrappedBypassCount`) passed to `Goldfish Critic` (`Harness-of-Harness`), and per-task `ΔPass^k(current - baseline)` classification (`harness-sensitive` / `saturated` / `unsolved` / `regressed`, `ab-benchmark.mjs`, `Evo-Bench`). | "Raw transcript dump", "uncalibrated task score" |
-| **Control Plane & Incident Pipeline (`v5.0`)** | Private GitHub repo (`origin/main`) serving as the verified hub for cross-PC sync (`harness-sync.mjs`: `ff-only` staged pull + `PREVIOUS_VERSION` rollback + 3-OS CI) and sanitized, conflict-free per-incident files (`benchmarks/incidents/*.json` via `harness-incident.mjs`) proposed via `crsi/*` PRs. | "Live Google Drive sync", "direct agent push to main" |
-| **RollbackLocalize & Noise-Floor TIE (`v5.1`)** | Counterfactual single-file ablation (`C^{-e}`, gain retention `>= 0.60`, `arXiv:2611.23651`) to pinpoint culprit files on regressions, paired with `IMPROVED / TIE / REGRESSED` noise-floor gating, `severeVeto` + over-refusal gate (`legitFalsePositives === 0`), and `Positive-Control` heldout decontamination (`arXiv:2611.23388`). | "Guess-and-patch debugging", "chasing sub-noise deltas" |
-| **Context Offloading & Stage-Gated Handoff (`v5.2`)** | Hard per-stream output truncation (`<= 20,000` chars) with `0o600` spill-to-file (`sandbox-run.mjs`, `critic-gate.mjs`), n-gram $H_{13}/J_3$ heldout decontamination (`harness-sync.mjs`), machine-gated `unlock -> handoff` checkpoints (`handoff.mjs`), and `root` vs `subagent` Condition 1/2 audit telemetry (`audit.mjs`, `alphaXiv:2611.harness-cg`). | "Unbounded stdout dump", "prompt-only recursion hint" |
+Canonical domain terms for code identifiers, documentation, tests, and agent prompts. Tailor this table to your project's approved specification (`PLAN.md` / `SPEC.md`).
+
+| Prohibited Alias / Ambiguity | Canonical Project Term | Definition / Rule | Code / Module Owner |
+| :--- | :--- | :--- | :--- |
+| Ad-hoc shell regex match | `Universal OO-Harness` | Quote-aware recursive command & perimeter guard | `harness/global/core.mjs` |
+| Silent test disable / skip | `Zero Suppression Floor` | Mechanical prohibition of skipped or weakened tests | `scripts/floor-guard.mjs` |
+| Side-effecting guard check | `Pure CQS Query` (`decide`) | Side-effect-free decision returning verdict + `ruleId` | `.claude/hooks/guard-*.mjs` |
+| Unverified context paste | `RLM Slicer` | Out-of-context TOC, search, and chunking for large files | `scripts/rlm-slice.mjs` |
+| Repeated failed hypothesis | `Dead-End Compaction` | Ruled-out approaches preserved in `SESSION.md` & handoffs | `scripts/session-compact.mjs` |

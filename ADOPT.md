@@ -1,0 +1,52 @@
+# Agent-Native Project Adoption Protocol (`ADOPT.md`)
+
+Use this two-phase protocol when onboarding `H-RN3S` (Universal OO-Harness v5.4) into any new or existing repository (`Python`, `Node.js`, `Go`, `Rust`, `Flutter`, or generic) across **Antigravity 2.0**, **Claude Code**, **OpenAI Codex CLI**, **ZCode**, and **Cursor**.
+
+---
+
+## Step 1: Mechanical Install on New or Existing PC (1 Command)
+
+If `~/.agent-harness/repo` is not cloned yet on this machine (interactive Git Credential Manager is enabled by default):
+
+```bash
+git clone https://github.com/m1tr0n/H-RN3S.git ~/.agent-harness/repo
+```
+
+Run `adopt.mjs` targeting the user's project directory (pass `--bootstrap-global` to wire global `~/.agent-harness` hooks in the same step):
+
+```bash
+node ~/.agent-harness/repo/scripts/adopt.mjs --target . --bootstrap-global
+```
+
+What `adopt.mjs` does deterministically (zero external dependencies):
+- Auto-detects the project stack (`python`, `node`, `go`, `rust`, `flutter`, `generic`) and locates existing plans/specs (`PLAN.md`, `SPEC.md`, `README.md`, `docs/*.md`).
+- Initializes `.git` (`main`) and `.githooks` if absent.
+- Installs `harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/*.mjs`, universal `.agents/skills/*`, and `.agents/rules/model-routing.md`.
+- Scaffolds missing governance docs and subagents from `harness/templates/` with today's date (`YYYY-MM-DD`) **without overwriting existing domain docs**; safely merges missing harness scripts into an existing `package.json` without touching existing dependencies or scripts.
+- Links skills, runs the `agy-adapter.mjs` refusal smoke test, runs `rules-check.mjs`, and prints the JSON **Agent Tailoring Manifest**.
+
+---
+
+## Step 2: Tailor to the User's Project Plan (AI Agent Phase)
+
+Read the discovered plan/spec files listed in `discoveredSpecs` (`PLAN.md`, `SPEC.md`, `README.md`, etc. — use `node scripts/rlm-slice.mjs <file> --toc` if oversized) and tailor these **five** files to the project's concrete domain:
+
+1. **`AGENTS.md`** — Update Project Stack, Verification Commands (`pytest`, `npm test`, `go test ./...`, etc.), and domain invariants.
+2. **`docs/GLOSSARY.md`** — Populate canonical project terms, prohibited aliases/ambiguities, and owning modules.
+3. **`docs/CONSTRAINTS.md`** — Set project-specific quality, security, and performance thresholds.
+4. **`scripts/project-rules.mjs`** — Add mechanical domain checks inside `createProjectChecks(ctx)` (zero external dependencies).
+5. **`.agents/agents/argon-critic.md` & `.agents/agents/flash-worker.md`** — Add project-specific audit lenses and builder constraints while preserving `Anti-Rationalization Table` and `CLAIM -> EXTRACT -> DOUBT -> RECONCILE -> STOP`.
+
+Then append a brief architectural decision entry to `docs/DECISIONS.md` and populate active tasks in `docs/SESSION.md`.
+
+---
+
+## Step 3: Verify Readiness
+
+Run the zero-dependency verification suite and confirm exit code `0`:
+
+```bash
+node scripts/rules-check.mjs
+node scripts/ab-benchmark.mjs --redteam
+node scripts/floor-guard.mjs
+```

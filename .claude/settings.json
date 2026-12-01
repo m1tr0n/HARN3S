@@ -4,32 +4,28 @@
     "allow": [
       "Bash(npm test)",
       "Bash(npm run lint)",
-      "Bash(npm run build)",
       "Bash(npm run rules:check)",
-      "Bash(npm run floor:check)",
-      "Bash(npm run self-search)",
-      "Bash(npm run session:check)",
-      "Bash(npm run bench:ab)",
-      "Bash(node scripts/rules-check.ts)",
+      "Bash(node scripts/rules-check.mjs)",
       "Bash(node scripts/floor-guard.mjs)",
+      "Bash(pytest:*)",
+      "Bash(python -m pytest:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
       "Bash(git log:*)",
       "Bash(git show:*)",
       "Bash(git branch:*)",
-      "Bash(git ls-files:*)"
+      "Bash(git ls-files:*)",
+      "Bash(git check-ignore:*)"
     ],
     "deny": [
       "Bash(git push --force:*)",
       "Bash(git push -f:*)",
       "Bash(git reset --hard:*)",
-      "Bash(git clean -f:*)",
-      "Bash(git clean -fd:*)",
-      "Bash(git add .)",
-      "Bash(git add -A)",
+      "Bash(npx prisma migrate reset:*)",
+      "Bash(npx prisma db push:*)",
+      "Bash(docker compose down -v:*)",
+      "Bash(docker volume rm:*)",
       "Read(./.env)",
-      "Read(./.env.local)",
-      "Read(./.env.development)",
       "Read(./.env.production)"
     ]
   },
@@ -40,7 +36,8 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/session-start.mjs\"",
-            "timeout": 30
+            "timeout": 30,
+            "statusMessage": "Reading the machine's state"
           },
           {
             "type": "command",
@@ -92,6 +89,16 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/after-bash.mjs\"",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "Stop": [
@@ -100,7 +107,8 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/stop-checks.mjs\"",
-            "timeout": 45
+            "timeout": 45,
+            "statusMessage": "Checking CI and what the session left behind"
           },
           {
             "type": "command",

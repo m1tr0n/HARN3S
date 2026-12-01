@@ -24,16 +24,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "./audit.mjs";
 import {
   FAIL_CLOSED_REASON,
+  REFUSAL_RULES,
   SECRET_READ,
+  classifyCommandRefusal,
+  classifyWriteRefusal,
   extractReadCandidates,
   gitLine,
   handoff,
   isSecretPath,
   loadProtectedPaths,
   reasonFor,
-  refusalFor,
   sandboxRequirementFor,
-  writeRefusalFor,
 } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -154,11 +155,11 @@ export function handle(hook, input) {
     case "guard-command": {
       const command = String(input?.tool_input?.command ?? "");
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
-      const why = refusalFor(command, { protectedPaths, root: ws });
-      if (why) {
+      const refusal = classifyCommandRefusal(command, { protectedPaths, root: ws });
+      if (refusal) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
-        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: why, command, durationMs: performance.now() - t0 }, auditRoot);
-        const res = deny(why);
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, reason: refusal.reason, command, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(refusal.reason);
         if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
         return res;
       }
@@ -196,7 +197,7 @@ export function handle(hook, input) {
       const targetRel = candidates[0] || "";
       if (candidates.some(isSecretPath)) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
-        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(SECRET_READ);
         if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
         return res;
@@ -209,11 +210,11 @@ export function handle(hook, input) {
       const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
-      const why = writeRefusalFor(target, root, { hasDecision: () => hasPendingDecision(root) });
-      if (why) {
+      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => hasPendingDecision(root) });
+      if (refusal) {
         const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
-        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", reason: why, targetRel: target, durationMs: performance.now() - t0 }, root);
-        return denyRaw(anomaly?.warning ? `${why}\n${anomaly.warning}` : why);
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, reason: refusal.reason, targetRel: target, durationMs: performance.now() - t0 }, root);
+        return denyRaw(anomaly?.warning ? `${refusal.reason}\n${anomaly.warning}` : refusal.reason);
       }
       safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "allow", targetRel: target });
       safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", targetRel: target, durationMs: performance.now() - t0 }, root);

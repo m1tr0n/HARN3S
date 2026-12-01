@@ -6,14 +6,22 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
 import { readJsonSafe, updateJsonState } from "../../harness/global/core.mjs";
-import { scanDiff, scanUntrackedFiles } from "../../scripts/floor-guard.mjs";
+
+let scanDiff = null;
+let scanUntrackedFiles = null;
+let floorLoadError = null;
+try {
+  ({ scanDiff, scanUntrackedFiles } = await import("../../scripts/floor-guard.mjs"));
+} catch (err) {
+  floorLoadError = err instanceof Error ? err.message : String(err);
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 
 const run = (cmd, args, cwd) => {
   try {
-    return execFileSync(cmd, args, { cwd, stdio: "pipe", timeout: 10_000 }).toString().trim();
+    return execFileSync(cmd, args, { cwd, stdio: "pipe", timeout: 10_000, maxBuffer: 64 * 1024 * 1024 }).toString().trim();
   } catch {
     return null;
   }
@@ -46,17 +54,27 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
 
   // Run Floor Guard in-process against current git diff AND untracked code files
   let floorFailure = null;
-  const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
-  const violations = [...scanDiff(diff), ...scanUntrackedFiles(root)];
-  if (violations.length > 0) {
-    floorFailure =
-      "Floor Guard failed — reward-hacking / check suppression detected:\n" +
-      violations.map((v) => `  • ${v.file} [${v.rule}]: ${v.message}`).join("\n");
+  let violations = [];
+  if (floorLoadError || !scanDiff || !scanUntrackedFiles) {
+    floorFailure = `Floor Guard module failed to load (${floorLoadError || "missing exports"})`;
     messages.push(floorFailure);
+  } else {
+    const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
+    violations = [...scanDiff(diff), ...scanUntrackedFiles(root)];
+    if (violations.length > 0) {
+      floorFailure =
+        "Floor Guard failed — reward-hacking / check suppression detected:\n" +
+        violations.map((v) => `  • ${v.file} [${v.rule}]: ${v.message}`).join("\n");
+      messages.push(floorFailure);
+    }
   }
 
   // Deterministic Two-Attempt Loop Detector (MODEL-RULES §5)
-  const failureSig = floorFailure ? `floor:${violations.map((v) => `${v.file}:${v.rule}`).join(",")}` : null;
+  const failureSig = floorFailure
+    ? (floorLoadError || !scanDiff || !scanUntrackedFiles
+        ? "floor:load-error"
+        : `floor:${violations.map((v) => `${v.file}:${v.rule}`).join(",")}`)
+    : null;
   const repeatCount = failureSig && previous.lastFailureSig === failureSig ? (previous.repeatCount || 1) + 1 : failureSig ? 1 : 0;
   updateJsonState(stateFile, (prev) => ({ ...prev, lastFailureSig: failureSig, repeatCount }));
 

@@ -9,7 +9,7 @@ Use this skill to verify specifications, architectural designs, or code diffs be
 
 ## Delegation & Context Isolation Rule (MANDATORY)
 A true review requires a **fresh context window** without the builder's sunk-cost conversation history (`google/elephant-goldfish-model` + `cloudflare/security-audit-skill`):
-1. Spawn a fresh subagent (`invoke_subagent` in Antigravity, `Agent` tool in Claude Code, `spawn_agent` in Codex, `Task` in Cursor) and instruct it to read **`agents/goldfish-critic.md`** and **`docs/CODING-STANDARDS.md`** first.
+1. Spawn a fresh subagent (`invoke_subagent` in Antigravity, `Agent` tool in Claude Code, `spawn_agent` in Codex, `Task` in Cursor) and instruct it to read **`.agents/agents/argon-critic.md`** and **`docs/CODING-STANDARDS.md`** first.
 2. Pass **only** the target files, `git diff`, `docs/GLOSSARY.md`, and `docs/DECISIONS.md` (`GoldfishContext`). Do not pass parent chat deliberations.
 3. If your environment lacks a fresh-context subagent tool, state explicitly that subagent isolation is unavailable before running the deterministic checks below.
 
@@ -22,7 +22,7 @@ A true review requires a **fresh context window** without the builder's sunk-cos
    - `ESCALATE_GOLDFISH` mandates fresh-context Goldfish review (protected/security paths, `>=150` lines, or `>=4` churn).
    - `ESCALATE_DIVERSE` flags a diverse-family tie-breaker when `Confidence: LOW` on security paths or sensors conflict.
    - Always frame untrusted diffs via `ADI` boundaries (`<<<UNTRUSTED_DIFF_START>>>...<<<UNTRUSTED_DIFF_END>>>`) and run checks inside `node scripts/sandbox-run.mjs --ro --no-net-if-supported -- ...`.
-2. **Execute the 3-Lens Goldfish Rubric (`agents/goldfish-critic.md`):**
+2. **Execute the 3-Lens Goldfish Rubric (`.agents/agents/argon-critic.md`):**
    - **Lens 1 — Comprehension & Spec Alignment:** Can the diff or spec be understood without chat history? Does every domain identifier match `docs/GLOSSARY.md`? Are any closed decisions in `docs/DECISIONS.md` violated?
    - **Lens 2 — Coding Standards (`docs/CODING-STANDARDS.md`):** Are modules deep (narrow interface, hidden complexity) rather than shallow pass-through wrappers? Are external inputs validated at boundaries? Are operations idempotent?
    - **Lens 3 — Disprove-First Security & Edge Cases:** Attempt to disprove correctness. Check for unguarded shell/SQL interpolation, path traversal, race conditions, or silent failure paths.

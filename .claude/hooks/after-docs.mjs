@@ -12,13 +12,6 @@
 // **2. The rule checker.** When the file is `docs/SESSION.md` or one of the
 // protected documents, run it and hand the result straight back.
 //
-// Why: `rules:check` already guards both, and it runs at commit time. That is
-// too late to be cheap. `SESSION.md` has a 4000-character cap, and on
-// 2026-09-05 it was exceeded three times in one session — each time discovered
-// by a separate manual run, each time costing a round trip. A protected file
-// edited without a DECISIONS entry has the same shape: correct guard, found at
-// the wrong moment.
-//
 // Never blocks. The verdict is injected as context so the next thing the model
 // reads is the failure, which is the whole point.
 //
@@ -33,10 +26,6 @@ import { loadProtectedPaths } from "../../harness/global/core.mjs";
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
-// Text this repository writes. Binary is excluded by extension rather than by
-// sniffing: `.gitattributes` already lists the binary types (png, jpg, webp,
-// ico, pdf, dump, gz, onnx) as `-text`, and a converter that guesses is a
-// converter that will one day corrupt a model file.
 const TEXT_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md", ".txt",
   ".yml", ".yaml", ".css", ".html", ".sh", ".sql", ".prisma", ".env",
@@ -48,39 +37,20 @@ function normaliseLineEndings(file) {
   const ext = path.extname(file) || path.basename(file);
   if (!TEXT_EXTENSIONS.has(ext)) return false;
   try {
-    if (statSync(file).size > 2_000_000) return false; // not worth rewriting
+    if (statSync(file).size > 2_000_000) return false;
     const raw = readFileSync(file);
-    if (!raw.includes(13)) return false; // no CR at all
+    if (!raw.includes(13)) return false;
     const fixed = Buffer.from(raw.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
     if (fixed.equals(raw)) return false;
     writeFileSync(file, fixed);
     return true;
   } catch {
-    return false; // a file we cannot rewrite is not this hook's business
+    return false;
   }
 }
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 
-/**
- * Did this `Write` rewrite a file that wanted an edit?
- *
- * `MODEL-RULES §4` says it in prose — "changing less than ~30% of a file, edit
- * in place, do not rewrite the whole file" — and nothing has ever checked it.
- * It is also the single most expensive habit measured in the token-economy
- * review (`docs/DECISIONS.md`, 2026-09-11): output tokens are the dearest ones,
- * and a whole-file rewrite pays for every line that did not change.
- *
- * Measured against HEAD rather than against the previous content, because the
- * previous content is gone by the time a PostToolUse hook runs. That makes the
- * number a cumulative one — this file versus its last commit — which is the
- * honest reading of "how much of this file actually differs". A new or
- * untracked file has nothing to compare against and is never reported.
- *
- * Advisory only. The 30% line is a judgement, and `§4` allows the rewrite when
- * it is genuinely simpler; a hook that blocked here would be enforcing a
- * heuristic against a rule that explicitly has an exception.
- */
 function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
   if (toolName !== "Write") return null;
   const git = (args) => {
@@ -92,21 +62,19 @@ function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
       return null;
     }
   };
-  if (git(["ls-files", "--error-unmatch", "--", rel]) === null) return null; // untracked or new
+  if (git(["ls-files", "--error-unmatch", "--", rel]) === null) return null;
   const numstat = git(["diff", "--numstat", "HEAD", "--", rel]);
-  if (!numstat) return null; // identical to HEAD: nothing was really rewritten
+  if (!numstat) return null;
   const [added, deleted] = numstat.split("\n")[0].split("\t");
-  if (added === "-" || deleted === "-") return null; // binary
+  if (added === "-" || deleted === "-") return null;
   let total = 0;
   try {
     total = readFileSync(absolute, "utf8").split("\n").length;
   } catch {
     return null;
   }
-  // A modification shows up as one added and one deleted line, so half the sum
-  // approximates the lines that actually differ.
   const changed = Math.round((Number(added) + Number(deleted)) / 2);
-  if (total < 40) return null; // §2: a short file may be rewritten whole
+  if (total < 40) return null;
   const share = changed / total;
   if (share >= 0.3) return null;
   return (
@@ -117,17 +85,6 @@ function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
   );
 }
 
-// The checker is invoked as `node node_modules/tsx/dist/cli.mjs
-// scripts/rules-check.ts` — the same thing `npm run rules:check` does, minus
-// npm.
-//
-// Not `npm`: on Windows npm is `npm.cmd`, and recent Node refuses to spawn a
-// `.cmd` without a shell, while spawning WITH a shell prints a deprecation
-// warning on every hook run. The first version of this file used npm and threw
-// on every invocation, so the hook reported "rules:check is RED" with an empty
-// list of failures while the checker was in fact green. A check that cannot run
-// must never render a verdict — that is INCIDENTS #49 and #62 in one line — so
-// the failure branch below now distinguishes the two.
 function makeResult(text) {
   return {
     status: 0,
@@ -179,12 +136,23 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
     return emit(crlf);
   }
 
-  const checker = path.join(root, "scripts", "rules-check.ts");
+  const checkerMjs = path.join(root, "scripts", "rules-check.mjs");
+  const checkerTs = path.join(root, "scripts", "rules-check.ts");
+  const projectRulesTs = path.join(root, "scripts", "project-rules.ts");
   const tsx = path.join(root, "node_modules", "tsx", "dist", "cli.mjs");
-  if (!existsSync(checker)) return emit(null);
+
+  let args = null;
+  if (existsSync(projectRulesTs) && existsSync(tsx)) {
+    if (existsSync(checkerTs)) args = [tsx, checkerTs];
+    else if (existsSync(checkerMjs)) args = [tsx, checkerMjs];
+  } else if (existsSync(checkerMjs)) {
+    args = [checkerMjs];
+  } else if (existsSync(checkerTs)) {
+    args = existsSync(tsx) ? [tsx, checkerTs] : [checkerTs];
+  }
+  if (!args) return emit(null);
 
   try {
-    const args = existsSync(tsx) ? [tsx, checker] : [checker];
     execFileSync(process.execPath, args, {
       cwd: root,
       stdio: "pipe",

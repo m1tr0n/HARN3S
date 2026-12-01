@@ -1,10 +1,14 @@
+# Line endings are normalised to LF everywhere.
 * text=auto eol=lf
+
+# Binary assets must never be touched by the conversion.
 *.png -text
 *.jpg -text
 *.jpeg -text
 *.webp -text
 *.ico -text
 *.pdf -text
+*.docx -text
+*.dump -text
 *.gz -text
-*.xz -text
 *.onnx -text

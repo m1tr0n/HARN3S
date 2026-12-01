@@ -1,5 +1,5 @@
 interface:
   display_name: "protected-doc-change"
-  short_description: "Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md."
+  short_description: "Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md (Universa"
 policy:
   allow_implicit_invocation: false

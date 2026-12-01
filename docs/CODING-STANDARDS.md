@@ -1,24 +1,28 @@
-# Coding Standards & Review Rubric (Critic Context)
+---
+title: Engineering Standards & Goldfish Review Rubric
+status: active
+enforced_by: .agents/agents/argon-critic.md
+---
 
-> **Context Pressure Separation (`mattpocock/skills` + `google/elephant-goldfish-model`):**
-> This file is read primarily by the zero-context **Goldfish Critic** (`agents/goldfish-critic.md` / `maker-checker` skill) during code and specification review, when context pressure is low (inspecting only `git diff` and target files). Do not bloat `docs/MODEL-RULES.md` with language-specific style rules; add them here via `harness-optimizer`.
+# Engineering Standards (`CODING-STANDARDS.md`)
 
-## 1. Module Depth & Architecture (Ousterhout Principle)
-- **Prefer Deep Modules over Shallow Wrappers:** A module should have a narrow, simple interface hiding substantial implementation complexity. Reject pass-through functions, single-method wrapper classes, or premature abstractions that add indirection without hiding complexity.
-- **Explicit Boundaries:** Domain/business logic must not depend directly on transport (HTTP/CLI) or raw storage/UI details unless the project is a single-file script.
-- **Ubiquitous Language:** Identifiers (types, functions, DB columns, API fields) must use the exact terms defined in `docs/GLOSSARY.md`. Reject synonyms that split one concept into two names.
+Review rubric for zero-context antagonistic audits (`.agents/agents/argon-critic.md`) without bloating `AGENTS.md`.
 
-## 2. Type Safety & Error Handling
-- **Zero Unjustified Type Suppressions:** No `any` in TypeScript, untyped dicts where schemas belong, `@ts-ignore`, or unannotated `@ts-expect-error`.
-- **Fail Loudly at Boundaries:** Validate external inputs (CLI args, env vars, HTTP payloads, files, LLM outputs) at the boundary. Do not swallow errors in empty `catch {}` blocks unless explicitly documented as a best-effort non-critical path (such as telemetry).
-- **Idempotency:** Migrations, setup scripts, file linkers, and background jobs must be safe to run multiple times without duplicating state or failing on the second run.
+## 1. Deep Modules & Narrow Interfaces (`DESIGN-IT-TWICE`)
+- Encapsulate complex parsing, state management, and domain rules inside deep modules with narrow public APIs.
+- Compare at least two interface designs before implementing non-trivial modules; reject shallow pass-through wrappers.
 
-## 3. Testing & Verification Quality
-- **Behavior Over Implementation:** Tests must assert observable inputs/outputs and invariants, not internal mock call counts that break on every refactor.
-- **Boundary-Pinned Guards:** Every safety detector, parser, or filter must be tested with both a **positive trigger** (bad input is caught) and a **negative trigger** (valid input passes), so a silent regex break never looks like "all green".
-- **No Floor Violations:** Reject any diff that passes tests by adding `.skip`, `.todo`, commenting out assertions, or weakening linter rules (`npm run floor:check`).
+## 2. Command-Query Separation (CQS) & `REFUSAL_RULES`
+- Keep decision queries (`decide()`, `classifyCommandRefusal()`, `classifyWriteRefusal()`) pure and side-effect free.
+- Isolate filesystem writes, audit appends, and process spawning inside explicit command wrappers (`evaluate()`, `handle()`).
+- Encode every policy denial using canonical `REFUSAL_RULES` identifiers and clear remediation text.
 
-## 4. Security & Secrets Hygiene
-- Never log, return, or hardcode secrets, tokens, or raw PII.
-- Use `execFileSync` / `spawnSync` with argument arrays rather than shell string interpolation whenever executing external commands with variable inputs.
-- Enforce path traversal checks (`path.resolve` + prefix verification) when handling dynamic file paths.
+## 3. Boundary Validation & Fail-Closed Security
+- Validate all external inputs, CLI arguments, file paths, and structured payloads at module boundaries.
+- Security guards fail closed on malformed or empty inputs; never leak secrets or host user paths into logs or commits.
+
+## 4. Zero Suppression Floor
+- Prohibited across all languages: `@ts-ignore`, `@ts-nocheck`, bare `@ts-expect-error`, `eslint-disable`, `biome-ignore`, `.skip` / `.only` / `.todo`, `pytest.skip`, `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.importorskip`, `t.Skip`, `#[ignore]`, leftover `debugger` / `breakpoint()`, and early `exit(0)` inside tests.
+
+## 5. Live Hook Atomicity
+- Modules imported dynamically by `PreToolUse` / `PostToolUse` hooks (`harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/floor-guard.mjs`) must be updated atomically in a single `write_file(Overwrite: true)` call after reading the full file, never split across partial edits that could leave intermediate syntax errors during live tool execution.

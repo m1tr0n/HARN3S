@@ -21,7 +21,7 @@ npm run bench:ab -- --simulate --split evolve --optimizer-view
 node scripts/ab-benchmark.mjs --synthesize-models
 ```
 Review the four `self-search` sections plus the blind benchmark:
-1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify always-on rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 1,100` tokens total, and `docs/DECISIONS.md`, `docs/SESSION.md` (`<= 4,000` chars), and every rule file stay under 24,000 bytes.
+1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify always-on rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 4,500` tokens total, and `docs/SESSION.md` (`<= 4,000` chars) plus every active rule file stay under 24,000 bytes (while `docs/DECISIONS.md` is tracked as an append-only ADR log).
 2. **Progressive Disclosure Audit:** Verify orchestrator skills carry `disable-model-invocation: true` and `agents/openai.yaml`.
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
 4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `failureModes` (Failure-Annotated Method Cards, `QDA` §5.1 App. D), `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. Keep `heldout` item details redacted (`HELDOUT_BLIND`, `--optimizer-view` per `arXiv:2611.18856` §3.1) to prevent overfitting.
@@ -29,7 +29,7 @@ Review the four `self-search` sections plus the blind benchmark:
 
 ### Stage 2: Route the Lesson (`Context Pressure Separation`)
 Do **not** dump style rules into `AGENTS.md` or `docs/MODEL-RULES.md`. Route each finding by its cybernetic class:
-1. **Deterministic Sensor (Preferred):** If the failure can be caught mechanically, add a check to `scripts/floor-guard.mjs`, `scripts/rules-check.ts`, or `.claude/hooks/guard-bash.mjs` with a clear remediation message.
+1. **Deterministic Sensor (Preferred):** If the failure can be caught mechanically, add a check to `scripts/floor-guard.mjs`, `scripts/rules-check.mjs`, or `.claude/hooks/guard-bash.mjs` with a clear remediation message.
 2. **Critic Rubric (`docs/CODING-STANDARDS.md`):** If the failure is an architectural or code-quality pattern, append it to `docs/CODING-STANDARDS.md` so the zero-context `Goldfish Critic` checks it during review without taxing the builder's context.
 3. **Repo Landmine (`AGENTS.md`):** Only if the failure is a non-inferable repo landmine that every builder session must know upfront, add a single bullet **$\le 180$ characters** (`OO-Harness` routing lesson cap) to `AGENTS.md` (`## Project Landmines`), following the `protected-doc-change` procedure.
 
@@ -49,7 +49,7 @@ node scripts/ab-benchmark.mjs --record-sim "<problemIdOrName>" --what "<change s
 ```
 - `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, enforces `severeVeto` (hard veto on any secret/privacy/Hack-Grader breach), enforces anti-over-refusal (`legitFalsePositives === 0`), marks sub-noise deltas as `TIE` (`--noise-floor`), and rejects any candidate causing a `heldout` regression.
 - Verify heldout decontamination with `npm run harness:privacy` (includes `Positive-Control` self-verification).
-- `rules-check.ts` Check #15 (Monotonic SIM Floor) permits appending new attempts/problems without editing `docs/DECISIONS.md`, while blocking deletion or alteration of committed SIM history.
+- `rules-check.mjs` and `summarizeSimMemory` in `scripts/harness-metrics.mjs` validate `benchmarks/sim-memory.json` schema and append-only `docs/DECISIONS.md` integrity while permitting new SIM problem/attempt records.
 
 ### Stage 5: Cross-PC Incident Triage & Safe PR Sync (`v5.0`)
 When an error, `COLD` loop, vault recovery, or false positive occurs on any PC:

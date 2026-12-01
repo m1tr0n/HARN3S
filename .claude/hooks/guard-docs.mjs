@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, writeRefusalFor } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, REFUSAL_RULES, classifyWriteRefusal } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -15,6 +15,17 @@ const DECISIONS = "docs/DECISIONS.md";
 
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
+
+function toTargetRel(target, root) {
+  if (!target) return "";
+  const raw = String(target).replace(/\\/g, "/");
+  try {
+    const baseRoot = root ? path.resolve(root) : process.cwd();
+    const rel = path.relative(baseRoot, path.resolve(baseRoot, raw)).split(path.sep).join("/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel) && !path.posix.isAbsolute(rel)) return rel;
+  } catch {}
+  return raw;
+}
 
 export function decisionsEntryAdded(root = DEFAULT_ROOT) {
   const decPath = path.join(root, DECISIONS);
@@ -49,43 +60,69 @@ export function decisionsEntryAdded(root = DEFAULT_ROOT) {
 }
 
 /**
- * Pure synchronous evaluator for both in-process adapter dispatch and CLI execution.
- * Returns `{ status: 0 | 2, output: object, stderr?: string }`.
+ * Pure synchronous Query function (Command-Query Separation).
+ * Computes the file-write guard verdict with zero disk/audit/anomaly side effects.
  */
-export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
-  const t0 = performance.now();
-  const shouldAudit = opts?.audit !== false;
+export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const sessionId = payload?.session_id || payload?.conversationId || "default";
   const shell = payload?.shell || "claude-code";
   const tool = String(payload?.tool_name ?? payload?.toolCall?.name ?? "Write");
   const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
   const target = input.file_path ?? input.TargetFile ?? input.Path ?? input.path;
+  const targetRel = toTargetRel(target, root);
+
   if (!target) {
-    if (shouldAudit) safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "allow", durationMs: performance.now() - t0 }, root);
-    return { status: 0, output: {} };
+    return {
+      decision: "allow",
+      status: 0,
+      ruleId: null,
+      reason: null,
+      rawReason: null,
+      targetRel: "",
+      sessionId,
+      shell,
+      tool,
+    };
   }
 
-  let why;
+  let refusal;
   try {
-    why = writeRefusalFor(target, root, { hasDecision: () => decisionsEntryAdded(root) });
+    const hasDecision = opts?.hasDecision !== undefined ? opts.hasDecision : () => decisionsEntryAdded(root);
+    refusal = classifyWriteRefusal(target, root, { hasDecision });
   } catch {
-    if (shouldAudit) safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "deny", reason: FAIL_CLOSED_REASON, targetRel: target, durationMs: performance.now() - t0 }, root);
-    return { status: 2, output: {}, stderr: FAIL_CLOSED_REASON };
-  }
-  if (!why) {
-    if (shouldAudit) {
-      safeAnomaly(root, sessionId, { hook: "guard-docs", tool, decision: "allow", targetRel: target });
-      safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "allow", targetRel: target, durationMs: performance.now() - t0 }, root);
-    }
-    return { status: 0, output: {} };
+    return {
+      decision: "deny",
+      status: 2,
+      ruleId: null,
+      reason: FAIL_CLOSED_REASON,
+      rawReason: FAIL_CLOSED_REASON,
+      targetRel,
+      sessionId,
+      shell,
+      tool,
+    };
   }
 
-  let reason = why;
-  if (why.includes("is protected (docs/PROTECTED.txt)")) {
+  if (!refusal) {
+    return {
+      decision: "allow",
+      status: 0,
+      ruleId: null,
+      reason: null,
+      rawReason: null,
+      targetRel,
+      sessionId,
+      shell,
+      tool,
+    };
+  }
+
+  let reason = refusal.reason;
+  if (refusal.ruleId === REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION) {
     reason = [
-      why,
+      refusal.reason,
       "",
-      "MODEL-RULES §6 — a protected file changes only with an explicit diff, the",
+      "MODEL-RULES §14 — a protected file changes only with an explicit diff, the",
       "owner's yes, and a dated DECISIONS entry in the same change. Do these first:",
       "",
       "  1. Read the target file and check docs/DECISIONS.md to ensure no closed decision is violated.",
@@ -95,12 +132,58 @@ export function evaluate(payload, root = DEFAULT_ROOT, opts = {}) {
       "The write is allowed as soon as the dated entry exists in docs/DECISIONS.md.",
     ].join("\n");
   }
-  if (shouldAudit) {
-    const anomaly = safeAnomaly(root, sessionId, { hook: "guard-docs", tool, decision: "deny", targetRel: target });
-    if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
-    safeAudit({ session: sessionId, shell, hook: "guard-docs", tool, decision: "deny", reason: why, targetRel: target, durationMs: performance.now() - t0 }, root);
+
+  return {
+    decision: "deny",
+    status: 2,
+    ruleId: refusal.ruleId,
+    reason,
+    rawReason: refusal.reason,
+    targetRel,
+    sessionId,
+    shell,
+    tool,
+  };
+}
+
+/**
+ * Command wrapper for both in-process adapter dispatch and CLI execution.
+ * Returns `{ status: 0 | 2, output: object, stderr?: string }`.
+ */
+export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
+  const t0 = performance.now();
+  const shouldAudit = opts?.audit !== false;
+  const verdict = decide(payload, root, opts);
+
+  if (verdict.decision === "allow") {
+    if (shouldAudit) {
+      if (verdict.targetRel) safeAnomaly(root, verdict.sessionId, { hook: "guard-docs", tool: verdict.tool, decision: "allow", targetRel: verdict.targetRel });
+      safeAudit({
+        session: verdict.sessionId,
+        shell: verdict.shell,
+        hook: "guard-docs",
+        tool: verdict.tool,
+        decision: "allow",
+        ruleId: verdict.ruleId,
+        ...(verdict.targetRel ? { targetRel: verdict.targetRel } : {}),
+        durationMs: performance.now() - t0,
+      }, root);
+    }
+    return { status: 0, output: {} };
   }
-  return { status: 2, output: {}, stderr: reason };
+
+  let reason = verdict.reason;
+  if (verdict.reason === FAIL_CLOSED_REASON) {
+    if (shouldAudit) safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-docs", tool: verdict.tool, decision: "deny", ruleId: verdict.ruleId, reason: FAIL_CLOSED_REASON, targetRel: verdict.targetRel, durationMs: performance.now() - t0 }, root);
+    return { status: 2, output: {}, ...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}), stderr: FAIL_CLOSED_REASON };
+  }
+
+  if (shouldAudit) {
+    const anomaly = safeAnomaly(root, verdict.sessionId, { hook: "guard-docs", tool: verdict.tool, decision: "deny", targetRel: verdict.targetRel });
+    if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
+    safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-docs", tool: verdict.tool, decision: "deny", ruleId: verdict.ruleId, reason: verdict.rawReason, targetRel: verdict.targetRel, durationMs: performance.now() - t0 }, root);
+  }
+  return { status: 2, output: {}, ...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}), stderr: reason };
 }
 
 function failClosed() {

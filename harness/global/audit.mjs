@@ -76,7 +76,17 @@ function normalizeDecision(raw) {
 
 function normalizeActor(event) {
   const raw = String(event?.actor ?? process.env.HARNESS_ACTOR ?? "").trim().toLowerCase();
-  if (raw === "sub" || raw === "subagent" || raw === "worker" || process.env.CLAUDE_SUBAGENT === "1") return "sub";
+  if (
+    raw === "sub" ||
+    raw === "subagent" ||
+    raw === "worker" ||
+    process.env.CLAUDE_SUBAGENT === "1" ||
+    event?.isSubagent === true ||
+    Boolean(String(event?.parentConversationId ?? "").trim()) ||
+    Boolean(String(event?.subagentType ?? "").trim())
+  ) {
+    return "sub";
+  }
   return "root";
 }
 
@@ -131,9 +141,11 @@ function readTailState(logPath) {
 }
 
 function fitAuditEntry(entry) {
+  const byteLen = () => Buffer.byteLength(JSON.stringify(entry), "utf8");
   const trimField = (key, minLen = 0, keepTail = false) => {
-    while (Buffer.byteLength(JSON.stringify(entry), "utf8") > MAX_AUDIT_LINE_BYTES && entry[key].length > minLen) {
-      const over = Buffer.byteLength(JSON.stringify(entry), "utf8") - MAX_AUDIT_LINE_BYTES;
+    if (typeof entry[key] !== "string") return;
+    while (byteLen() > MAX_AUDIT_LINE_BYTES && entry[key].length > minLen) {
+      const over = byteLen() - MAX_AUDIT_LINE_BYTES;
       const cut = Math.max(1, Math.min(entry[key].length - minLen, Math.ceil(over / 2)));
       entry[key] = keepTail ? entry[key].slice(cut) : entry[key].slice(0, entry[key].length - cut);
     }
@@ -144,6 +156,40 @@ function fitAuditEntry(entry) {
   trimField("tool", 8, false);
   trimField("hook", 8, false);
   trimField("shell", 4, false);
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    if (!entry.reason) delete entry.reason;
+    if (!entry.targetRel) delete entry.targetRel;
+    if (!entry.cmdDigest) delete entry.cmdDigest;
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    trimField("sandboxMode", 0, false);
+    if (!entry.sandboxMode) delete entry.sandboxMode;
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    trimField("session", 0, false);
+    trimField("tool", 0, false);
+    trimField("hook", 0, false);
+    trimField("shell", 1, false);
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    trimField("traceId", 8, false);
+    trimField("ruleId", 16, false);
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    delete entry.traceId;
+    delete entry.sandboxMode;
+    if (entry.gitHeadDirty === null) delete entry.gitHeadDirty;
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    trimField("cmdDigest", 8, false);
+    trimField("ruleId", 0, false);
+    if (!entry.ruleId) delete entry.ruleId;
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    delete entry.cmdDigest;
+    delete entry.actor;
+    delete entry.truncated;
+  }
   return JSON.stringify(entry);
 }
 
@@ -175,6 +221,8 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
 
     const traceId = extractTraceId(event);
     const sandboxMode = event?.sandboxMode ? sanitizeAuditText(event.sandboxMode).slice(0, 24) : "";
+    const rawRuleId = event?.ruleId != null ? sanitizeAuditText(event.ruleId).toUpperCase().slice(0, 36) : "";
+    const ruleId = /^[A-Z0-9_]{2,36}$/.test(rawRuleId) ? rawRuleId : "";
     const actor = normalizeActor(event);
     const truncated = Boolean(event?.truncated);
     const entry = {
@@ -185,6 +233,7 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
       hook: sanitizeAuditText(event?.hook || "unknown").slice(0, 24) || "unknown",
       tool: sanitizeAuditText(event?.tool || "").slice(0, 28),
       decision: normalizeDecision(event?.decision),
+      ...(ruleId ? { ruleId } : {}),
       reason: sanitizeAuditText(event?.reason ?? "").slice(0, 120),
       targetRel: normalizeTargetRel(event?.targetRel ?? event?.target ?? event?.file, wsRoot).slice(0, 80),
       cmdDigest,

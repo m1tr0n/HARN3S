@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Universal Cross-OS 1-Command Bootstrap for Universal OO-Harness (v5.0).
-// Clones/updates a private GitHub repository into `~/.agent-harness/repo` (space-free path),
+// Universal Cross-OS 1-Command Bootstrap for Universal OO-Harness (v5.4).
+// Clones/updates a private or public GitHub repository into `~/.agent-harness/repo` (space-free path),
 // wires skills + Antigravity/Claude Code global hooks, writes `~/.agent-harness/config.json`,
 // and runs refusal smoke checks.
 //
 // Usage:
-//   node scripts/bootstrap.mjs --remote <git-url> [--branch main] [--no-auto-pull]
-//   node scripts/bootstrap.mjs --local <checkout-dir> [--no-auto-pull]
+//   node scripts/bootstrap.mjs --remote <git-url> [--branch main] [--no-auto-pull] [--non-interactive]
+//   node scripts/bootstrap.mjs --local <checkout-dir> [--no-auto-pull] [--non-interactive]
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import os from "node:os";
@@ -17,14 +17,19 @@ import { machineHash } from "./harness-incident.mjs";
 import { saveSyncConfig, validateStagedCheckout } from "./harness-sync.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_REMOTE_URL = "https://github.com/m1tr0n/H-RN3S.git";
 const DEFAULT_HOME = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
 
 function run(cmd, args, opts = {}) {
+  const nonInteractive = Boolean(opts.nonInteractive) || process.env.CI === "true";
+  const env = { ...process.env, ...(opts.env || {}) };
+  if (nonInteractive) env.GIT_TERMINAL_PROMPT = "0";
+  else delete env.GIT_TERMINAL_PROMPT;
   return spawnSync(cmd, args, {
     encoding: "utf8",
     timeout: opts.timeout ?? 30_000,
     cwd: opts.cwd,
-    env: { ...process.env, ...(opts.env || {}), GIT_TERMINAL_PROMPT: "0" },
+    env,
   });
 }
 
@@ -43,6 +48,7 @@ export function bootstrapHarness({
   harnessHome = DEFAULT_HOME(),
   autoPull = true,
   checkIntervalHours = 6,
+  nonInteractive = process.argv.includes("--non-interactive") || process.env.CI === "true",
   installEnv = {},
 } = {}) {
   const home = path.resolve(harnessHome);
@@ -57,18 +63,19 @@ export function bootstrapHarness({
   }
   mkdirSync(home, { recursive: true });
   const repoDir = localDir ? path.resolve(localDir) : path.join(home, "repo");
+  const effectiveRemote = remoteUrl || (!localDir ? DEFAULT_REMOTE_URL : null);
 
   if (!localDir) {
-    if (!remoteUrl) {
+    if (!effectiveRemote) {
       return { ok: false, reason: "Provide --remote <git-url> or --local <checkout-dir>" };
     }
     if (!existsSync(path.join(repoDir, ".git"))) {
-      const cl = run("git", ["clone", "--branch", branch, "--", remoteUrl, repoDir], { timeout: 60_000 });
+      const cl = run("git", ["clone", "--branch", branch, "--", effectiveRemote, repoDir], { timeout: 60_000, nonInteractive });
       if (cl.status !== 0) {
         return { ok: false, reason: `git clone failed: ${(cl.stderr || cl.stdout || "").trim()}` };
       }
     } else {
-      const pull = run("git", ["pull", "--ff-only", "origin", "--", branch], { cwd: repoDir, timeout: 30_000 });
+      const pull = run("git", ["pull", "--ff-only", "origin", "--", branch], { cwd: repoDir, timeout: 30_000, nonInteractive });
       if (pull.status !== 0) {
         return { ok: false, reason: `git pull --ff-only failed: ${(pull.stderr || "").trim()}` };
       }
@@ -79,11 +86,12 @@ export function bootstrapHarness({
   if (!smoke.ok) return { ok: false, reason: `bootstrap validation failed: ${smoke.reason}` };
 
   const linkScript = path.join(repoDir, "scripts", "link-agent-skills.mjs");
-  if (existsSync(linkScript)) run(process.execPath, [linkScript], { cwd: repoDir });
+  if (existsSync(linkScript)) run(process.execPath, [linkScript], { cwd: repoDir, nonInteractive: true });
 
   const instScript = path.join(repoDir, "scripts", "install-global-harness.mjs");
   const inst = run(process.execPath, [instScript], {
     cwd: repoDir,
+    nonInteractive: true,
     env: { AGENT_HARNESS_HOME: home, ...installEnv },
   });
   if (inst.status !== 0) {
@@ -93,7 +101,7 @@ export function bootstrapHarness({
   const cfg = saveSyncConfig(home, {
     remote: "origin",
     branch,
-    remoteUrl: remoteUrl || null,
+    remoteUrl: effectiveRemote || null,
     repoDir,
     autoPull: Boolean(autoPull),
     checkIntervalHours,
@@ -110,12 +118,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const i = argv.indexOf(f);
     return i !== -1 && i + 1 < argv.length ? argv[i + 1] : null;
   };
+  const explicitLocal = val("--local");
+  const explicitRemote = val("--remote");
   const res = bootstrapHarness({
-    remoteUrl: val("--remote"),
-    localDir: val("--local") || (!val("--remote") ? path.resolve(HERE, "..") : null),
+    remoteUrl: explicitRemote || (!explicitLocal ? DEFAULT_REMOTE_URL : null),
+    localDir: explicitLocal || null,
     branch: val("--branch") || "main",
     harnessHome: val("--home") ? path.resolve(val("--home")) : DEFAULT_HOME(),
     autoPull: !has("--no-auto-pull"),
+    nonInteractive: has("--non-interactive") || process.env.CI === "true",
   });
   console.log(JSON.stringify(res, null, 2));
   if (!res.ok) process.exit(1);

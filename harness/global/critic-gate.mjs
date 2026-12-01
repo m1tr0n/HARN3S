@@ -58,9 +58,12 @@ const SECURITY_PREFIXES = [
   "harness/global/",
   "scripts/sandbox-run.mjs",
   "scripts/floor-guard.mjs",
+  "scripts/rules-check.mjs",
   "scripts/rules-check.ts",
   "scripts/install-global-harness.mjs",
   "scripts/ab-benchmark.mjs",
+  "scripts/adopt.mjs",
+  "scripts/rlm-slice.mjs",
   ".claude/hooks/",
   ".claude/settings.json",
   ".agents/hooks.json",
@@ -72,6 +75,7 @@ const SECURITY_PREFIXES = [
   "agents.md",
   "claude.md",
   "gemini.md",
+  "adopt.md",
   "package.json",
 ];
 const SECURITY_BASENAME_RE =
@@ -235,11 +239,11 @@ function collectGitState(root, staged = false) {
   const gitArgs = staged ? ["diff", "--cached", "--no-color"] : ["diff", "HEAD", "--no-color"];
   let diffText = "";
   try {
-    diffText = execFileSync("git", gitArgs, { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000 });
+    diffText = execFileSync("git", gitArgs, { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000, maxBuffer: 64 * 1024 * 1024 });
   } catch {
     if (!staged) {
       try {
-        diffText = execFileSync("git", ["diff", "--cached", "--no-color"], { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000 });
+        diffText = execFileSync("git", ["diff", "--cached", "--no-color"], { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000, maxBuffer: 64 * 1024 * 1024 });
       } catch {
         diffText = "";
       }
@@ -254,6 +258,7 @@ function collectGitState(root, staged = false) {
         encoding: "utf8",
         stdio: "pipe",
         timeout: 10_000,
+        maxBuffer: 64 * 1024 * 1024,
       });
       for (const raw of statusOut.split(/\r?\n/).filter(Boolean)) {
         const flag = raw.slice(0, 2);
@@ -304,12 +309,17 @@ export function checkShellSyntax({ root = process.cwd(), diffText = "", changedF
   const addedByFile = extractAddedLinesByFile(diffText);
   const checked = [];
   const errors = [];
+  const probe = spawnSync("bash", ["-n"], { input: "true\n", encoding: "utf8", timeout: 3000 });
+  if (probe.error || probe.status !== 0) {
+    return { ok: true, available: false, checked: [], errors: [] };
+  }
   let available = true;
 
   const runBashCheck = (label, args, input = undefined) => {
+    const normInput = typeof input === "string" ? input.replace(/\r\n/g, "\n") : input;
     const res = spawnSync("bash", args, {
       cwd: wsRoot,
-      input,
+      input: normInput,
       encoding: "utf8",
       timeout: 5000,
     });
@@ -349,7 +359,7 @@ export function checkShellSyntax({ root = process.cwd(), diffText = "", changedF
       try {
         const st = lstatSync(abs);
         if (!st.isSymbolicLink() && st.isFile()) {
-          runBashCheck(rel, ["-n", abs]);
+          runBashCheck(rel, ["-n"], readFileSync(abs, "utf8"));
         }
       } catch {}
     } else if (addedByFile.has(rel) && addedByFile.get(rel).length > 0) {
@@ -396,7 +406,11 @@ function isSecurityCriticalPath(rel) {
 export function detectDefaultVerificationCommands(root, { fastPrecheck = false, changedFiles = [] } = {}) {
   const pkgPath = path.join(root, "package.json");
   if (!existsSync(pkgPath)) {
-    return !fastPrecheck && existsSync(path.join(root, "tests")) ? [["node", "--test"]] : [];
+    const cmds = [];
+    if (existsSync(path.join(root, "scripts", "floor-guard.mjs"))) cmds.push(["node", "scripts/floor-guard.mjs"]);
+    if (existsSync(path.join(root, "scripts", "rules-check.mjs"))) cmds.push(["node", "scripts/rules-check.mjs"]);
+    if (!fastPrecheck && existsSync(path.join(root, "tests"))) cmds.push(["node", "--test"]);
+    return cmds;
   }
   let scripts = {};
   try {
@@ -503,7 +517,6 @@ export function runSandboxedVerification({
         else outcomeFail = true;
         if (isProcessViolation) processViolation = true;
       }
-      // Sanitize FULL stream first so embedded injections cannot hide in truncated middles, then offload oversized output
       const outSan = sanitizeUntrustedText(res.stdout || "", { neutralizeDirectives: true });
       const errSan = sanitizeUntrustedText(res.stderr || "", { neutralizeDirectives: true });
       const cap = maxOutputChars ?? sandboxMod?.DEFAULT_MAX_OUTPUT_CHARS ?? 20_000;
@@ -566,6 +579,16 @@ function runFloorGuardSensor(diffText, changedFiles, root, useRepoUntracked) {
     } catch {}
   }
   return { ok: violations.length === 0, violations };
+}
+
+function runBoyScoutSensor(diffText, changedFiles) {
+  if (!floorGuardMod?.scanBoyScoutHygiene) return { ok: true, warnings: [] };
+  let diffToScan = String(diffText ?? "");
+  if (diffToScan && !/^\+\+\+ b\//m.test(diffToScan) && changedFiles.length === 1) {
+    diffToScan = `+++ b/${normRel(changedFiles[0])}\n${diffToScan}`;
+  }
+  const warnings = [...floorGuardMod.scanBoyScoutHygiene(diffToScan)];
+  return { ok: warnings.length === 0, warnings };
 }
 
 function normalizeConfidence(raw) {
@@ -643,6 +666,7 @@ export function evaluateCriticGate({
     perceptor = { anomaly: false, interventionType: "NONE", consecutiveDenials: 0, repeatedCmdStreak: 0, revisitRatio: 0 };
   }
   const floorGuard = runFloorGuardSensor(rawDiff, files, wsRoot, autoCollect && !staged);
+  const boyScout = runBoyScoutSensor(rawDiff, files);
   const shellSyntax = checkShellSyntax({ root: wsRoot, diffText: rawDiff, changedFiles: files });
   const markersNeutralized = countAdiMarkers(rawDiff);
   const framedDiff = frameUntrustedDiff(rawDiff);
@@ -714,6 +738,7 @@ export function evaluateCriticGate({
     reasons.push(`edit-churn >= ${CHURN_THRESHOLD}: ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
   }
   if (!floorGuard.ok) reasons.push(`Floor Guard violations (${floorGuard.violations.length})`);
+  if (!boyScout.ok) reasons.push(`Boy Scout structural hygiene warning(s) (${boyScout.warnings.length})`);
   if (!shellSyntax.ok) reasons.push(`shell syntax errors (${shellSyntax.errors.length})`);
   if (markersNeutralized > 0) reasons.push(`neutralized ${markersNeutralized} embedded ADI boundary marker(s)`);
   if (toolOutputMarkersNeutralized > 0) {
@@ -761,6 +786,7 @@ export function evaluateCriticGate({
     unwrappedBypassCount,
     gateStatus: {
       floorGuardOk: floorGuard.ok,
+      boyScoutOk: boyScout.ok,
       shellSyntaxOk: shellSyntax.ok,
       adiMarkersNeutralized: markersNeutralized,
       toolOutputMarkersNeutralized,
@@ -794,6 +820,7 @@ export function evaluateCriticGate({
     unwrappedBypassCount,
     sensors: {
       floorGuard,
+      boyScout,
       shellSyntax,
       adi: { markersNeutralized, toolOutputMarkersNeutralized, outputTruncated },
       sandbox,

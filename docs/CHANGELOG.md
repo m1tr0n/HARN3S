@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.4.0] - 2026-12-01
+### Added
+- Agent-Native 1-prompt cross-PC adoption via ADOPT.md and scripts/adopt.mjs with stack/plan auto-detection, non-destructive backups, pre-commit chaining, and symlink/junction escape protection.
+- Zero-dependency scripts/rules-check.mjs + scripts/project-rules.mjs, sterile harness/templates/**, scripts/harness-sync.mjs --export-sterile, and standalone tests/universal-harness.test.mjs (node:test).
+- GenAI Design Patterns 8 (scripts/rlm-slice.mjs + rlm-deep-read skill), 19 (Dead-End Compaction in session-compact.mjs and handoff.mjs), and 27 (p50/p95/max hook latency in harness-metrics.mjs and ab-benchmark.mjs).
+- Red-team hardening (REFUSAL_RULES, PowerShell/cmd/NTFS/glob secret-read refusal, rlm-slice.mjs realpath secret guard, Boy Scout hygiene checks).
+
 All notable changes to this project will be documented in this file.
 
 ## [0.5.2] - 2026-11-21

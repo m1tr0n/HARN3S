@@ -1,0 +1,99 @@
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "SessionStart": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/session-start.mjs\"",
+              "timeout": 30,
+              "statusMessage": "Reading the machine's state"
+            },
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/handoff.mjs\"",
+              "timeout": 15
+            }
+          ]
+        }
+      ],
+      "PreToolUse": [
+        {
+          "matcher": "^Edit$|^Write$|^ApplyPatch$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-docs.mjs\"",
+              "timeout": 15,
+              "statusMessage": "Guard: protected documents"
+            }
+          ]
+        },
+        {
+          "matcher": "^Read$|^Grep$|^Glob$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-read.mjs\"",
+              "timeout": 15,
+              "statusMessage": "Guard: secret files"
+            }
+          ]
+        },
+        {
+          "matcher": "^Bash$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-bash.mjs\"",
+              "timeout": 15,
+              "statusMessage": "Guard: destructive commands"
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "^Edit$|^Write$|^ApplyPatch$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/after-docs.mjs\"",
+              "timeout": 30,
+              "statusMessage": "Fixing line endings, regenerating the docs index"
+            }
+          ]
+        },
+        {
+          "matcher": "^Bash$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/after-bash.mjs\"",
+              "timeout": 15
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/stop-checks.mjs\"",
+              "timeout": 45,
+              "statusMessage": "Checking CI and what the session left behind"
+            },
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/handoff.mjs\"",
+              "timeout": 15
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

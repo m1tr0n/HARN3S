@@ -11,10 +11,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  baseBin, consumeQuoteOrEscape, COPY_VALUE_FLAGS, DANGEROUS_ENV_VARS,
+  baseBin, CMD_SWITCH_RE, consumeQuoteOrEscape, COPY_VALUE_FLAGS, DANGEROUS_ENV_VARS,
   ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  GIT_FLAGS, JS_EVAL_BINS, NET_FETCH_BINS, PIPE_CODEC_BINS, PIPE_INTERPRETER_BINS,
-  READER_MUTATOR_BINS, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS,
+  GIT_FLAGS, JS_EVAL_BINS, NET_FETCH_BINS, parseCmdCli, parsePowerShellCli,
+  PIPE_CODEC_BINS, PIPE_INTERPRETER_BINS, rawWinTokens, READER_MUTATOR_BINS,
+  SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS,
   splitShellPipeline, stripHeredocs, tokenizeShellArgs, TRUSTED_REPO_SCRIPTS,
   unwrapCommandTokens, visitCommand,
 } from "./shell-parser.mjs";
@@ -30,6 +31,38 @@ export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";
 export const reasonFor = (why) => `Refused by the harness: ${why}. ${REFUSAL_TAIL}`;
 export const SECRET_READ = "that file holds secrets (.env, private key, credentials); ask the owner for the specific non-secret configuration instead";
+
+export const REFUSAL_RULES = Object.freeze({
+  PIPE_CODEC_TO_INTERPRETER: "PIPE_CODEC_TO_INTERPRETER",
+  DANGEROUS_ENV_VAR: "DANGEROUS_ENV_VAR",
+  PROTECTED_SHELL_MUTATION: "PROTECTED_SHELL_MUTATION",
+  GIT_HOOKS_PATH_OVERRIDE: "GIT_HOOKS_PATH_OVERRIDE",
+  GIT_RESET_HARD: "GIT_RESET_HARD",
+  GIT_MERGE_NO_VERIFY: "GIT_MERGE_NO_VERIFY",
+  GIT_CLEAN_FORCE: "GIT_CLEAN_FORCE",
+  GIT_STASH_DROP: "GIT_STASH_DROP",
+  GIT_MASS_STAGE: "GIT_MASS_STAGE",
+  GIT_PUSH_NO_VERIFY: "GIT_PUSH_NO_VERIFY",
+  GIT_FORCE_PUSH: "GIT_FORCE_PUSH",
+  GIT_COMMIT_NO_VERIFY: "GIT_COMMIT_NO_VERIFY",
+  GIT_COMMIT_ALL: "GIT_COMMIT_ALL",
+  GIT_BRANCH_FORCE_DELETE: "GIT_BRANCH_FORCE_DELETE",
+  GIT_CHECKOUT_FORCE: "GIT_CHECKOUT_FORCE",
+  GIT_CHECKOUT_PROTECTED: "GIT_CHECKOUT_PROTECTED",
+  GIT_RESTORE_WORKTREE: "GIT_RESTORE_WORKTREE",
+  GIT_RESTORE_PROTECTED: "GIT_RESTORE_PROTECTED",
+  SANDBOX_FLAGS_INVALID: "SANDBOX_FLAGS_INVALID",
+  RECURSIVE_ROOT_DELETE: "RECURSIVE_ROOT_DELETE",
+  FIND_BULK_DELETE: "FIND_BULK_DELETE",
+  DESTRUCTIVE_DB_QUERY: "DESTRUCTIVE_DB_QUERY",
+  DOCKER_VOLUME_DESTROY: "DOCKER_VOLUME_DESTROY",
+  SECRET_FILE_READ: "SECRET_FILE_READ",
+  INLINE_PROTECTED_MUTATION: "INLINE_PROTECTED_MUTATION",
+  WRITE_OUTSIDE_WORKSPACE: "WRITE_OUTSIDE_WORKSPACE",
+  WRITE_GIT_INTERNAL: "WRITE_GIT_INTERNAL",
+  WRITE_SECRET_FILE: "WRITE_SECRET_FILE",
+  WRITE_PROTECTED_NO_DECISION: "WRITE_PROTECTED_NO_DECISION",
+});
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
 
@@ -109,9 +142,32 @@ const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$
 const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?)$/i;
 const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
 
+/** Strips Windows NTFS Alternate Data Stream suffixes (`::$DATA`, `:stream`) and trailing dots/spaces on every path segment while preserving drive letters and `.`/`..`. */
+export function stripNtfsArtifacts(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  const driveMatch = /^([A-Za-z]:)(.*)$/.exec(s);
+  const drive = driveMatch ? driveMatch[1] : "";
+  const rest = driveMatch ? driveMatch[2] : s;
+  const parts = rest.split(/([/\\]+)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    let seg = parts[i];
+    if (!seg || seg === "." || seg === "..") continue;
+    seg = seg.replace(/:.*$/, "");
+    if (seg && seg !== "." && seg !== "..") {
+      seg = seg.replace(/[. ]+$/, "");
+    }
+    parts[i] = seg;
+  }
+  return `${drive}${parts.join("")}`;
+}
+
+/** Strips PowerShell single-character backtick escapes (e.g. ``.`e`nv`` -> `.env`). */
+export const deobfuscatePsToken = (tok) => String(tok ?? "").replace(/`([^`\s])/g, "$1");
+
 /** True when a path, filename, or glob targets live credentials or private keys. */
 export function isSecretName(name) {
-  const cleaned = String(name ?? "").trim().replace(/^["']|["']$/g, "");
+  const cleaned = stripNtfsArtifacts(String(name ?? "").trim().replace(/^["']|["']$/g, ""));
   if (!cleaned || cleaned.startsWith("-")) return false;
   const base = path.posix.basename(cleaned.replace(/\\/g, "/"));
   if (!base) return false;
@@ -120,11 +176,72 @@ export function isSecretName(name) {
   return /^\.(npmrc|pypirc|netrc)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
 }
 
+const GLOB_META_RE = /[*?[\]]/;
+// Probe names a shell/PowerShell glob could expand to. kind: s = strong basename, g = generic
+// extension (glob basename must start with a literal), d = needs a directory part in the glob.
+const SECRET_GLOB_PROBES = [
+  ...[".env", ".env.local", ".env.production", ".env.development", ".env.prod", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "server.pem", "server.key", "cert.p12", "cert.pfx", "app.keystore", "app.jks", ".npmrc", ".pypirc", ".netrc",
+    ".git-credentials", ".pgpass", ".pnpmrc", "prod.tfvars"].map((p) => [p, "s"]),
+  ...["credentials.json", "service-account.json", ".yarnrc.yml", ".my.cnf"].map((p) => [p, "g"]),
+  ...[".aws/credentials", ".aws/config", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml",
+    ".claude/.credentials.json", ".agent-harness/state.json"].map((p) => [p, "d"]),
+];
+
+function globSegmentsToRegex(segs) {
+  let out = "";
+  segs.forEach((seg, idx) => {
+    if (idx) out += "/";
+    if (seg === "**") { out += ".*"; return; }
+    for (let i = 0; i < seg.length; i++) {
+      const c = seg[i];
+      if (c === "*") out += "[^/]*";
+      else if (c === "?") out += "[^/]";
+      else if (c === "[") {
+        const end = seg.indexOf("]", i + 2);
+        if (end === -1) { out += "\\["; continue; }
+        let body = seg.slice(i + 1, end);
+        if (body.startsWith("!")) body = `^${body.slice(1)}`;
+        out += `[${body.replace(/\\/g, "\\\\")}]`;
+        i = end;
+      } else out += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
+    }
+  });
+  return out;
+}
+
+/** True when a glob argument (`.en*`, `.e?v`, `*.pe?`, `.aws/cred*`) could expand to a secret file. */
+export function globMayMatchSecret(raw) {
+  const norm = String(raw ?? "").trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!norm || norm.startsWith("-") || !GLOB_META_RE.test(norm) || norm.length > 512) return false;
+  const gsegs = norm.split("/").filter((s) => s && s !== ".");
+  if (!gsegs.length) return false;
+  const hasDir = gsegs.length > 1, base = gsegs[gsegs.length - 1], literalStart = !/^[*?[]/.test(base);
+  const baseHasLiteral = Boolean(base.replace(/[*?[\]!]/g, ""));
+  for (const [probe, kind] of SECRET_GLOB_PROBES) {
+    if (kind === "d") {
+      if (!hasDir) continue;
+    } else {
+      if (!baseHasLiteral) continue;
+      if (kind === "g" && !literalStart) continue;
+    }
+    const psegs = probe.split("/"), n = Math.min(psegs.length, gsegs.length);
+    if (kind === "d" && n < psegs.length) continue;
+    const tailG = gsegs.slice(-n);
+    if (kind === "d" && !tailG.slice(0, -1).every((s) => s !== "**" && Boolean(s.replace(/[*?[\]!]/g, "")))) continue;
+    try {
+      if (new RegExp(`^${globSegmentsToRegex(tailG)}$`, "i").test(psegs.slice(-n).join("/"))) return true;
+    } catch { /* malformed glob: ignore */ }
+  }
+  return false;
+}
+
 /** True when a path or glob targets known secret files, cloud/CLI credentials, or harness audit/state. */
 export function isSecretPath(raw) {
-  const cleaned = String(raw ?? "").trim().replace(/^["']|["']$/g, "");
+  const cleaned = stripNtfsArtifacts(String(raw ?? "").trim().replace(/^["']|["']$/g, ""));
   if (!cleaned || cleaned.startsWith("-")) return false;
   if (isSecretName(cleaned)) return true;
+  if (GLOB_META_RE.test(cleaned) && globMayMatchSecret(cleaned)) return true;
   const norm = expandHomePath(cleaned.replace(/\\/g, "/")).replace(/\/+$/, "");
   const customHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
   if (customHome.length > 4 && (cleaned.startsWith("~") || path.posix.isAbsolute(norm))) {
@@ -156,9 +273,21 @@ export function extractReadCandidates(toolName, input = {}) {
 
 const normalizeRelative = (raw) => { const s = String(raw ?? "").replace(/\\/g, "/"); return s === "/" ? "/" : s.replace(/\/+$/, ""); };
 const GIT_INTERNAL_RE = /^\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?)$/i;
+const DOTNET_IO_RE = /\[(?:System\.)?IO\.(?:File|Directory|FileInfo|DirectoryInfo|StreamReader|StreamWriter)\]::\w+|New-Object\s+(?:-\w+\s+)*(?:System\.)?IO\./i;
+const PS_WRITE_BINS = new Set([
+  "set-content", "sc", "add-content", "ac", "out-file",
+  "clear-content", "clc", "new-item", "ni",
+  "remove-item", "ri", "del", "erase", "rd", "rmdir",
+  "tee-object",
+]);
+const PS_COPY_BINS = new Set(["copy-item", "cpi", "copy"]);
+const PS_MOVE_BINS = new Set(["move-item", "mi", "move", "rename-item", "rni", "ren"]);
+const PS_PATH_FLAG_RE = /^-(?:path|literalpath|filepath|destination|target|newname)$/i;
+const PS_PATH_EQ_RE = /^-(?:path|literalpath|filepath|destination|target|newname)[:=](.+)$/i;
+const PS_NON_PATH_VALUE_FLAG_RE = /^-(?:value|encoding|itemtype|type|filter|include|exclude|credential|stream|delimiter)$/i;
 
 function resolveRelToken(token, root = null) {
-  const raw = String(token ?? "").trim();
+  const raw = stripNtfsArtifacts(token);
   if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
   const norm = raw.replace(/\\/g, "/");
   if (root) return path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
@@ -168,7 +297,7 @@ function resolveRelToken(token, root = null) {
 function isProtectedGitPath(token, root = null) {
   const rel = resolveRelToken(token, root);
   if (rel && GIT_INTERNAL_RE.test(rel.replace(/\/+$/, ""))) return rel.replace(/\/+$/, "");
-  const raw = String(token ?? "").trim();
+  const raw = stripNtfsArtifacts(token);
   if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
   const m = /(?:^|\/)(\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?))$/i.exec(raw.replace(/\\/g, "/").replace(/\/+$/, ""));
   return m ? m[1] : null;
@@ -196,14 +325,52 @@ function parseCopyTargets(args) {
 }
 
 function isInlineEvalCommand(bin, args) {
+  if (bin === "powershell" || bin === "pwsh") {
+    const kind = parsePowerShellCli(args).kind;
+    return kind === "command" || kind === "encoded" || kind === "positional";
+  }
+  if (bin === "cmd") return parseCmdCli(args).kind === "command";
   const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
   if (SHELL_BINS.has(bin) || bin === "python" || bin === "python3") return pre.some((a) => !a.startsWith("--") && /^-[a-zA-Z]*c/.test(a));
   if (JS_EVAL_BINS.has(bin)) return pre.some((a) => (!a.startsWith("--") && /^-[a-zA-Z]*[epE]/.test(a)) || a === "--eval" || a.startsWith("--eval=") || a === "--print" || a === "eval");
   return false;
 }
 
+function parsePowerShellPathArgs(args) {
+  const sources = [], destinations = [], newNames = [], names = [], positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i], low = a.toLowerCase();
+    if (PS_PATH_FLAG_RE.test(a)) {
+      const val = args[++i];
+      if (!val) continue;
+      if (low === "-destination" || low === "-target") destinations.push(val);
+      else if (low === "-newname") newNames.push(val);
+      else sources.push(val);
+      continue;
+    }
+    const eq = PS_PATH_EQ_RE.exec(a);
+    if (eq) {
+      const flag = a.slice(0, a.indexOf(eq[1]) - 1).toLowerCase();
+      if (flag === "-destination" || flag === "-target") destinations.push(eq[1]);
+      else if (flag === "-newname") newNames.push(eq[1]);
+      else sources.push(eq[1]);
+      continue;
+    }
+    if (low === "-name") { const val = args[++i]; if (val) names.push(val); continue; }
+    const nameEq = /^-name[:=](.+)$/i.exec(a);
+    if (nameEq) { names.push(nameEq[1]); continue; }
+    if (PS_NON_PATH_VALUE_FLAG_RE.test(a)) { i++; continue; }
+    if (a.startsWith("-") || CMD_SWITCH_RE.test(a)) continue;
+    positional.push(a);
+  }
+  return { sources, destinations, newNames, names, positional };
+}
+
 function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
-  const hitOf = (tok) => findProtectedHit(tok, protectedList, root) || isProtectedGitPath(tok, root);
+  const hitOf = (tok) => {
+    const norm = deobfuscatePsToken(tok);
+    return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root);
+  };
   const firstPosHit = (arr, skip = null) => {
     for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
     return null;
@@ -211,9 +378,16 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
   for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?)$/.test(tokens[i])) { const h = hitOf(tokens[i + 1]); if (h) return h; }
   const { bin, args } = unwrapped;
   if (!bin) return null;
+  const psBin = deobfuscatePsToken(bin);
   if (bin === "tee" || bin === "chmod" || bin === "chown" || bin === "touch") return firstPosHit(args);
   if (bin === "dd") return args.filter((a) => a.startsWith("of=")).map((a) => hitOf(a.slice(3))).find(Boolean) ?? null;
-  const joinedHit = (dir, srcs) => { const d = normalizeRelative(dir); return srcs.map((s) => hitOf(d === "." ? baseBin(s) : `${d}/${baseBin(s)}`)).find(Boolean) ?? null; };
+  const joinedHit = (dir, srcs) => {
+    const d = normalizeRelative(deobfuscatePsToken(dir));
+    return srcs.map((s) => {
+      const sb = baseBin(deobfuscatePsToken(s));
+      return hitOf(d === "." ? sb : `${d}/${sb}`);
+    }).find(Boolean) ?? null;
+  };
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
     if (bin === "mv") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
@@ -225,6 +399,69 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
     return firstPosHit(args, bin === "truncate" ? "-s" : null) || (bin === "truncate" ? firstPosHit(args, "--size") : null);
   }
   if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) return firstPosHit(args);
+  if (PS_WRITE_BINS.has(psBin)) {
+    const { sources, destinations, newNames, names, positional } = parsePowerShellPathArgs(args);
+    const directHit = [...sources, ...destinations, ...newNames, ...positional].map(hitOf).find(Boolean);
+    if (directHit) return directHit;
+    if (psBin === "new-item" || psBin === "ni") {
+      const nameDirect = names.map(hitOf).find(Boolean);
+      if (nameDirect) return nameDirect;
+      const baseDirs = [...sources, ...positional];
+      for (const dir of baseDirs) {
+        const jh = joinedHit(dir, names);
+        if (jh) return jh;
+      }
+    }
+    return null;
+  }
+  if (PS_COPY_BINS.has(psBin)) {
+    const { sources, destinations, positional } = parsePowerShellPathArgs(args);
+    if (destinations.length > 0) {
+      const srcs = sources.length > 0 ? sources : positional;
+      return destinations.map((d) => hitOf(d) || joinedHit(d, srcs)).find(Boolean) ?? null;
+    }
+    if (sources.length > 0 && positional.length >= 1) {
+      const dst = positional[positional.length - 1];
+      return hitOf(dst) || joinedHit(dst, sources);
+    }
+    if (positional.length >= 2) {
+      const dst = positional[positional.length - 1];
+      return hitOf(dst) || joinedHit(dst, positional.slice(0, -1));
+    }
+    return null;
+  }
+  if (PS_MOVE_BINS.has(psBin)) {
+    const { sources, destinations, newNames, positional } = parsePowerShellPathArgs(args);
+    const directHit = [...sources, ...destinations, ...newNames, ...positional].map(hitOf).find(Boolean);
+    if (directHit) return directHit;
+    const allSrcs = [...sources, ...positional];
+    if (destinations.length > 0 && allSrcs.length > 0) {
+      const jh = destinations.map((d) => joinedHit(d, allSrcs)).find(Boolean);
+      if (jh) return jh;
+    }
+    if (newNames.length > 0 && allSrcs.length > 0) {
+      const dir = path.posix.dirname(deobfuscatePsToken(allSrcs[0]).replace(/\\/g, "/"));
+      const jh = joinedHit(dir, newNames);
+      if (jh) return jh;
+    }
+    if (destinations.length === 0 && newNames.length === 0) {
+      if (sources.length > 0 && positional.length >= 1) {
+        if (psBin === "rename-item" || psBin === "rni" || psBin === "ren") {
+          const dir = path.posix.dirname(deobfuscatePsToken(sources[0]).replace(/\\/g, "/"));
+          return joinedHit(dir, [positional[positional.length - 1]]);
+        }
+        return joinedHit(positional[positional.length - 1], sources);
+      }
+      if (positional.length >= 2) {
+        if (psBin === "rename-item" || psBin === "rni" || psBin === "ren") {
+          const dir = path.posix.dirname(deobfuscatePsToken(positional[0]).replace(/\\/g, "/"));
+          return joinedHit(dir, [positional[1]]);
+        }
+        return joinedHit(positional[positional.length - 1], positional.slice(0, -1));
+      }
+    }
+    return null;
+  }
   return null;
 }
 
@@ -244,44 +481,51 @@ function normalizeGitSubcommand({ bin, args }) {
 const isTreeWildcard = (w) => w === ":/" || new Set([".", "..", "*"]).has(w.replace(/\\/g, "/").replace(/\/+$/, ""));
 
 const GIT_SIMPLE_RULES = [
-  ["reset", (r) => r.includes("--hard"), "`git reset --hard` discards uncommitted work irreversibly"],
-  ["merge", (r) => r.includes("--no-verify"), "`git merge --no-verify` bypasses verification hooks"],
-  ["clean", (r) => r.some((w) => /^-[a-z]*f/.test(w) || w === "--force"), "`git clean -f` deletes untracked files irreversibly"],
-  ["stash", (r) => r.some((w) => w === "drop" || w === "clear"), "`git stash drop/clear` permanently discards stashed changes"],
-  ["add", (r) => r.some((w) => /^-[a-z]*a/.test(w) || w === "--all" || isTreeWildcard(w)), "`git add .` / `-A` stages secrets and stray files; stage files by name"],
+  ["reset", (r) => r.includes("--hard"), REFUSAL_RULES.GIT_RESET_HARD, "`git reset --hard` discards uncommitted work irreversibly"],
+  ["merge", (r) => r.includes("--no-verify"), REFUSAL_RULES.GIT_MERGE_NO_VERIFY, "`git merge --no-verify` bypasses verification hooks"],
+  ["clean", (r) => r.some((w) => /^-[a-z]*f/.test(w) || w === "--force"), REFUSAL_RULES.GIT_CLEAN_FORCE, "`git clean -f` deletes untracked files irreversibly"],
+  ["stash", (r) => r.some((w) => w === "drop" || w === "clear"), REFUSAL_RULES.GIT_STASH_DROP, "`git stash drop/clear` permanently discards stashed changes"],
+  ["add", (r) => r.some((w) => /^-[a-z]*[au]/.test(w) || w === "--all" || w === "--update" || isTreeWildcard(w)), REFUSAL_RULES.GIT_MASS_STAGE, "`git add .` / `-A` / `-u` stages secrets and stray files; stage files by name"],
 ];
 
 function checkGitCommand(parsedGit, protectedList, root) {
   for (const kv of parsedGit.overrides) {
     const eq = kv.indexOf("=");
     if (eq !== -1 && kv.slice(0, eq).trim().toLowerCase() === "core.hookspath" && kv.slice(eq + 1).trim() !== ".githooks") {
-      return "overriding `core.hooksPath` via `git -c` disables pre-commit enforcement";
+      return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "overriding `core.hooksPath` via `git -c` disables pre-commit enforcement" };
     }
   }
   const git = parsedGit.args;
   if (git.length === 0) return null;
   const sub = git[0]?.toLowerCase(), rest = git.slice(1), restLower = rest.map((w) => w.toLowerCase());
-  for (const [name, pred, msg] of GIT_SIMPLE_RULES) if (sub === name && pred(restLower)) return msg;
+  for (const [name, pred, ruleId, reason] of GIT_SIMPLE_RULES) if (sub === name && pred(restLower)) return { ruleId, reason };
   if (sub === "push") {
-    if (restLower.includes("--no-verify")) return "`--no-verify` bypasses verification hooks";
-    if (restLower.some((w) => /^-[a-z]*f/.test(w) || w.startsWith("--force") || /^\+[^+]/.test(w))) return "a force-push rewrites shared history";
+    if (restLower.includes("--no-verify")) return { ruleId: REFUSAL_RULES.GIT_PUSH_NO_VERIFY, reason: "`--no-verify` bypasses verification hooks" };
+    if (restLower.some((w) => /^-[a-z]*f/.test(w) || w.startsWith("--force") || /^\+[^+]/.test(w))) return { ruleId: REFUSAL_RULES.GIT_FORCE_PUSH, reason: "a force-push rewrites shared history" };
   }
   if (sub === "commit") {
     for (let i = 0; i < rest.length && rest[i] !== "--"; i++) {
       const a = rest[i];
       if (GIT_FLAGS.commit.has(a)) { i++; continue; }
-      if (a === "--no-verify") return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)";
-      if (/^-[a-zA-Z0-9]+$/.test(a)) for (const ch of a.slice(1)) { if ("mFCct".includes(ch)) break; if (ch === "n") return "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)"; }
+      if (a === "--no-verify") return { ruleId: REFUSAL_RULES.GIT_COMMIT_NO_VERIFY, reason: "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)" };
+      if (a === "--all") return { ruleId: REFUSAL_RULES.GIT_COMMIT_ALL, reason: "`git commit -a` / `--all` stages every tracked change like `git add -u`; stage files by name instead" };
+      if (/^-[a-zA-Z0-9]+$/.test(a)) {
+        for (const ch of a.slice(1)) {
+          if ("mFCct".includes(ch)) break;
+          if (ch === "n") return { ruleId: REFUSAL_RULES.GIT_COMMIT_NO_VERIFY, reason: "`git commit --no-verify` / `-n` bypasses `.githooks/pre-commit` (`rules:check` + `Floor Guard`)" };
+          if (ch === "a") return { ruleId: REFUSAL_RULES.GIT_COMMIT_ALL, reason: "`git commit -a` / `--all` stages every tracked change like `git add -u`; stage files by name instead" };
+        }
+      }
     }
   }
   if (sub === "branch" && (rest.includes("-D") || restLower.some((w) => /^-[a-z]*d[a-z]*f|^-[a-z]*f[a-z]*d/.test(w)) || (restLower.some((w) => w === "-d" || w === "--delete") && restLower.some((w) => w === "-f" || w === "--force")))) {
-    return "`git branch -D` deletes an unmerged branch";
+    return { ruleId: REFUSAL_RULES.GIT_BRANCH_FORCE_DELETE, reason: "`git branch -D` deletes an unmerged branch" };
   }
   if (sub === "config" && restLower.includes("core.hookspath")) {
-    if (restLower.some((w) => w.startsWith("--unset") || w === "--remove-section")) return "unsetting `core.hooksPath` disables the repository pre-commit guard";
+    if (restLower.some((w) => w.startsWith("--unset") || w === "--remove-section")) return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "unsetting `core.hooksPath` disables the repository pre-commit guard" };
     if (!restLower.some((w) => w === "--get" || w === "--get-all" || w === "-l" || w === "--list")) {
       const pos = rest.filter((w) => !w.startsWith("-")), kIdx = pos.findIndex((w) => w.toLowerCase() === "core.hookspath");
-      if (kIdx !== -1 && pos.length > kIdx + 1 && pos[kIdx + 1] !== ".githooks") return "changing `core.hooksPath` away from `.githooks` disables pre-commit enforcement";
+      if (kIdx !== -1 && pos.length > kIdx + 1 && pos[kIdx + 1] !== ".githooks") return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "changing `core.hooksPath` away from `.githooks` disables pre-commit enforcement" };
     }
   }
   if (sub === "checkout" || sub === "switch") {
@@ -295,19 +539,19 @@ function checkGitCommand(parsedGit, protectedList, root) {
       if (!afterDD && crRe.test(a)) { sawCreate = true; continue; }
       if (!afterDD && vFlags.has(a)) { i++; continue; }
       if (!afterDD && (a === "--force" || (!isCo && a === "--discard-changes") || (!a.startsWith("--") && /^-[a-zA-Z]*f/.test(a)))) {
-        return isCo ? "`git checkout -f` discards all uncommitted working-tree changes" : "`git switch -f / --discard-changes` discards all uncommitted working-tree changes";
+        return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_FORCE, reason: isCo ? "`git checkout -f` discards all uncommitted working-tree changes" : "`git switch -f / --discard-changes` discards all uncommitted working-tree changes" };
       }
       if (!isCo || (!afterDD && a.startsWith("-"))) continue;
-      if (isTreeWildcard(a) && (afterDD || !sawCreate)) return "`git checkout .` discards all uncommitted working-tree changes";
-      if (!sawCreate || afterDD) { const hit = findProtectedHit(a, protectedList, root); if (hit) return `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance`; }
+      if (isTreeWildcard(a) && (afterDD || !sawCreate)) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_FORCE, reason: "`git checkout .` discards all uncommitted working-tree changes" };
+      if (!sawCreate || afterDD) { const hit = findProtectedHit(a, protectedList, root); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance` }; }
     }
   }
   if (sub === "restore" && (!(restLower.includes("--staged") || rest.includes("-S")) || restLower.includes("--worktree") || rest.includes("-W"))) {
     for (const a of rest) {
       if (a.startsWith("--source=") || a.startsWith("-s") || a === "--" || a.startsWith("-")) continue;
-      if (isTreeWildcard(a)) return "`git restore .` discards uncommitted working-tree changes";
+      if (isTreeWildcard(a)) return { ruleId: REFUSAL_RULES.GIT_RESTORE_WORKTREE, reason: "`git restore .` discards uncommitted working-tree changes" };
       const hit = findProtectedHit(a, protectedList, root);
-      if (hit) return `${hit} is protected (docs/PROTECTED.txt); restoring it from shell bypasses DECISIONS governance`;
+      if (hit) return { ruleId: REFUSAL_RULES.GIT_RESTORE_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); restoring it from shell bypasses DECISIONS governance` };
     }
   }
   return null;
@@ -347,14 +591,36 @@ const NODE_TEST_VALUE_FLAGS = new Set(["--test-name-pattern", "--test-reporter",
 const INLINE_RUNTIME_RE = /(['"`]\s*[+.]\s*|\s*[+.]\s*['"`]|\$\{|\[\s*['"`]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3}|\b(?:fs|node:fs|child_process|node:child_process|os|sys|pathlib|shutil|subprocess|socket|urllib|requests|http|https|net|dgram|tls|vm|worker_threads|module|builtins|io|codecs|glob|process\.env|process\.mainModule|environ|getenv|require|import|__import__|open|readFile|readFileSync|writeFile|writeFileSync|appendFile|readdir|stat|lstat|unlink|rmSync|mkdir|rename|copyFile|spawn|exec|execSync|execFile|fork|fetch|eval|Function|compile|getattr|globals|locals|vars|chr|ord|fromCharCode|fromCodePoint|atob|btoa|Buffer\.from|base64|fromhex|decode|encode|read_text|read_bytes|write_text|write_bytes|system|qx|File|IO|Dir|ENV|Net|Socket|Deno|Bun)\b)/;
 
 function isSecretArg(tok) {
-  const eq = tok.indexOf("="), at = tok.indexOf("@");
-  const rhs = tok.startsWith("-") ? (eq !== -1 ? tok.slice(eq + 1) : at !== -1 ? tok.slice(at + 1) : "") : (eq !== -1 ? tok.slice(eq + 1) : tok);
+  const cleaned = deobfuscatePsToken(tok);
+  const eq = cleaned.indexOf("="), at = cleaned.indexOf("@");
+  const rhs = cleaned.startsWith("-") ? (eq !== -1 ? cleaned.slice(eq + 1) : at !== -1 ? cleaned.slice(at + 1) : "") : (eq !== -1 ? cleaned.slice(eq + 1) : cleaned);
   return rhs ? isSecretPath(rhs.startsWith("@") ? rhs.slice(1) : rhs) : false;
+}
+
+function isPrintableUtf16LePayload(b64) {
+  if (!b64 || b64.includes("$") || b64.length < 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return false;
+  const buf = Buffer.from(b64, "base64");
+  if (buf.length < 2 || buf.length % 2 !== 0) return false;
+  const text = buf.toString("utf16le").replace(/^\uFEFF/, "").replace(/\0+$/g, "");
+  if (!text.trim()) return false;
+  return /^[\t\n\r\x20-\x7e\u0400-\u04ff\u2000-\u206f\u2116\u20b8]+$/.test(text);
+}
+
+function checkPsEncodedCommandRefusal(bin, args) {
+  if (bin !== "powershell" && bin !== "pwsh") return null;
+  const parsed = parsePowerShellCli(args);
+  if (parsed.kind === "encoded" && !isPrintableUtf16LePayload(parsed.payload)) {
+    return {
+      ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER,
+      reason: "executing an opaque or dynamic PowerShell -EncodedCommand payload bypasses static inspection",
+    };
+  }
+  return null;
 }
 
 function checkDangerousEnv(tokens, { bin, args, argOffset }) {
   const list = [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args.filter((a) => !a.startsWith("-")) : [])];
-  for (const tok of list) { const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok); if (m && DANGEROUS_ENV_VARS.has(m[1])) return `setting \`${m[1]}\` bypasses sandbox or preloads untrusted code`; }
+  for (const tok of list) { const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok); if (m && DANGEROUS_ENV_VARS.has(m[1])) return { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${m[1]}\` bypasses sandbox or preloads untrusted code` }; }
   return null;
 }
 
@@ -395,23 +661,31 @@ function checkSandboxRunnerFlags(bin, args, protectedList, root) {
 }
 
 function checkInlineCodeRefusal(code, protectedList, root) {
-  const quoted = [...code.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)].map((m) => m[2]);
-  if (quoted.some(isSecretPath)) return SECRET_READ;
-  if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open(?=\s*\()|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes)\b/.test(code)) {
-    const hit = protectedList.find((t) => new RegExp(`["'\`](\\./)?${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`, "i").test(code));
-    if (hit) return `${hit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`;
-    const gitHit = quoted.map((q) => isProtectedGitPath(q, root)).find(Boolean);
-    if (gitHit) return `${gitHit} is protected (.git internals cannot be modified from the shell)`;
+  const quoted = [];
+  for (const m of code.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
+    quoted.push(m[2]);
+    for (const inner of m[2].matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
+      quoted.push(inner[2]);
+    }
+  }
+  if (quoted.some((q) => isSecretPath(deobfuscatePsToken(q)))) return { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ };
+  if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open(?=\s*\()|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|OpenWrite|StreamWriter|CreateText|Create|Open|OpenOrCreate|AppendText|Delete|Move|Copy|Replace)\b/.test(code)) {
+    const hit =
+      quoted.map((q) => findProtectedHit(deobfuscatePsToken(q), protectedList, root)).find(Boolean) ||
+      protectedList.find((t) => new RegExp(`["'\`](\\./)?${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`, "i").test(code));
+    if (hit) return { ruleId: REFUSAL_RULES.INLINE_PROTECTED_MUTATION, reason: `${hit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
+    const gitHit = quoted.map((q) => isProtectedGitPath(deobfuscatePsToken(q), root)).find(Boolean);
+    if (gitHit) return { ruleId: REFUSAL_RULES.INLINE_PROTECTED_MUTATION, reason: `${gitHit} is protected (.git internals cannot be modified from the shell)` };
   }
   return null;
 }
 
 /**
- * Unified command security analyzer. Returns a refusal reason string or null.
+ * Unified command security analyzer. Returns `{ ruleId, reason }` or null.
  * @param {string} command
  * @param {{ protectedPaths?: string[], root?: string | null }} [options]
  */
-export function refusalFor(command, options = {}) {
+export function classifyCommandRefusal(command, options = {}) {
   const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
   const envMap = new Map(), envUnresolved = new Map();
   return visitCommand(command, {
@@ -420,32 +694,55 @@ export function refusalFor(command, options = {}) {
       let sawCodec = false;
       for (const stage of stages) {
         const bins = segments(stage).map((s) => unwrapCommandTokens(tokenizeShellArgs(s, envMap)).bin).filter(Boolean);
-        if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) return "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection";
+        if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) {
+          return { ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER, reason: "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection" };
+        }
         if (bins.some((b) => PIPE_CODEC_BINS.has(b))) sawCodec = true;
       }
       return null;
     },
     onPart: ({ part, tokens, unwrapped }) => {
       if (tokens.length === 0) return null;
-      const envWhy = checkDangerousEnv(tokens, unwrapped);
-      if (envWhy) return { result: envWhy };
-      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root);
-      if (protHit) return { result: `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
-      const git = normalizeGitSubcommand(unwrapped);
-      if (git) { const gitWhy = checkGitCommand(git, protectedList, root); if (gitWhy) return { result: gitWhy }; }
+      const envRefusal = checkDangerousEnv(tokens, unwrapped);
+      if (envRefusal) return { result: envRefusal };
       const { bin, args } = unwrapped;
-      const earlyWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root) || checkRmCommand(bin, args) || (bin === "find" ? checkFindDelete(args) : null);
-      if (earlyWhy) return { result: earlyWhy };
-      if (extractNestedCommands(unwrapped).length === 0 && !SQL_NON_EXEC_BINS.has(bin) &&
+      const psEncRefusal = checkPsEncodedCommandRefusal(bin, args);
+      if (psEncRefusal) return { result: psEncRefusal };
+      const winTokens = part.includes("\\") ? rawWinTokens(part) : null;
+      const winUnwrapped = winTokens ? unwrapCommandTokens(winTokens) : null;
+      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root) ||
+        (winTokens ? checkProtectedMutation(winTokens, winUnwrapped, protectedList, root) : null);
+      if (protHit) {
+        return {
+          result: {
+            ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION,
+            reason: `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
+          },
+        };
+      }
+      const git = normalizeGitSubcommand(unwrapped);
+      if (git) { const gitRefusal = checkGitCommand(git, protectedList, root); if (gitRefusal) return { result: gitRefusal }; }
+      const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
+      if (sbxWhy) return { result: { ruleId: REFUSAL_RULES.SANDBOX_FLAGS_INVALID, reason: sbxWhy } };
+      const rmWhy = checkRmCommand(bin, args);
+      if (rmWhy) return { result: { ruleId: REFUSAL_RULES.RECURSIVE_ROOT_DELETE, reason: rmWhy } };
+      const findWhy = bin === "find" ? checkFindDelete(args) : null;
+      if (findWhy) return { result: { ruleId: REFUSAL_RULES.FIND_BULK_DELETE, reason: findWhy } };
+      if (extractNestedCommands({ ...unwrapped, rawPart: part }).length === 0 && !SQL_NON_EXEC_BINS.has(bin) &&
           /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(part)) {
-        return { result: "a destructive database reset, drop, or unbounded delete" };
+        return { result: { ruleId: REFUSAL_RULES.DESTRUCTIVE_DB_QUERY, reason: "a destructive database reset, drop, or unbounded delete" } };
       }
       if ((bin === "docker" || bin === "docker-compose") && /docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(part.toLowerCase())) {
-        return { result: "removing Docker volumes destroys stored data" };
+        return { result: { ruleId: REFUSAL_RULES.DOCKER_VOLUME_DESTROY, reason: "removing Docker volumes destroys stored data" } };
       }
-      for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretPath(tokens[i + 1])) return { result: SECRET_READ };
+      for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretPath(deobfuscatePsToken(tokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
+      if (winTokens) for (let i = 0; i < winTokens.length - 1; i++) if (winTokens[i] === "<" && isSecretPath(deobfuscatePsToken(winTokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
-      if (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && isSecretArg(a))) return { result: SECRET_READ };
+      const hasSecretArg =
+        (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && isSecretArg(a))) ||
+        (winUnwrapped?.bin && !SECRET_PRINT_SAFE_BINS.has(winUnwrapped.bin) && winUnwrapped.args.some((a, i) => i !== sbxIdx && isSecretArg(a)));
+      if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
+      if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
       return null;
     },
@@ -457,24 +754,63 @@ export function refusalFor(command, options = {}) {
 }
 
 /**
- * File-write perimeter guard shared by project `guard-docs` and global `guard-write` hooks.
+ * Unified command security analyzer. Returns a refusal reason string or null.
+ * @param {string} command
+ * @param {{ protectedPaths?: string[], root?: string | null }} [options]
+ */
+export function refusalFor(command, options = {}) {
+  return classifyCommandRefusal(command, options)?.reason ?? null;
+}
+
+/**
+ * File-write perimeter guard returning `{ ruleId, reason }` or null.
  * Allows Antigravity brain artifacts inside `~/.gemini/antigravity/brain/` (excluding secrets) and
  * blocks out-of-workspace writes, `.git` hooks/config/info, secret files, and unapproved `PROTECTED.txt` edits.
  */
-export function writeRefusalFor(target, root, { hasDecision = false } = {}) {
+export function classifyWriteRefusal(target, root, { hasDecision = false } = {}) {
   if (!target) return null;
-  const baseRoot = root ? path.resolve(root) : process.cwd(), absTarget = path.resolve(baseRoot, String(target).replace(/\\/g, "/"));
+  const cleanTarget = stripNtfsArtifacts(target);
+  if (!cleanTarget) return null;
+  const baseRoot = root ? path.resolve(root) : process.cwd(), absTarget = path.resolve(baseRoot, cleanTarget.replace(/\\/g, "/"));
   const brainRelRaw = path.relative(path.resolve(os.homedir(), ".gemini", "antigravity", "brain"), absTarget);
   const brainRel = brainRelRaw.split(path.sep).join("/");
   if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretPath(absTarget)) return null;
   const relRaw = path.relative(baseRoot, absTarget), rel = relRaw.split(path.sep).join("/");
-  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) return `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`;
-  if (GIT_INTERNAL_RE.test(rel)) return `Blocked: modifying ${rel} is refused (git hooks and config are protected).`;
-  if (isSecretPath(absTarget) || isSecretPath(rel)) return `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`;
+  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) {
+    return {
+      ruleId: REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE,
+      reason: `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`,
+    };
+  }
+  if (GIT_INTERNAL_RE.test(rel)) {
+    return {
+      ruleId: REFUSAL_RULES.WRITE_GIT_INTERNAL,
+      reason: `Blocked: modifying ${rel} is refused (git hooks and config are protected).`,
+    };
+  }
+  if (isSecretPath(absTarget) || isSecretPath(rel)) {
+    return {
+      ruleId: REFUSAL_RULES.WRITE_SECRET_FILE,
+      reason: `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`,
+    };
+  }
   if (rel.toLowerCase() !== "docs/decisions.md" && loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase())) {
-    if (!(typeof hasDecision === "function" ? hasDecision() : hasDecision)) return `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`;
+    if (!(typeof hasDecision === "function" ? hasDecision() : hasDecision)) {
+      return {
+        ruleId: REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION,
+        reason: `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`,
+      };
+    }
   }
   return null;
+}
+
+/**
+ * File-write perimeter guard shared by project `guard-docs` and global `guard-write` hooks.
+ * Returns a refusal reason string or null.
+ */
+export function writeRefusalFor(target, root, opts = {}) {
+  return classifyWriteRefusal(target, root, opts)?.reason ?? null;
 }
 
 const normalizeRepoScriptPath = (scriptPath, root) => {
@@ -500,6 +836,14 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
       /\.(?:py|sh|bash|zsh|ksh|mjs|cjs|js|ts|ps1|rb|pl)$/i.test(normBin) ? rawBin : null;
   }
   if (isInlineEvalCommand(bin, args)) return null;
+  if (bin === "powershell" || bin === "pwsh") {
+    const parsed = parsePowerShellCli(args);
+    return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null;
+  }
+  if (bin === "cmd") {
+    const parsed = parseCmdCli(args);
+    return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null;
+  }
   const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
   const isNode = bin === "node" || bin === "nodejs", hasNodeTest = isNode && pre.includes("--test");
   const baseRoot = root ? path.resolve(root) : process.cwd(), positionals = [];
@@ -509,6 +853,11 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
     if (a === "--version" || a === "-V" || a === "--help" || a === "-h" || (isNode && (a === "-v" || a === "--check"))) return null;
     if (isNode && a === "--test") continue;
     if ((bin === "deno" || bin === "bun") && i === 0 && a === "test") return null;
+    if ((bin === "python" || bin === "python3") && a === "-m") {
+      const mod = String(args[i + 1] ?? "").toLowerCase();
+      if (new Set(["pytest", "mypy", "unittest", "ruff", "flake8", "black", "isort", "uvicorn", "pip", "venv"]).has(mod)) return null;
+      return args[i + 1] || null;
+    }
     if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(a) || INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) { i++; continue; }
     if (!a.startsWith("-")) { if (!hasNodeTest) return a === "-" ? null : a; if (a !== "-") positionals.push(a); }
   }
@@ -574,6 +923,7 @@ export function sandboxRequirementFor(command, options = {}) {
         const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0 || INLINE_RUNTIME_RE.test(args.join(" "));
         if (dyn || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`, argOffset) };
       }
+      if (DOTNET_IO_RE.test(part)) return { result: wrap("PowerShell .NET IO invocation requires OS sandbox confinement", argOffset) };
       const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
       if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
       for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }

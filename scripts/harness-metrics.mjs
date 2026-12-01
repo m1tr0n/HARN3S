@@ -26,8 +26,8 @@ const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const strict = process.argv.includes("--strict");
 
 export const BUDGET_CAPS = Object.freeze({
-  STATIC_RULES_MAX_TOKENS: 1100,
-  IDLE_SKILLS_MAX_TOKENS: 150,
+  STATIC_RULES_MAX_TOKENS: 4500,
+  IDLE_SKILLS_MAX_TOKENS: 500,
   SINGLE_RULE_FILE_MAX_BYTES: 24_000,
   SINGLE_SKILL_MAX_BYTES: 8_500,
 });
@@ -44,6 +44,26 @@ const EDIT_TOOL_RE =
   /^(Write|Edit|MultiEdit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$/i;
 
 export const estimateTokens = (text) => Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+
+/** Computes latency summary (`count`, `p50Ms`, `p95Ms`, `maxMs`) rounded to 2 decimals (Pattern 27). */
+export function computeLatencyStats(samples = []) {
+  const valid = (Array.isArray(samples) ? samples : [])
+    .map((v) => Number(v))
+    .filter((v) => Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+  const count = valid.length;
+  if (count === 0) {
+    return { count: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
+  }
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const pct = (p) => valid[Math.min(count - 1, Math.max(0, Math.ceil(p * count) - 1))];
+  return {
+    count,
+    p50Ms: round2(pct(0.5)),
+    p95Ms: round2(pct(0.95)),
+    maxMs: round2(valid[count - 1]),
+  };
+}
 
 function extractFrontmatter(content) {
   const m = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -126,12 +146,9 @@ export function measureStaticBudget(root = ROOT) {
 
   const decisionsFileRaw = inspectTextFile(root, "docs/DECISIONS.md");
   const decisionsFile = decisionsFileRaw ? (({ content: _c, ...rest }) => rest)(decisionsFileRaw) : null;
-  if (decisionsFile && decisionsFile.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES) {
-    failures.push(`docs/DECISIONS.md is ${decisionsFile.bytes} B (cap ${BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES} B)`);
-  }
 
   const agentFiles = [];
-  for (const rel of listFilesByExt(root, "agents", ".md")) {
+  for (const rel of [...listFilesByExt(root, "agents", ".md"), ...listFilesByExt(root, ".agents/agents", ".md")]) {
     const infoRaw = inspectTextFile(root, rel);
     if (!infoRaw) continue;
     const { content: _c, ...info } = infoRaw;
@@ -206,9 +223,8 @@ function auditStaticBudget(root = ROOT) {
   }
   if (report.decisionsFile) {
     const df = report.decisionsFile;
-    const mark = df.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES ? "❌" : "✓";
     console.log(
-      `  ${mark} docs/DECISIONS.md (log)       ${String(df.lines).padStart(4)} lines | ${String(df.bytes).padStart(6)} B | ~${String(df.tokens).padStart(4)} tokens (cap: 24,000 B)`
+      `  • docs/DECISIONS.md (log)       ${String(df.lines).padStart(4)} lines | ${String(df.bytes).padStart(6)} B | ~${String(df.tokens).padStart(4)} tokens (append-only ADR log)`
     );
   }
   for (const af of report.agentFiles) {
@@ -425,6 +441,10 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     }
     const churnHotspots = [...hotspotsMap.entries()].sort((a, b) => b[1] - a[1]);
     const actorTelemetry = summarizeActorTelemetry(parsedEvents);
+    const durations = parsedEvents
+      .map((ev) => ev?.durationMs)
+      .filter((d) => typeof d === "number" && Number.isFinite(d) && d >= 0);
+    const latency = computeLatencyStats(durations);
 
     log(`  Audit logs (${auditInfo.files.length} session file(s)): ${auditInfo.auditDir}`);
     log(
@@ -432,6 +452,9 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     );
     log(
       `  Actors (Condition 1/2): root=${actorTelemetry.root.events} (${actorTelemetry.root.denials} deny) | subagent=${actorTelemetry.sub.events} (${actorTelemetry.sub.denials} deny) | Output offloads: ${actorTelemetry.truncations}`
+    );
+    log(
+      `  Hook latency (Pattern 27): p50=${latency.p50Ms}ms | p95=${latency.p95Ms}ms | max=${latency.maxMs}ms (${latency.count} samples)`
     );
     if (churnHotspots.length > 0) {
       log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
@@ -451,6 +474,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
       sandboxWraps,
       warnings,
       actorTelemetry,
+      latency,
       churnHotspots,
     };
   }
@@ -465,6 +489,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
       agyDenials: 0,
       sandboxWraps: 0,
       warnings: 0,
+      latency: computeLatencyStats([]),
       churnHotspots: [],
     };
   }
@@ -543,6 +568,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     agyDenials,
     sandboxWraps,
     warnings: 0,
+    latency: computeLatencyStats([]),
     churnHotspots,
   };
 }

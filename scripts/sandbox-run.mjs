@@ -1353,6 +1353,25 @@ function findSymlinkSecretRefusal(cmdArgs, root) {
   return null;
 }
 
+function resolveWin32Spawn(cmdArgs) {
+  if (process.platform !== "win32" || !Array.isArray(cmdArgs) || cmdArgs.length === 0) return cmdArgs;
+  const raw = String(cmdArgs[0] || "").trim();
+  const base = path.posix.basename(raw.replace(/\\/g, "/")).toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+  if (base !== "npm" && base !== "npx") return cmdArgs;
+  const cliName = base === "npm" ? "npm-cli.js" : "npx-cli.js";
+  const nodeDir = path.dirname(process.execPath);
+  const candidates = [
+    path.join(nodeDir, "node_modules", "npm", "bin", cliName),
+    path.join(nodeDir, "..", "lib", "node_modules", "npm", "bin", cliName),
+  ];
+  const cliPath = candidates.find((p) => existsSync(p));
+  if (cliPath) return [process.execPath, cliPath, ...cmdArgs.slice(1)];
+  if (!raw.includes("/") && !raw.includes("\\") && !/\.(?:cmd|bat|exe)$/i.test(raw)) {
+    return [`${base}.cmd`, ...cmdArgs.slice(1)];
+  }
+  return cmdArgs;
+}
+
 export function runInSandbox(cmdArgs, options = {}) {
   if (!Array.isArray(cmdArgs) || cmdArgs.length === 0) {
     return { status: 2, stdout: "", stderr: "sandbox-run: command arguments required\n", sandboxed: false };
@@ -1366,7 +1385,8 @@ export function runInSandbox(cmdArgs, options = {}) {
     if (!options.allowUnsandboxed || strictKernel) {
       return { status: 126, stdout: "", stderr: `sandbox-run: ${caps.reason}\n`, sandboxed: false };
     }
-    const direct = spawnSync(cmdArgs[0], cmdArgs.slice(1), { cwd: root, encoding: "utf8", stdio: options.stdio ?? "pipe" });
+    const spawnArgs = resolveWin32Spawn(cmdArgs);
+    const direct = spawnSync(spawnArgs[0], spawnArgs.slice(1), { cwd: root, encoding: "utf8", stdio: options.stdio ?? "pipe" });
     return { status: direct.status ?? 1, stdout: direct.stdout ?? "", stderr: direct.stderr ?? "", sandboxed: false };
   }
   if (ro && options.extraRw?.length) {
@@ -1440,8 +1460,9 @@ export function runInSandbox(cmdArgs, options = {}) {
         return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
       }
       try {
+        const spawnArgs = resolveWin32Spawn(cmdArgs);
         const res = withProtectedReadOnlyLock(effectiveRoot, () =>
-          spawnSync(cmdArgs[0], cmdArgs.slice(1), {
+          spawnSync(spawnArgs[0], spawnArgs.slice(1), {
             cwd: effectiveRoot,
             encoding: "utf8",
             stdio: options.stdio ?? "pipe",
@@ -1449,7 +1470,7 @@ export function runInSandbox(cmdArgs, options = {}) {
             env,
           })
         );
-        const childErr = res.stderr ?? (res.error ? `${res.error.message}\n` : "");
+        const childErr = (res.stderr || "") || (res.error ? `${res.error.message}\n` : "");
         return applySandboxOutputCap({
           status: res.status ?? 1,
           stdout: res.stdout ?? "",

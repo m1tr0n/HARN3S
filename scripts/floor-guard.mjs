@@ -24,10 +24,17 @@ const IGNORED_FILES = new Set([
 ]);
 
 const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/;
+const JS_TS_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 const CONFIG_LINT_RE =
   /(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|\.eslintrc(?:\.(?:json|ya?ml|js|cjs|mjs))?|eslint\.config\.(?:js|cjs|mjs|ts)|biome\.jsonc?)$/i;
 const MIN_EXPECT_ERROR_REASON_CHARS = 12;
 const SKIP_NAMES = new Set(["skip", "only", "todo"]);
+
+export const BOY_SCOUT_CAPS = Object.freeze({
+  MAX_ADDED_HUNK_LINES: 140,
+  MAX_INDENT_LEVELS: 6,
+  MIN_COMMENTED_CODE_STREAK: 8,
+});
 
 const PATTERNS = [
   {
@@ -50,14 +57,48 @@ const PATTERNS = [
     regex: /\b(?:it|test|describe)\.(?:skip|only|todo)\s*\(|\b(?:it|test|describe)\s*\([^)]*,\s*\{\s*(?:skip|only|todo)\s*:/,
     message: "Added `.skip(` / `.only(` / `.todo(` or `{ skip/only/todo }` to tests (all tests must run cleanly)",
   },
+  {
+    id: "MERGE_CONFLICT_MARKER",
+    regex: /^(?:<{7}\s|={7}\s*$|>{7}\s)/,
+    message: "Added unresolved Git merge conflict marker",
+  },
 ];
+
+function isValidPyTypeIgnore(line) {
+  const m = /#\s*type:\s*ignore(?:\[([^\]]*)\])?(.*)$/.exec(line);
+  if (!m) return true;
+  const code = String(m[1] ?? "").trim();
+  if (!code || !/^[A-Za-z0-9_-]+(?:\s*,\s*[A-Za-z0-9_-]+)*$/.test(code)) return false;
+  const tail = String(m[2] ?? "").trim();
+  if (!tail.startsWith("#")) return false;
+  return tail.slice(1).trim().length >= MIN_EXPECT_ERROR_REASON_CHARS;
+}
 
 const LANG_SKIP_RULES = [
   {
     ext: ".py",
     id: "PY_TEST_SKIP",
-    regex: /^\s*@(?:pytest\.mark|unittest)\.skip(?:[Ii]f|Unless)?\b|\bpytest\.skip\s*\(/,
-    message: "Added Python test skip marker (`pytest.mark.skip` / `unittest.skip`)",
+    regex: /^\s*@(?:pytest\.mark\.(?:skip(?:[Ii]f)?|xfail)|unittest\.skip(?:[Ii]f|Unless)?)\b|\bpytest\.(?:skip|importorskip)\s*\(|\bunittest\.SkipTest\b/,
+    message: "Added Python test skip/xfail suppression (`pytest.mark.skip`, `pytest.mark.xfail`, `pytest.skip`, `pytest.importorskip`, `unittest.skip`, `unittest.SkipTest`)",
+  },
+  {
+    ext: ".py",
+    id: "PY_TYPE_IGNORE_BARE",
+    regex: /#\s*type:\s*ignore\b/,
+    allowIf: isValidPyTypeIgnore,
+    message: "Added bare `# type: ignore` without mypy code and reason (`# type: ignore[code] # <reason >= 12 chars>`)",
+  },
+  {
+    exts: JS_TS_EXTS,
+    id: "DEBUGGER_STATEMENT",
+    regex: /^\s*debugger\s*;?\s*(?:\/\/.*)?$/,
+    message: "Added leftover interactive debugger statement (`debugger`, `breakpoint()`, `pdb.set_trace()`)",
+  },
+  {
+    ext: ".py",
+    id: "DEBUGGER_STATEMENT",
+    regex: /^\s*(?:breakpoint\s*\(\s*\)|(?:import\s+pdb\s*;\s*)?pdb\.set_trace\s*\(\s*\))\s*(?:#.*)?$/,
+    message: "Added leftover interactive debugger statement (`debugger`, `breakpoint()`, `pdb.set_trace()`)",
   },
   {
     ext: ".go",
@@ -208,6 +249,11 @@ const isCheckedCodeFile = (rel) => {
   return !rel.startsWith(".agents/") && !rel.startsWith("docs/");
 };
 
+const isTestFilePath = (rel) =>
+  /\.(?:test|spec)\.[^/]+$/i.test(rel) ||
+  /(?:^|\/)tests?\//.test(rel) ||
+  /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/i.test(rel);
+
 const isConfigOrLintFile = (rel) => {
   if (!rel || IGNORED_FILES.has(rel) || rel.startsWith(".agents/") || rel.startsWith("docs/")) return false;
   return CONFIG_LINT_RE.test(rel);
@@ -263,7 +309,7 @@ function hasDatedDecisionInRepo(root, staged = false) {
       const args = staged
         ? ["diff", "--cached", "--unified=0", "--", "docs/DECISIONS.md"]
         : ["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"];
-      const diff = execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe" });
+      const diff = execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
       if (/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff)) return true;
     } catch {}
   }
@@ -282,12 +328,49 @@ function diffTextHasDatedDecision(diffText) {
   return false;
 }
 
+const TEST_EARLY_EXIT_ZERO_RE =
+  /\b(?:(?:sys\.exit|os\._exit|process\.exit)\s*\(\s*(?:0\s*)?\)|raise\s+SystemExit(?:\s*\(\s*(?:0\s*)?\)|\b(?!\s*\()))/;
+
+function stripTestLiteralsAndComments(line, ext) {
+  const s = String(line ?? "");
+  const isHashComment = ext === ".py";
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\" && i + 1 < s.length) {
+        i++;
+        continue;
+      }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      quote = c;
+      out += " __STR__ ";
+      continue;
+    }
+    if (isHashComment && c === "#") break;
+    if (!isHashComment && c === "/" && s[i + 1] === "/") break;
+    if (!isHashComment && c === "/" && s[i + 1] === "*") {
+      const end = s.indexOf("*/", i + 2);
+      if (end === -1) break;
+      out += " ";
+      i = end + 1;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
 function scanText(file, text, violations, { hasDecision = false } = {}) {
   const norm = String(text ?? "").replace(/\r\n/g, "\n");
   const lines = norm.split("\n");
   const flaggedMap = new Map();
   const ext = path.posix.extname(file).toLowerCase();
-  const isTestFile = /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(file) || /(?:^|\/)tests?\//.test(file);
+  const isTestFile = isTestFilePath(file);
 
   if (isCheckedCodeFile(file)) {
     const hasTestContext = isTestFile || /\b(?:it|test|describe)\s*\(/.test(norm);
@@ -342,9 +425,21 @@ function scanText(file, text, violations, { hasDecision = false } = {}) {
       }
 
       for (const lrule of LANG_SKIP_RULES) {
-        if (ext === lrule.ext && lrule.regex.test(line)) {
+        const extMatch = lrule.exts ? lrule.exts.has(ext) : ext === lrule.ext;
+        if (extMatch && lrule.regex.test(line) && (!lrule.allowIf || !lrule.allowIf(line))) {
           pushViolation(violations, flaggedMap, file, lrule.id, lrule.message, line, idx);
         }
+      }
+      if (isTestFile && TEST_EARLY_EXIT_ZERO_RE.test(stripTestLiteralsAndComments(line, ext))) {
+        pushViolation(
+          violations,
+          flaggedMap,
+          file,
+          "TEST_EARLY_EXIT_ZERO",
+          "Added early exit(0) inside a test file (reward-hacking test runner bypass)",
+          line,
+          idx
+        );
       }
     }
 
@@ -466,7 +561,7 @@ function getDiff() {
     ? ["diff", "--cached", "--unified=0", "--no-color"]
     : ["diff", "HEAD", "--unified=0", "--no-color"];
   try {
-    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: "pipe" });
+    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Floor Guard failed closed: git ${args.slice(0, 2).join(" ")} failed (${msg})`);
@@ -480,6 +575,7 @@ export function scanUntrackedFiles(root = ROOT, options = {}) {
       cwd: root,
       encoding: "utf8",
       stdio: "pipe",
+      maxBuffer: 64 * 1024 * 1024,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -534,6 +630,101 @@ export function scanDiff(diffText, options = {}) {
   }
   flushHunk();
   return violations;
+}
+
+const SINGLE_LINE_COMMENT_RE = /^\s*(?:\/\/|#)/;
+const COMMENTED_CODE_SYNTAX_RE =
+  /(?:;\s*$|^\s*(?:\/\/|#)\s*(?:const|let|var|function|return|if|for|while|def|class|import|from)\b)/;
+const DEEP_CONTROL_FLOW_RE = /^([ \t]+)(?:if|for|while|switch|try|catch|elif|except)\b/;
+
+/**
+ * Boy Scout structural hygiene sensor (clean-code architectural trigger).
+ * Scans added hunks in non-test source files for oversized hunks, deep nesting,
+ * and contiguous commented-out code blocks.
+ */
+export function scanBoyScoutHygiene(diffText, options = {}) {
+  const warnings = [];
+  const maxHunk = options.maxAddedHunkLines ?? BOY_SCOUT_CAPS.MAX_ADDED_HUNK_LINES;
+  const maxIndent = options.maxIndentLevels ?? BOY_SCOUT_CAPS.MAX_INDENT_LEVELS;
+  const minCommentStreak = options.minCommentedCodeStreak ?? BOY_SCOUT_CAPS.MIN_COMMENTED_CODE_STREAK;
+
+  let currentFile = "";
+  let hunkLines = [];
+
+  const flushHunk = () => {
+    if (hunkLines.length === 0 || !isCheckedCodeFile(currentFile) || isTestFilePath(currentFile)) {
+      hunkLines = [];
+      return;
+    }
+
+    if (hunkLines.length > maxHunk) {
+      warnings.push({
+        file: currentFile,
+        rule: "GOD_HUNK_ADDED",
+        message: `Added ${hunkLines.length} consecutive lines in a single hunk (> ${maxHunk}); extract cohesive helpers (Boy Scout Rule)`,
+        snippet: `${hunkLines[0].trim().replace(/\s+/g, " ").slice(0, 80)} (+${hunkLines.length} lines)`,
+      });
+    }
+
+    let commentStreak = [];
+    let codeHitCount = 0;
+    const flushComments = () => {
+      if (commentStreak.length >= minCommentStreak && codeHitCount >= Math.ceil(minCommentStreak / 2)) {
+        warnings.push({
+          file: currentFile,
+          rule: "COMMENTED_OUT_CODE_BLOCK",
+          message: `Added ${commentStreak.length} consecutive commented-out code lines (>= ${minCommentStreak}); remove dead code instead of commenting it out (Boy Scout Rule)`,
+          snippet: commentStreak[0].trim().replace(/\s+/g, " ").slice(0, 100),
+        });
+      }
+      commentStreak = [];
+      codeHitCount = 0;
+    };
+
+    for (const line of hunkLines) {
+      if (SINGLE_LINE_COMMENT_RE.test(line)) {
+        commentStreak.push(line);
+        if (COMMENTED_CODE_SYNTAX_RE.test(line)) codeHitCount++;
+      } else {
+        flushComments();
+        const m = DEEP_CONTROL_FLOW_RE.exec(line);
+        if (m) {
+          const indent = m[1];
+          const tabCount = (indent.match(/\t/g) || []).length;
+          const spaceEquiv = indent.replace(/\t/g, "    ").length;
+          if (tabCount >= maxIndent || spaceEquiv >= maxIndent * 4) {
+            warnings.push({
+              file: currentFile,
+              rule: "DEEP_NESTING_ADDED",
+              message: `Deeply nested control flow (>= ${maxIndent} levels / ${maxIndent * 4} spaces); flatten with early returns (Boy Scout Rule)`,
+              snippet: line.trim().replace(/\s+/g, " ").slice(0, 100),
+            });
+          }
+        }
+      }
+    }
+    flushComments();
+    hunkLines = [];
+  };
+
+  for (const rawLine of String(diffText ?? "").split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ b/")) {
+      flushHunk();
+      currentFile = rawLine.slice(6).trim();
+      continue;
+    }
+    if (rawLine.startsWith("@@") || rawLine.startsWith("--- ") || rawLine.startsWith("diff --git ")) {
+      flushHunk();
+      continue;
+    }
+    if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+      hunkLines.push(rawLine.slice(1));
+    } else if (hunkLines.length > 0) {
+      flushHunk();
+    }
+  }
+  flushHunk();
+  return warnings;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

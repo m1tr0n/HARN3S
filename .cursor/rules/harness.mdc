@@ -2,4 +2,4 @@
 description: Universal harness routing, guards, and Goldfish review rules.
 alwaysApply: true
 ---
-Follow `AGENTS.md` and `docs/MODEL-RULES.md`. Review diffs via zero-context `agents/goldfish-critic.md` + `docs/CODING-STANDARDS.md`.
+Follow `AGENTS.md`, `docs/MODEL-RULES.md`, `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `docs/CODING-STANDARDS.md`. Review diffs via zero-context `.agents/agents/argon-critic.md`.

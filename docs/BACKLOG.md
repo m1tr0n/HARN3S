@@ -1,7 +1,7 @@
-# Backlog
+# Project Backlog
 
-One-line notes for ideas, technical debt, and future improvements.
-Do not expand scope during an ongoing task; add ideas here instead.
+## Completed
+- [x] Initialize Universal OO-Harness v5.4 perimeter guards, verification checks, and multi-shell routing.
 
-- [ ] Define project tech stack and primary business requirements
-- [ ] Add project-specific automated test suite and linter commands
+## Upcoming
+- [ ] Tailor `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `scripts/project-rules.mjs` to domain invariants.

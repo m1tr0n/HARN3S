@@ -1,33 +1,31 @@
 {
-  "name": "project-harness",
-  "version": "0.1.0",
+  "name": "universal-oo-harness",
+  "version": "5.4.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
-    "test:fast": "node --test --test-skip-pattern=\"^(30|32|34|35)\\.\" tests/*.test.mjs",
-    "rules:check": "node scripts/rules-check.ts",
+    "test": "node --test tests/universal-harness.test.mjs",
+    "rules:check": "node scripts/rules-check.mjs",
     "floor:check": "node scripts/floor-guard.mjs",
-    "self-search": "node scripts/harness-metrics.mjs",
     "session:check": "node scripts/session-compact.mjs --check",
     "session:compact": "node scripts/session-compact.mjs --force",
+    "self-search": "node scripts/harness-metrics.mjs",
+    "critic:gate": "node harness/global/critic-gate.mjs",
+    "sandbox": "node scripts/sandbox-run.mjs",
+    "rlm:slice": "node scripts/rlm-slice.mjs",
     "skills:link": "node scripts/link-agent-skills.mjs",
-    "skills:eval": "node scripts/ab-benchmark.mjs --eval-skill-triggers",
     "harness:global": "node scripts/install-global-harness.mjs",
     "harness:bootstrap": "node scripts/bootstrap.mjs",
+    "harness:adopt": "node scripts/adopt.mjs",
     "harness:pull": "node scripts/harness-sync.mjs --pull",
     "harness:rollback": "node scripts/harness-sync.mjs --rollback",
     "harness:incident": "node scripts/harness-incident.mjs",
-    "harness:propose": "node scripts/harness-sync.mjs --propose-fix",
-    "harness:consolidate": "node scripts/harness-sync.mjs --consolidate-sim",
-    "harness:privacy": "node scripts/harness-sync.mjs --privacy-check",
+    "harness:port": "node scripts/harness-sync.mjs --apply-project .",
+    "harness:redteam": "node scripts/ab-benchmark.mjs --redteam",
     "bench:ab": "node scripts/ab-benchmark.mjs",
-    "sandbox": "node scripts/sandbox-run.mjs",
-    "critic:gate": "node harness/global/critic-gate.mjs"
-  },
-  "devDependencies": {
-    "@types/node": "^22.0.0",
-    "tsx": "^4.19.0",
-    "typescript": "^5.6.0"
+    "harness:privacy": "node scripts/harness-sync.mjs --privacy-check --repo .",
+    "harness:consolidate": "node scripts/harness-sync.mjs --consolidate-sim --repo .",
+    "harness:propose": "node scripts/harness-sync.mjs --propose-fix --repo .",
+    "verify": "npm run rules:check && npm run floor:check && npm run harness:redteam && npm test"
   }
 }
