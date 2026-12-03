@@ -27,37 +27,15 @@ function toTargetRel(target, root) {
   return raw;
 }
 
+/** Text of the pending (uncommitted) DECISIONS entries, "" when none; it unlocks only the paths it names (audit F22). */
 export function decisionsEntryAdded(root = DEFAULT_ROOT) {
-  const decPath = path.join(root, DECISIONS);
-  if (!existsSync(decPath)) return false;
-  let text = "";
-  try {
-    text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
-  } catch {
-    return false;
-  }
-  const sections = text.split(/^(?=## )/m);
-  const refs = process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
-  for (const ref of refs) {
-    let diff = "";
-    try {
-      diff = execFileSync("git", ["diff", "--unified=0", ref, "--", DECISIONS], {
-        cwd: root,
-        encoding: "utf8",
-      });
-    } catch {
-      continue;
-    }
-    const addedHeadings = [...diff.matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim());
-    if (addedHeadings.length === 0) continue;
-    const valid = addedHeadings.some((h) => {
-      const sec = sections.find((s) => s.split("\n")[0].trim() === h);
-      return sec && /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec);
-    });
-    if (valid) return true;
-  }
-  return false;
+  return pendingDecisionText(root);
 }
+
+/** New text a write would put into the file: Write content, Edit new_string, MultiEdit edits. */
+const newTextsOf = (input) => [input?.content, input?.new_string, input?.CodeContent, input?.ReplacementContent,
+  ...(Array.isArray(input?.edits) ? input.edits.map((e) => e?.new_string) : []),
+  ...(Array.isArray(input?.ReplacementChunks) ? input.ReplacementChunks.map((e) => e?.ReplacementContent) : [])].filter((t) => typeof t === "string");
 
 /**
  * Pure synchronous Query function (Command-Query Separation).

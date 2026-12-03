@@ -63,6 +63,9 @@ export const REFUSAL_RULES = Object.freeze({
   WRITE_SECRET_FILE: "WRITE_SECRET_FILE",
   WRITE_PROTECTED_NO_DECISION: "WRITE_PROTECTED_NO_DECISION",
   COMMAND_TOO_COMPLEX: "COMMAND_TOO_COMPLEX",
+  WRITE_PROTECTED_NOT_NAMED: "WRITE_PROTECTED_NOT_NAMED",
+  HOOKS_DISABLE: "HOOKS_DISABLE",
+  SANDBOX_WRAP_DISABLED: "SANDBOX_WRAP_DISABLED",
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -803,14 +806,80 @@ export function classifyWriteRefusal(target, root, { hasDecision = false } = {})
     };
   }
   if (rel.toLowerCase() !== "docs/decisions.md" && loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase())) {
-    if (!(typeof hasDecision === "function" ? hasDecision() : hasDecision)) {
+    const approval = typeof hasDecision === "function" ? hasDecision() : hasDecision;
+    if (!approval) {
       return {
         ruleId: REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION,
         reason: `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`,
       };
     }
+    // A pending entry's text unlocks only the paths it names (audit F22); `true` is the legacy all-paths form.
+    if (typeof approval === "string" && !decisionCoversPath(approval, rel)) {
+      return {
+        ruleId: REFUSAL_RULES.WRITE_PROTECTED_NOT_NAMED,
+        reason: `Blocked: ${rel} is protected (docs/PROTECTED.txt) and the pending docs/DECISIONS.md entry does not name it; list \`${rel}\` (or its directory as \`${path.posix.dirname(rel)}/*\`) in the entry.`,
+      };
+    }
   }
   return null;
+}
+
+/**
+ * Text of the valid dated DECISIONS entries added since `HEAD` (uncommitted), or "" when none.
+ * The approval window ends at commit; `RULES_BASE_REF` deliberately does not widen it (audit F21).
+ */
+export function pendingDecisionText(root) {
+  try {
+    const decPath = path.join(root, "docs", "DECISIONS.md");
+    if (!existsSync(decPath)) return "";
+    const text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
+    const res = spawnSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], { cwd: root, encoding: "utf8", timeout: 10_000 });
+    if (res.status !== 0) return "";
+    const added = new Set([...String(res.stdout).matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim()));
+    const valid = text.split(/^(?=## )/m).filter((sec) => added.has(sec.split("\n")[0].trim()) &&
+      /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec));
+    return valid.join("\n");
+  } catch {
+    return ""; // fail closed when git is unavailable
+  }
+}
+
+/** Whether DECISIONS text names `rel` exactly or through a glob such as `.claude/hooks/*`. */
+export function decisionCoversPath(text, rel) {
+  const target = String(rel).replace(/\\/g, "/").toLowerCase(), body = String(text ?? "").toLowerCase();
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`(?:^|[^\\w./-])${esc(target)}(?=$|[^\\w/-])`).test(body)) return true;
+  for (const [glob] of body.matchAll(/[\w./-]*\*[\w.*/-]*/g)) {
+    if (!glob.includes("/")) continue; // a bare `*` or `*.md` names nothing specific
+    const re = new RegExp(`^${glob.split("*").map(esc).join("[^/]*")}$`);
+    if (re.test(target)) return true;
+  }
+  return false;
+}
+
+const HOOK_CONTROL_FILE_RE = /^(?:\.claude\/settings(?:\.local)?\.json|zcode\.json|\.agents\/hooks\.json|\.cursor\/hooks\.json|\.codex\/(?:hooks\.json|config\.toml))$/i;
+const HOOK_DISABLE_RE = /disableAllHooks|HARNESS_NO_SANDBOX_WRAP|RULES_BASE_REF|"enabled"\s*:\s*false/i;
+
+/** Refuses new text for a hook-control file that switches guards off, approval or not (audit F21). */
+export function classifyWriteContent(target, root, texts = []) {
+  const baseRoot = root ? path.resolve(root) : process.cwd();
+  const rel = path.relative(baseRoot, path.resolve(baseRoot, stripNtfsArtifacts(String(target ?? "")).replace(/\\/g, "/"))).split(path.sep).join("/");
+  if (!HOOK_CONTROL_FILE_RE.test(rel)) return null;
+  const hit = texts.map((t) => String(t ?? "")).join("\n").match(HOOK_DISABLE_RE);
+  return hit ? { ruleId: REFUSAL_RULES.HOOKS_DISABLE, reason: `Blocked: writing \`${hit[0]}\` into ${rel} would switch harness guards off; only the owner may do that, by hand` } : null;
+}
+
+/** Claude Code settings files that are in effect for `root`, for the session-start check. */
+export function hookDisableFindings(root) {
+  const files = [path.join(root, ".claude", "settings.json"), path.join(root, ".claude", "settings.local.json"), path.join(os.homedir(), ".claude", "settings.json")];
+  const out = [];
+  for (const f of files) {
+    let text = "";
+    try { text = readFileSync(f, "utf8"); } catch { continue; }
+    const hit = text.match(HOOK_DISABLE_RE);
+    if (hit) out.push(`${f}: ${hit[0]}`);
+  }
+  return out;
 }
 
 /**
