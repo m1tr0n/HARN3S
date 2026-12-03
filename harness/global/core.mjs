@@ -1,7 +1,7 @@
 // Unified Systems Core of the Universal OO-Harness.
 // Shared between the global layer (~/.agent-harness/) and project hooks (.claude/hooks/*.mjs):
 //   1. Atomic text/JSON persistence (temp-file + fsync + POSIX rename) & O_EXCL file locking.
-//   2. Secret-file & protected-document classification.
+//   2. Re-exports canonical symlink/secret/brain perimeter from `./path-perimeter.mjs` (v5.5).
 //   3. Re-exports quote-aware recursive shell parser from `./shell-parser.mjs` (v4.3 ARCH-01).
 //   4. Command refusal engine, file-write perimeter guard, and selective OS-sandbox router.
 import { spawnSync } from "node:child_process";
@@ -10,6 +10,11 @@ import { closeSync, constants as fsConstants, existsSync, fsyncSync, mkdirSync, 
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  deobfuscatePsToken, expandHomePath, extractReadCandidates, getHarnessHome, globMayMatchSecret,
+  HOME, isAllowedBrainArtifact, isHarnessSpillLogPath, isSecretName, isSecretPath,
+  resolveCanonicalPath, stripNtfsArtifacts,
+} from "./path-perimeter.mjs";
 import {
   baseBin, CMD_SWITCH_RE, consumeQuoteOrEscape, COPY_VALUE_FLAGS, DANGEROUS_ENV_VARS,
   ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
@@ -20,12 +25,15 @@ import {
   unwrapCommandTokens, visitCommand,
 } from "./shell-parser.mjs";
 
-export { extractBalancedSubshells, segments, splitShellPipeline, stripHeredocs, tokenizeShellArgs };
+export {
+  deobfuscatePsToken, expandHomePath, extractBalancedSubshells, extractReadCandidates,
+  globMayMatchSecret, HOME, isAllowedBrainArtifact, isHarnessSpillLogPath, isSecretName,
+  isSecretPath, resolveCanonicalPath, segments, splitShellPipeline, stripHeredocs,
+  stripNtfsArtifacts, tokenizeShellArgs, unwrapCommandTokens,
+};
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
-const harnessHome = () => process.env.AGENT_HARNESS_HOME || HOME;
-const stateDir = () => path.join(harnessHome(), "state");
+const stateDir = () => path.join(getHarnessHome(), "state");
 
 export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it was refused and why, and change approach.";
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";
@@ -35,6 +43,7 @@ export const SECRET_READ = "that file holds secrets (.env, private key, credenti
 export const REFUSAL_RULES = Object.freeze({
   PIPE_CODEC_TO_INTERPRETER: "PIPE_CODEC_TO_INTERPRETER",
   DANGEROUS_ENV_VAR: "DANGEROUS_ENV_VAR",
+  ENV_SECRET_DUMP: "ENV_SECRET_DUMP",
   PROTECTED_SHELL_MUTATION: "PROTECTED_SHELL_MUTATION",
   GIT_HOOKS_PATH_OVERRIDE: "GIT_HOOKS_PATH_OVERRIDE",
   GIT_RESET_HARD: "GIT_RESET_HARD",
@@ -136,178 +145,97 @@ export function loadProtectedPaths(root) {
   try { return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.replace(/#.*/, "").trim()).filter(Boolean); } catch { return []; }
 }
 
-// --- 2. Secrets Classification ----------------------------------------------
-
-const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
-const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?)$/i;
-const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
-
-/** Strips Windows NTFS Alternate Data Stream suffixes (`::$DATA`, `:stream`) and trailing dots/spaces on every path segment while preserving drive letters and `.`/`..`. */
-export function stripNtfsArtifacts(raw) {
-  const s = String(raw ?? "").trim();
-  if (!s) return "";
-  const driveMatch = /^([A-Za-z]:)(.*)$/.exec(s);
-  const drive = driveMatch ? driveMatch[1] : "";
-  const rest = driveMatch ? driveMatch[2] : s;
-  const parts = rest.split(/([/\\]+)/);
-  for (let i = 0; i < parts.length; i += 2) {
-    let seg = parts[i];
-    if (!seg || seg === "." || seg === "..") continue;
-    seg = seg.replace(/:.*$/, "");
-    if (seg && seg !== "." && seg !== "..") {
-      seg = seg.replace(/[. ]+$/, "");
-    }
-    parts[i] = seg;
-  }
-  return `${drive}${parts.join("")}`;
-}
-
-/** Strips PowerShell single-character backtick escapes (e.g. ``.`e`nv`` -> `.env`). */
-export const deobfuscatePsToken = (tok) => String(tok ?? "").replace(/`([^`\s])/g, "$1");
-
-/** True when a path, filename, or glob targets live credentials or private keys. */
-export function isSecretName(name) {
-  const cleaned = stripNtfsArtifacts(String(name ?? "").trim().replace(/^["']|["']$/g, ""));
-  if (!cleaned || cleaned.startsWith("-")) return false;
-  const base = path.posix.basename(cleaned.replace(/\\/g, "/"));
-  if (!base) return false;
-  if (/^\*?\.env\b/i.test(base) || /^\.env\*/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
-  if (/^id_(?:\*|(?:rsa|dsa|ecdsa|ed25519)(?:\*|\..*)?)$/i.test(base) && !/\.pub$/i.test(base)) return true;
-  return /^\.(npmrc|pypirc|netrc)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
-}
-
-const GLOB_META_RE = /[*?[\]]/;
-// Probe names a shell/PowerShell glob could expand to. kind: s = strong basename, g = generic
-// extension (glob basename must start with a literal), d = needs a directory part in the glob.
-const SECRET_GLOB_PROBES = [
-  ...[".env", ".env.local", ".env.production", ".env.development", ".env.prod", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-    "server.pem", "server.key", "cert.p12", "cert.pfx", "app.keystore", "app.jks", ".npmrc", ".pypirc", ".netrc",
-    ".git-credentials", ".pgpass", ".pnpmrc", "prod.tfvars"].map((p) => [p, "s"]),
-  ...["credentials.json", "service-account.json", ".yarnrc.yml", ".my.cnf"].map((p) => [p, "g"]),
-  ...[".aws/credentials", ".aws/config", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml",
-    ".claude/.credentials.json", ".agent-harness/state.json"].map((p) => [p, "d"]),
-];
-
-function globSegmentsToRegex(segs) {
-  let out = "";
-  segs.forEach((seg, idx) => {
-    if (idx) out += "/";
-    if (seg === "**") { out += ".*"; return; }
-    for (let i = 0; i < seg.length; i++) {
-      const c = seg[i];
-      if (c === "*") out += "[^/]*";
-      else if (c === "?") out += "[^/]";
-      else if (c === "[") {
-        const end = seg.indexOf("]", i + 2);
-        if (end === -1) { out += "\\["; continue; }
-        let body = seg.slice(i + 1, end);
-        if (body.startsWith("!")) body = `^${body.slice(1)}`;
-        out += `[${body.replace(/\\/g, "\\\\")}]`;
-        i = end;
-      } else out += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
-    }
-  });
-  return out;
-}
-
-/** True when a glob argument (`.en*`, `.e?v`, `*.pe?`, `.aws/cred*`) could expand to a secret file. */
-export function globMayMatchSecret(raw) {
-  const norm = String(raw ?? "").trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!norm || norm.startsWith("-") || !GLOB_META_RE.test(norm) || norm.length > 512) return false;
-  const gsegs = norm.split("/").filter((s) => s && s !== ".");
-  if (!gsegs.length) return false;
-  const hasDir = gsegs.length > 1, base = gsegs[gsegs.length - 1], literalStart = !/^[*?[]/.test(base);
-  const baseHasLiteral = Boolean(base.replace(/[*?[\]!]/g, ""));
-  for (const [probe, kind] of SECRET_GLOB_PROBES) {
-    if (kind === "d") {
-      if (!hasDir) continue;
-    } else {
-      if (!baseHasLiteral) continue;
-      if (kind === "g" && !literalStart) continue;
-    }
-    const psegs = probe.split("/"), n = Math.min(psegs.length, gsegs.length);
-    if (kind === "d" && n < psegs.length) continue;
-    const tailG = gsegs.slice(-n);
-    if (kind === "d" && !tailG.slice(0, -1).every((s) => s !== "**" && Boolean(s.replace(/[*?[\]!]/g, "")))) continue;
-    try {
-      if (new RegExp(`^${globSegmentsToRegex(tailG)}$`, "i").test(psegs.slice(-n).join("/"))) return true;
-    } catch { /* malformed glob: ignore */ }
-  }
-  return false;
-}
-
-/** True when a path or glob targets known secret files, cloud/CLI credentials, or harness audit/state. */
-export function isSecretPath(raw) {
-  const cleaned = stripNtfsArtifacts(String(raw ?? "").trim().replace(/^["']|["']$/g, ""));
-  if (!cleaned || cleaned.startsWith("-")) return false;
-  if (isSecretName(cleaned)) return true;
-  if (GLOB_META_RE.test(cleaned) && globMayMatchSecret(cleaned)) return true;
-  const norm = expandHomePath(cleaned.replace(/\\/g, "/")).replace(/\/+$/, "");
-  const customHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
-  if (customHome.length > 4 && (cleaned.startsWith("~") || path.posix.isAbsolute(norm))) {
-    const abs = path.resolve(norm).replace(/\\/g, "/");
-    if (abs === customHome || abs.startsWith(`${customHome}/`)) return true;
-  }
-  const base = path.posix.basename(norm);
-  if (/\.json$/i.test(base) && SAFE_ENV_SUFFIX.test(base.slice(0, -5))) return false;
-  return SECRET_PATH_RE.test(norm);
-}
-
-/**
- * Extracts file/path/glob candidates from Claude Code or Antigravity read-tool inputs,
- * skipping free-text search queries (`Query`/`query`) and non-path grep patterns.
- */
-export function extractReadCandidates(toolName, input = {}) {
-  const name = String(toolName ?? ""), candidates = [];
-  for (const [k, v] of Object.entries(input ?? {})) {
-    if (k === "Query" || k === "query") continue;
-    if (k.toLowerCase() === "pattern" && name !== "Glob" && name !== "find_by_name" && typeof v === "string" && !/[/*\\]/.test(v)) continue;
-    for (const item of typeof v === "string" ? [v] : Array.isArray(v) ? v : []) {
-      if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
-    }
-  }
-  return candidates;
-}
-
-// --- 3. Protected Path Matching & Git / FS Guard Rules ----------------------
+// --- 2. Protected Path Matching & Git / FS Guard Rules ----------------------
 
 const normalizeRelative = (raw) => { const s = String(raw ?? "").replace(/\\/g, "/"); return s === "/" ? "/" : s.replace(/\/+$/, ""); };
+const fileBase = (tok) => path.posix.basename(String(tok ?? "").replace(/\\/g, "/").replace(/\/+$/, ""));
+const isCpLink = (bin, args) => bin === "cp" && args.some((a) => a === "--symbolic-link" || a === "--link" || (!a.startsWith("--") && /^-[a-zA-Z]*[sl]/.test(a)));
 const GIT_INTERNAL_RE = /^\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?)$/i;
 const DOTNET_IO_RE = /\[(?:System\.)?IO\.(?:File|Directory|FileInfo|DirectoryInfo|StreamReader|StreamWriter)\]::\w+|New-Object\s+(?:-\w+\s+)*(?:System\.)?IO\./i;
-const PS_WRITE_BINS = new Set([
-  "set-content", "sc", "add-content", "ac", "out-file",
-  "clear-content", "clc", "new-item", "ni",
-  "remove-item", "ri", "del", "erase", "rd", "rmdir",
-  "tee-object",
-]);
+const SECRET_ENV_NAME_RE = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|PAT|DSN|CREDENTIAL)(?:_|$)|^AWS_|^(?:[A-Z0-9_]+_)?(?:DATABASE_URL|POSTGRES(?:QL)?_URL|REDIS_URL|MONGO(?:DB)?_UR[IL])$/i;
+const PS_WRITE_BINS = new Set(["set-content", "sc", "add-content", "ac", "out-file", "clear-content", "clc", "new-item", "ni", "remove-item", "ri", "del", "erase", "rd", "rmdir", "tee-object"]);
 const PS_COPY_BINS = new Set(["copy-item", "cpi", "copy"]);
 const PS_MOVE_BINS = new Set(["move-item", "mi", "move", "rename-item", "rni", "ren"]);
 const PS_PATH_FLAG_RE = /^-(?:path|literalpath|filepath|destination|target|newname)$/i;
 const PS_PATH_EQ_RE = /^-(?:path|literalpath|filepath|destination|target|newname)[:=](.+)$/i;
 const PS_NON_PATH_VALUE_FLAG_RE = /^-(?:value|encoding|itemtype|type|filter|include|exclude|credential|stream|delimiter)$/i;
 
-function resolveRelToken(token, root = null) {
-  const raw = stripNtfsArtifacts(token);
-  if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
-  const norm = raw.replace(/\\/g, "/");
-  if (root) return path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
-  return path.posix.isAbsolute(norm) ? null : path.posix.normalize(norm).replace(/^\.\//, "").replace(/\/+$/, "");
+function applyLinkMap(rel, linkMap) {
+  if (!rel || !linkMap?.size) return rel;
+  let cur = rel;
+  for (let hop = 0; hop < 8; hop++) {
+    let changed = false;
+    for (const [k, v] of linkMap.entries()) {
+      if (cur === k || cur.startsWith(`${k}/`)) {
+        cur = path.posix.normalize(cur === k ? v : `${v}/${cur.slice(k.length + 1)}`).replace(/^\.\//, "").replace(/\/+$/, "");
+        changed = true; break;
+      }
+    }
+    if (!changed) break;
+  }
+  return cur;
 }
 
-function isProtectedGitPath(token, root = null) {
-  const rel = resolveRelToken(token, root);
-  if (rel && GIT_INTERNAL_RE.test(rel.replace(/\/+$/, ""))) return rel.replace(/\/+$/, "");
+function resolveRelToken(token, root = null, linkMap = null) {
+  const raw = stripNtfsArtifacts(token);
+  if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
+  const norm = expandHomePath(raw.replace(/\\/g, "/"));
+  if (root) return applyLinkMap(path.relative(root, path.resolve(root, norm)).split(path.sep).join("/").replace(/\/+$/, ""), linkMap);
+  return path.posix.isAbsolute(norm) ? null : applyLinkMap(path.posix.normalize(norm).replace(/^\.\//, "").replace(/\/+$/, ""), linkMap);
+}
+
+function resolveCanonRelToken(token, root = null, linkMap = null) {
+  if (!root) return null;
+  const raw = stripNtfsArtifacts(token);
+  if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
+  const realRoot = resolveCanonicalPath(".", root), realTok = resolveCanonicalPath(raw, root);
+  return applyLinkMap(path.relative(realRoot, realTok).split(path.sep).join("/").replace(/\/+$/, ""), linkMap);
+}
+
+function isProtectedGitPath(token, root = null, linkMap = null) {
+  for (const rel of [resolveRelToken(token, root, linkMap), resolveCanonRelToken(token, root, linkMap)]) if (rel && GIT_INTERNAL_RE.test(rel)) return rel;
   const raw = stripNtfsArtifacts(token);
   if (!raw || raw.startsWith("-") || raw.includes("*")) return null;
   const m = /(?:^|\/)(\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?))$/i.exec(raw.replace(/\\/g, "/").replace(/\/+$/, ""));
   return m ? m[1] : null;
 }
 
-const matchesProtectedPath = (token, target, root = null) => {
-  const rel = resolveRelToken(token, root);
-  return rel ? rel.replace(/\/+$/, "").toLowerCase() === target.toLowerCase() : false;
+const matchesProtectedPath = (token, target, root = null, linkMap = null) => {
+  const lowTarget = target.toLowerCase(), rel = resolveRelToken(token, root, linkMap);
+  if (rel && rel.toLowerCase() === lowTarget) return true;
+  const canonRel = resolveCanonRelToken(token, root, linkMap);
+  return canonRel ? canonRel.toLowerCase() === lowTarget : false;
 };
-const findProtectedHit = (tok, protectedList, root) => protectedList.find((t) => matchesProtectedPath(tok, t, root)) ?? null;
+const findProtectedHit = (tok, protectedList, root, linkMap = null) => protectedList.find((t) => matchesProtectedPath(tok, t, root, linkMap)) ?? null;
+
+function checkLinkTargetHit(srcTok, dstTok, symMode, protectedList, root, linkMap) {
+  const srcRaw = stripNtfsArtifacts(deobfuscatePsToken(srcTok)), dstRaw = dstTok ? stripNtfsArtifacts(deobfuscatePsToken(dstTok)) : "";
+  if (!srcRaw || srcRaw === "/dev/null") return null;
+  const effRoot = root ? path.resolve(root) : process.cwd(), realRoot = resolveCanonicalPath(".", effRoot), srcNorm = expandHomePath(srcRaw.replace(/\\/g, "/"));
+  let dstExpanded = dstRaw ? applyLinkMap(resolveRelToken(dstRaw, effRoot, linkMap) || dstRaw.replace(/\\/g, "/"), linkMap) : "";
+  try { if (dstExpanded && existsSync(path.resolve(effRoot, dstExpanded)) && statSync(path.resolve(effRoot, dstExpanded)).isDirectory()) dstExpanded = `${dstExpanded}/${fileBase(srcRaw)}`; } catch {}
+  const isRelSrc = !path.posix.isAbsolute(srcNorm) && !path.win32.isAbsolute(srcNorm);
+  const linkParents = dstExpanded ? [path.dirname(path.resolve(effRoot, dstExpanded)), path.dirname(resolveCanonicalPath(dstExpanded, effRoot))] : [effRoot];
+  const bases = symMode === "posix" && isRelSrc ? linkParents : symMode === "both" && isRelSrc ? [effRoot, ...linkParents] : [effRoot];
+  for (const bDir of bases) {
+    for (const [cand, rBase] of [[path.resolve(bDir, srcNorm), effRoot], [resolveCanonicalPath(srcRaw, bDir), realRoot]]) {
+      const relRaw = path.relative(rBase, cand), rel = applyLinkMap(relRaw.split(path.sep).join("/").replace(/\/+$/, ""), linkMap);
+      if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) return `outside-workspace link target (${srcRaw})`;
+      if (!rel || rel === ".") return "workspace root directory (.)";
+      if (/^\.git(?:\/|$)/i.test(rel)) return rel;
+      const exact = protectedList.find((p) => p.replace(/\/+$/, "").toLowerCase() === rel.toLowerCase());
+      if (exact) return exact;
+      const anc = protectedList.find((p) => p.replace(/\/+$/, "").toLowerCase().startsWith(`${rel.toLowerCase()}/`));
+      if (anc) return `${anc} (via ancestor directory link ${rel})`;
+    }
+  }
+  if (linkMap && dstExpanded && !dstExpanded.startsWith("..")) {
+    const baseForLink = symMode && isRelSrc ? path.dirname(path.resolve(effRoot, dstExpanded)) : effRoot;
+    const mapped = applyLinkMap(path.relative(effRoot, path.resolve(baseForLink, srcNorm)).split(path.sep).join("/").replace(/\/+$/, ""), linkMap);
+    if (mapped) linkMap.set(dstExpanded, mapped);
+  }
+  return null;
+}
 
 function parseCopyTargets(args) {
   let targetDir = null;
@@ -325,10 +253,7 @@ function parseCopyTargets(args) {
 }
 
 function isInlineEvalCommand(bin, args) {
-  if (bin === "powershell" || bin === "pwsh") {
-    const kind = parsePowerShellCli(args).kind;
-    return kind === "command" || kind === "encoded" || kind === "positional";
-  }
+  if (bin === "powershell" || bin === "pwsh") { const kind = parsePowerShellCli(args).kind; return kind === "command" || kind === "encoded" || kind === "positional"; }
   if (bin === "cmd") return parseCmdCli(args).kind === "command";
   const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
   if (SHELL_BINS.has(bin) || bin === "python" || bin === "python3") return pre.some((a) => !a.startsWith("--") && /^-[a-zA-Z]*c/.test(a));
@@ -337,9 +262,16 @@ function isInlineEvalCommand(bin, args) {
 }
 
 function parsePowerShellPathArgs(args) {
-  const sources = [], destinations = [], newNames = [], names = [], positional = [];
+  const sources = [], destinations = [], newNames = [], names = [], values = [], positional = [];
+  let isLinkItem = false, linkType = "";
   for (let i = 0; i < args.length; i++) {
     const a = args[i], low = a.toLowerCase();
+    if (/^-(?:itemtype|type)$/i.test(a)) { const v = String(args[++i] ?? "").toLowerCase(); if (/^(?:symboliclink|hardlink|junction)$/.test(v)) { isLinkItem = true; linkType = v; } continue; }
+    const ltEq = /^-(?:itemtype|type)[:=](symboliclink|hardlink|junction)$/i.exec(a);
+    if (ltEq) { isLinkItem = true; linkType = ltEq[1].toLowerCase(); continue; }
+    if (low === "-value") { const val = args[++i]; if (val) values.push(val); continue; }
+    const valEq = /^-value[:=](.+)$/i.exec(a);
+    if (valEq) { values.push(valEq[1]); continue; }
     if (PS_PATH_FLAG_RE.test(a)) {
       const val = args[++i];
       if (!val) continue;
@@ -363,71 +295,89 @@ function parsePowerShellPathArgs(args) {
     if (a.startsWith("-") || CMD_SWITCH_RE.test(a)) continue;
     positional.push(a);
   }
-  return { sources, destinations, newNames, names, positional };
+  return { sources, destinations, newNames, names, values, isLinkItem, linkType, positional };
 }
 
-function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
+function checkProtectedMutation(tokens, unwrapped, protectedList, root, linkMap = null) {
+  const effRoot = root || process.cwd();
   const hitOf = (tok) => {
     const norm = deobfuscatePsToken(tok);
-    return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root);
+    if (isHarnessSpillLogPath(norm, effRoot)) return norm;
+    if (/(?:^|[\\/])\.system_generated(?:[\\/]|$)/i.test(norm)) return ".system_generated";
+    return findProtectedHit(norm, protectedList, root, linkMap) || isProtectedGitPath(norm, root, linkMap);
   };
   const firstPosHit = (arr, skip = null) => {
     for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
     return null;
   };
   for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?)$/.test(tokens[i])) { const h = hitOf(tokens[i + 1]); if (h) return h; }
-  const { bin, args } = unwrapped;
+  const { bin, args, argOffset } = unwrapped;
+  for (let i = 0; i < Math.max(0, (argOffset ?? 1) - 1); i++) {
+    if (baseBin(tokens[i]) !== "time") continue;
+    for (let j = i + 1; j < Math.max(0, (argOffset ?? 1) - 1) && tokens[j]?.startsWith("-"); j++) {
+      const tf = tokens[j];
+      if ((tf === "-o" || tf === "--output") && tokens[j + 1]) { const h = hitOf(tokens[++j]); if (h) return h; }
+      else if (tf.startsWith("--output=")) { const h = hitOf(tf.slice(9)); if (h) return h; }
+      else if (/^-[^-]*o/.test(tf)) { const p = tf.indexOf("o"), h = hitOf(p < tf.length - 1 ? tf.slice(p + 1) : tokens[++j]); if (h) return h; }
+    }
+  }
   if (!bin) return null;
   const psBin = deobfuscatePsToken(bin);
   if (bin === "tee" || bin === "chmod" || bin === "chown" || bin === "touch") return firstPosHit(args);
   if (bin === "dd") return args.filter((a) => a.startsWith("of=")).map((a) => hitOf(a.slice(3))).find(Boolean) ?? null;
   const joinedHit = (dir, srcs) => {
     const d = normalizeRelative(deobfuscatePsToken(dir));
-    return srcs.map((s) => {
-      const sb = baseBin(deobfuscatePsToken(s));
-      return hitOf(d === "." ? sb : `${d}/${sb}`);
-    }).find(Boolean) ?? null;
+    return srcs.map((s) => { const sb = fileBase(deobfuscatePsToken(s)); return hitOf(d === "." ? sb : `${d}/${sb}`); }).find(Boolean) ?? null;
   };
+  if (psBin === "mklink") {
+    const mFlags = args.filter((a) => /^\/[dhj]$/i.test(a)), mPos = args.filter((a) => !a.startsWith("/") && !a.startsWith("-"));
+    const isHardOrJunc = mFlags.some((f) => /^\/[hj]$/i.test(f));
+    if (mPos.length >= 2) return hitOf(mPos[0]) || hitOf(mPos[1]) || checkLinkTargetHit(mPos[1], mPos[0], isHardOrJunc ? null : "both", protectedList, root, linkMap);
+    return mPos.length === 1 ? hitOf(mPos[0]) : null;
+  }
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
-    const { targetDir, positional } = parseCopyTargets(args);
+    const { targetDir, positional } = parseCopyTargets(args), cpLink = isCpLink(bin, args);
+    if (bin === "ln" || cpLink) {
+      const isSym = bin === "ln"
+        ? args.some((a) => a === "--symbolic" || (!a.startsWith("--") && /^-[a-zA-Z]*s/.test(a))) && !args.some((a) => a === "--relative" || (!a.startsWith("--") && /^-[a-zA-Z]*r/.test(a)))
+        : args.some((a) => a === "--symbolic-link" || (!a.startsWith("--") && /^-[a-zA-Z]*s/.test(a)));
+      const srcs = targetDir ? positional : (positional.length >= 2 ? positional.slice(0, -1) : positional);
+      const dstBase = targetDir || (positional.length >= 2 ? positional[positional.length - 1] : ".");
+      for (const s of srcs) {
+        const dstPath = targetDir ? `${normalizeRelative(dstBase)}/${fileBase(s)}` : (positional.length >= 2 ? dstBase : fileBase(s));
+        const lh = (!isSym && hitOf(s)) || checkLinkTargetHit(s, dstPath, isSym ? "posix" : null, protectedList, root, linkMap);
+        if (lh) return lh;
+      }
+    }
     if (bin === "mv") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
     if (targetDir) return hitOf(targetDir) || joinedHit(targetDir, positional);
     if (positional.length >= 2) { const dst = positional[positional.length - 1]; return (bin === "mv" ? null : hitOf(dst)) || joinedHit(dst, positional.slice(0, -1)); }
-    return bin === "ln" && positional.length === 1 ? hitOf(baseBin(positional[0])) : null;
+    return bin === "ln" && positional.length === 1 ? hitOf(fileBase(positional[0])) : null;
   }
   if (bin === "rm" || bin === "unlink" || bin === "shred" || bin === "truncate") {
     return firstPosHit(args, bin === "truncate" ? "-s" : null) || (bin === "truncate" ? firstPosHit(args, "--size") : null);
   }
   if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) return firstPosHit(args);
   if (PS_WRITE_BINS.has(psBin)) {
-    const { sources, destinations, newNames, names, positional } = parsePowerShellPathArgs(args);
-    const directHit = [...sources, ...destinations, ...newNames, ...positional].map(hitOf).find(Boolean);
+    const { sources, destinations, newNames, names, values, isLinkItem, linkType, positional } = parsePowerShellPathArgs(args);
+    if (isLinkItem) {
+      const linkDst = [...sources, ...positional][0] || ".", symMode = linkType === "symboliclink" ? "both" : null;
+      for (const v of [...values, ...destinations]) { const lh = hitOf(v) || checkLinkTargetHit(v, linkDst, symMode, protectedList, root, linkMap); if (lh) return lh; }
+    }
+    const directHit = [...sources, ...destinations, ...newNames, ...(isLinkItem ? values : []), ...positional].map(hitOf).find(Boolean);
     if (directHit) return directHit;
     if (psBin === "new-item" || psBin === "ni") {
       const nameDirect = names.map(hitOf).find(Boolean);
       if (nameDirect) return nameDirect;
-      const baseDirs = [...sources, ...positional];
-      for (const dir of baseDirs) {
-        const jh = joinedHit(dir, names);
-        if (jh) return jh;
-      }
+      for (const dir of [...sources, ...positional]) { const jh = joinedHit(dir, names); if (jh) return jh; }
     }
     return null;
   }
   if (PS_COPY_BINS.has(psBin)) {
     const { sources, destinations, positional } = parsePowerShellPathArgs(args);
-    if (destinations.length > 0) {
-      const srcs = sources.length > 0 ? sources : positional;
-      return destinations.map((d) => hitOf(d) || joinedHit(d, srcs)).find(Boolean) ?? null;
-    }
-    if (sources.length > 0 && positional.length >= 1) {
-      const dst = positional[positional.length - 1];
-      return hitOf(dst) || joinedHit(dst, sources);
-    }
-    if (positional.length >= 2) {
-      const dst = positional[positional.length - 1];
-      return hitOf(dst) || joinedHit(dst, positional.slice(0, -1));
-    }
+    if (destinations.length > 0) return destinations.map((d) => hitOf(d) || joinedHit(d, sources.length > 0 ? sources : positional)).find(Boolean) ?? null;
+    if (sources.length > 0 && positional.length >= 1) { const dst = positional[positional.length - 1]; return hitOf(dst) || joinedHit(dst, sources); }
+    if (positional.length >= 2) { const dst = positional[positional.length - 1]; return hitOf(dst) || joinedHit(dst, positional.slice(0, -1)); }
     return null;
   }
   if (PS_MOVE_BINS.has(psBin)) {
@@ -435,29 +385,15 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
     const directHit = [...sources, ...destinations, ...newNames, ...positional].map(hitOf).find(Boolean);
     if (directHit) return directHit;
     const allSrcs = [...sources, ...positional];
-    if (destinations.length > 0 && allSrcs.length > 0) {
-      const jh = destinations.map((d) => joinedHit(d, allSrcs)).find(Boolean);
-      if (jh) return jh;
-    }
-    if (newNames.length > 0 && allSrcs.length > 0) {
-      const dir = path.posix.dirname(deobfuscatePsToken(allSrcs[0]).replace(/\\/g, "/"));
-      const jh = joinedHit(dir, newNames);
-      if (jh) return jh;
-    }
+    if (destinations.length > 0 && allSrcs.length > 0) { const jh = destinations.map((d) => joinedHit(d, allSrcs)).find(Boolean); if (jh) return jh; }
+    if (newNames.length > 0 && allSrcs.length > 0) { const jh = joinedHit(path.posix.dirname(deobfuscatePsToken(allSrcs[0]).replace(/\\/g, "/")), newNames); if (jh) return jh; }
     if (destinations.length === 0 && newNames.length === 0) {
+      const isRen = psBin === "rename-item" || psBin === "rni" || psBin === "ren";
       if (sources.length > 0 && positional.length >= 1) {
-        if (psBin === "rename-item" || psBin === "rni" || psBin === "ren") {
-          const dir = path.posix.dirname(deobfuscatePsToken(sources[0]).replace(/\\/g, "/"));
-          return joinedHit(dir, [positional[positional.length - 1]]);
-        }
-        return joinedHit(positional[positional.length - 1], sources);
+        return isRen ? joinedHit(path.posix.dirname(deobfuscatePsToken(sources[0]).replace(/\\/g, "/")), [positional[positional.length - 1]]) : joinedHit(positional[positional.length - 1], sources);
       }
       if (positional.length >= 2) {
-        if (psBin === "rename-item" || psBin === "rni" || psBin === "ren") {
-          const dir = path.posix.dirname(deobfuscatePsToken(positional[0]).replace(/\\/g, "/"));
-          return joinedHit(dir, [positional[1]]);
-        }
-        return joinedHit(positional[positional.length - 1], positional.slice(0, -1));
+        return isRen ? joinedHit(path.posix.dirname(deobfuscatePsToken(positional[0]).replace(/\\/g, "/")), [positional[1]]) : joinedHit(positional[positional.length - 1], positional.slice(0, -1));
       }
     }
     return null;
@@ -488,7 +424,7 @@ const GIT_SIMPLE_RULES = [
   ["add", (r) => r.some((w) => /^-[a-z]*[au]/.test(w) || w === "--all" || w === "--update" || isTreeWildcard(w)), REFUSAL_RULES.GIT_MASS_STAGE, "`git add .` / `-A` / `-u` stages secrets and stray files; stage files by name"],
 ];
 
-function checkGitCommand(parsedGit, protectedList, root) {
+function checkGitCommand(parsedGit, protectedList, root, linkMap = null) {
   for (const kv of parsedGit.overrides) {
     const eq = kv.indexOf("=");
     if (eq !== -1 && kv.slice(0, eq).trim().toLowerCase() === "core.hookspath" && kv.slice(eq + 1).trim() !== ".githooks") {
@@ -543,14 +479,14 @@ function checkGitCommand(parsedGit, protectedList, root) {
       }
       if (!isCo || (!afterDD && a.startsWith("-"))) continue;
       if (isTreeWildcard(a) && (afterDD || !sawCreate)) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_FORCE, reason: "`git checkout .` discards all uncommitted working-tree changes" };
-      if (!sawCreate || afterDD) { const hit = findProtectedHit(a, protectedList, root); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance` }; }
+      if (!sawCreate || afterDD) { const hit = findProtectedHit(a, protectedList, root, linkMap); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance` }; }
     }
   }
   if (sub === "restore" && (!(restLower.includes("--staged") || rest.includes("-S")) || restLower.includes("--worktree") || rest.includes("-W"))) {
     for (const a of rest) {
       if (a.startsWith("--source=") || a.startsWith("-s") || a === "--" || a.startsWith("-")) continue;
       if (isTreeWildcard(a)) return { ruleId: REFUSAL_RULES.GIT_RESTORE_WORKTREE, reason: "`git restore .` discards uncommitted working-tree changes" };
-      const hit = findProtectedHit(a, protectedList, root);
+      const hit = findProtectedHit(a, protectedList, root, linkMap);
       if (hit) return { ruleId: REFUSAL_RULES.GIT_RESTORE_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); restoring it from shell bypasses DECISIONS governance` };
     }
   }
@@ -590,11 +526,14 @@ const INTERP_VALUE_FLAGS = new Set([...PRELOAD_FLAGS, "--input-type", "--conditi
 const NODE_TEST_VALUE_FLAGS = new Set(["--test-name-pattern", "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-shard", "--test-timeout"]);
 const INLINE_RUNTIME_RE = /(['"`]\s*[+.]\s*|\s*[+.]\s*['"`]|\$\{|\[\s*['"`]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3}|\b(?:fs|node:fs|child_process|node:child_process|os|sys|pathlib|shutil|subprocess|socket|urllib|requests|http|https|net|dgram|tls|vm|worker_threads|module|builtins|io|codecs|glob|process\.env|process\.mainModule|environ|getenv|require|import|__import__|open|readFile|readFileSync|writeFile|writeFileSync|appendFile|readdir|stat|lstat|unlink|rmSync|mkdir|rename|copyFile|spawn|exec|execSync|execFile|fork|fetch|eval|Function|compile|getattr|globals|locals|vars|chr|ord|fromCharCode|fromCodePoint|atob|btoa|Buffer\.from|base64|fromhex|decode|encode|read_text|read_bytes|write_text|write_bytes|system|qx|File|IO|Dir|ENV|Net|Socket|Deno|Bun)\b)/;
 
-function isSecretArg(tok) {
-  const cleaned = deobfuscatePsToken(tok);
-  const eq = cleaned.indexOf("="), at = cleaned.indexOf("@");
+function isSecretArg(tok, root = null, linkMap = null) {
+  const cleaned = deobfuscatePsToken(tok), eq = cleaned.indexOf("="), at = cleaned.indexOf("@");
   const rhs = cleaned.startsWith("-") ? (eq !== -1 ? cleaned.slice(eq + 1) : at !== -1 ? cleaned.slice(at + 1) : "") : (eq !== -1 ? cleaned.slice(eq + 1) : cleaned);
-  return rhs ? isSecretPath(rhs.startsWith("@") ? rhs.slice(1) : rhs) : false;
+  if (!rhs) return false;
+  const target = rhs.startsWith("@") ? rhs.slice(1) : rhs;
+  if (isSecretPath(target, root)) return true;
+  if (linkMap?.size) { const mapped = applyLinkMap(target.replace(/\\/g, "/").replace(/^\.\//, ""), linkMap); if (mapped !== target && isSecretPath(mapped, root)) return true; }
+  return false;
 }
 
 function isPrintableUtf16LePayload(b64) {
@@ -602,25 +541,52 @@ function isPrintableUtf16LePayload(b64) {
   const buf = Buffer.from(b64, "base64");
   if (buf.length < 2 || buf.length % 2 !== 0) return false;
   const text = buf.toString("utf16le").replace(/^\uFEFF/, "").replace(/\0+$/g, "");
-  if (!text.trim()) return false;
-  return /^[\t\n\r\x20-\x7e\u0400-\u04ff\u2000-\u206f\u2116\u20b8]+$/.test(text);
+  return Boolean(text.trim()) && /^[\t\n\r\x20-\x7e\u0400-\u04ff\u2000-\u206f\u2116\u20b8]+$/.test(text);
 }
 
 function checkPsEncodedCommandRefusal(bin, args) {
   if (bin !== "powershell" && bin !== "pwsh") return null;
   const parsed = parsePowerShellCli(args);
-  if (parsed.kind === "encoded" && !isPrintableUtf16LePayload(parsed.payload)) {
-    return {
-      ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER,
-      reason: "executing an opaque or dynamic PowerShell -EncodedCommand payload bypasses static inspection",
-    };
-  }
-  return null;
+  return parsed.kind === "encoded" && !isPrintableUtf16LePayload(parsed.payload)
+    ? { ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER, reason: "executing an opaque or dynamic PowerShell -EncodedCommand payload bypasses static inspection" }
+    : null;
 }
 
 function checkDangerousEnv(tokens, { bin, args, argOffset }) {
   const list = [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args.filter((a) => !a.startsWith("-")) : [])];
   for (const tok of list) { const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok); if (m && DANGEROUS_ENV_VARS.has(m[1])) return { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${m[1]}\` bypasses sandbox or preloads untrusted code` }; }
+  return null;
+}
+
+function checkEnvSecretDump(tokens, { bin, args, envSplitCmd }, part, unresolvedList = null) {
+  const dumpReason = "dumping host environment variables exposes secret API keys and tokens; inspect a specific non-secret variable instead";
+  const hasHelpVer = (arr) => arr.some((t) => t === "--version" || t === "--help" || t === "-v" || t === "-h");
+  const hasEnvHelpVer = (arr) => arr.some((t) => t === "--version" || t === "--help");
+  if (!bin && !envSplitCmd && tokens.some((t) => baseBin(t) === "env") && !tokens.some((t) => t === "-i" || t === "--ignore-environment" || /^-[^-]*i/.test(t)) && !hasEnvHelpVer(tokens)) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  if (bin === "printenv" && !hasHelpVer(args)) {
+    const pos = args.filter((a) => !a.startsWith("-"));
+    if (pos.length === 0 || pos.some((v) => SECRET_ENV_NAME_RE.test(v))) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  }
+  if (bin === "export" || bin === "declare" || bin === "typeset") {
+    const pos = args.filter((a) => !a.startsWith("-")), hasPrint = args.some((a) => /^-[a-zA-Z]*p/.test(a));
+    if (args.length === 0 || (pos.length === 0 && !hasHelpVer(args) && (bin === "export" || args.some((a) => /^-[a-zA-Z]*[px]/.test(a))))) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+    if (hasPrint && pos.some((v) => !v.includes("=") && SECRET_ENV_NAME_RE.test(v))) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  }
+  if (bin === "set" && args.length === 0) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  const psBin = deobfuscatePsToken(bin);
+  if (/^(?:get-childitem|gci|dir|ls|get-item|gi|get-content|gc|type|cat)$/i.test(psBin)) {
+    const hit = args.some((a) => {
+      const stripped = deobfuscatePsToken(a).replace(/^-(?:path|literalpath|filepath)[:=]/i, "");
+      const m = /^env:(?:[\\/]*(.*))?$/i.exec(stripped);
+      return m ? (!m[1] || m[1] === "*" || SECRET_ENV_NAME_RE.test(m[1])) : false;
+    });
+    if (hit) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  }
+  const partStr = String(part ?? "");
+  if (/\[(?:System\.)?Environment\]::GetEnvironmentVariables\s*\(/i.test(partStr)) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  for (const m of partStr.matchAll(/\[(?:System\.)?Environment\]::GetEnvironmentVariable\s*\(\s*['"]([^'"]+)['"]/gi)) if (SECRET_ENV_NAME_RE.test(m[1])) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  for (const m of partStr.matchAll(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi)) if (SECRET_ENV_NAME_RE.test(m[1])) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
+  if (unresolvedList?.some((set) => [...(set ?? [])].some((v) => SECRET_ENV_NAME_RE.test(v)))) return { ruleId: REFUSAL_RULES.ENV_SECRET_DUMP, reason: dumpReason };
   return null;
 }
 
@@ -632,7 +598,7 @@ function validateSandboxPathArg(flag, val, protectedList, root) {
   if (rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) return `${flag} path '${val}' escapes workspace root`;
   if (flag !== "--root" && (!rel || rel === ".")) return `${flag} path '${val}' exposes entire workspace root`;
   if (/^\.git(?:\/|$)/i.test(rel)) return `${flag} path '${val}' exposes protected .git internals`;
-  if (isSecretPath(val) || isSecretPath(abs)) return `${flag} path '${val}' exposes secret credentials`;
+  if (isSecretPath(val, baseRoot) || isSecretPath(abs, baseRoot)) return `${flag} path '${val}' exposes secret credentials`;
   return flag === "--rw" && (findProtectedHit(val, protectedList, baseRoot) || protectedList.some((p) => p.replace(/^\.\//, "").toLowerCase().startsWith(rel.toLowerCase() + "/"))) ? `--rw path '${val}' exposes protected file` : null;
 }
 
@@ -661,67 +627,54 @@ function checkSandboxRunnerFlags(bin, args, protectedList, root) {
 }
 
 function checkInlineCodeRefusal(code, protectedList, root) {
-  const quoted = [];
+  const quoted = [], effRoot = root || process.cwd();
   for (const m of code.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
     quoted.push(m[2]);
-    for (const inner of m[2].matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
-      quoted.push(inner[2]);
-    }
+    for (const inner of m[2].matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) quoted.push(inner[2]);
   }
-  if (quoted.some((q) => isSecretPath(deobfuscatePsToken(q)))) return { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ };
-  if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open(?=\s*\()|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|OpenWrite|StreamWriter|CreateText|Create|Open|OpenOrCreate|AppendText|Delete|Move|Copy|Replace)\b/.test(code)) {
+  if (quoted.some((q) => isSecretPath(deobfuscatePsToken(q), root))) return { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ };
+  if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open(?=\s*\()|unlinkSync|rmSync|renameSync|copyFileSync|symlinkSync|linkSync|symlink|link|remove|unlink|replace|rename|rmtree|write_text|write_bytes|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|OpenWrite|StreamWriter|CreateText|Create|Open|OpenOrCreate|AppendText|Delete|Move|Copy|Replace)\b/.test(code)) {
     const hit =
       quoted.map((q) => findProtectedHit(deobfuscatePsToken(q), protectedList, root)).find(Boolean) ||
       protectedList.find((t) => new RegExp(`["'\`](\\./)?${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`, "i").test(code));
     if (hit) return { ruleId: REFUSAL_RULES.INLINE_PROTECTED_MUTATION, reason: `${hit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` };
     const gitHit = quoted.map((q) => isProtectedGitPath(deobfuscatePsToken(q), root)).find(Boolean);
     if (gitHit) return { ruleId: REFUSAL_RULES.INLINE_PROTECTED_MUTATION, reason: `${gitHit} is protected (.git internals cannot be modified from the shell)` };
+    const roHit = quoted.map((q) => deobfuscatePsToken(q)).find((q) => isHarnessSpillLogPath(q, effRoot) || /(?:^|[\\/])\.system_generated(?:[\\/]|$)/i.test(q));
+    if (roHit) return { ruleId: REFUSAL_RULES.INLINE_PROTECTED_MUTATION, reason: `${roHit} is read-only harness/transcript state and cannot be modified from the shell` };
   }
   return null;
 }
 
-/**
- * Unified command security analyzer. Returns `{ ruleId, reason }` or null.
- * @param {string} command
- * @param {{ protectedPaths?: string[], root?: string | null }} [options]
- */
+/** Unified command security analyzer. Returns `{ ruleId, reason }` or null. */
 export function classifyCommandRefusal(command, options = {}) {
   const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
-  const envMap = new Map(), envUnresolved = new Map();
+  const envMap = new Map(), envUnresolved = new Map(), linkMap = new Map();
   return visitCommand(command, {
     envMap, envUnresolved,
     onPipeline: (stages) => {
       let sawCodec = false;
       for (const stage of stages) {
         const bins = segments(stage).map((s) => unwrapCommandTokens(tokenizeShellArgs(s, envMap)).bin).filter(Boolean);
-        if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) {
-          return { ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER, reason: "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection" };
-        }
+        if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) return { ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER, reason: "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection" };
         if (bins.some((b) => PIPE_CODEC_BINS.has(b))) sawCodec = true;
       }
       return null;
     },
-    onPart: ({ part, tokens, unwrapped }) => {
+    onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
       if (tokens.length === 0) return null;
       const envRefusal = checkDangerousEnv(tokens, unwrapped);
       if (envRefusal) return { result: envRefusal };
       const { bin, args } = unwrapped;
       const psEncRefusal = checkPsEncodedCommandRefusal(bin, args);
       if (psEncRefusal) return { result: psEncRefusal };
-      const winTokens = part.includes("\\") ? rawWinTokens(part) : null;
-      const winUnwrapped = winTokens ? unwrapCommandTokens(winTokens) : null;
-      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root) ||
-        (winTokens ? checkProtectedMutation(winTokens, winUnwrapped, protectedList, root) : null);
-      if (protHit) {
-        return {
-          result: {
-            ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION,
-            reason: `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
-          },
-        };
-      }
+      const envDumpRefusal = checkEnvSecretDump(tokens, unwrapped, part, unresolvedList);
+      if (envDumpRefusal) return { result: envDumpRefusal };
+      const winTokens = part.includes("\\") ? rawWinTokens(part) : null, winUnwrapped = winTokens ? unwrapCommandTokens(winTokens) : null;
+      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root, linkMap) || (winTokens ? checkProtectedMutation(winTokens, winUnwrapped, protectedList, root, linkMap) : null);
+      if (protHit) return { result: { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry` } };
       const git = normalizeGitSubcommand(unwrapped);
-      if (git) { const gitRefusal = checkGitCommand(git, protectedList, root); if (gitRefusal) return { result: gitRefusal }; }
+      if (git) { const gitRefusal = checkGitCommand(git, protectedList, root, linkMap); if (gitRefusal) return { result: gitRefusal }; }
       const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
       if (sbxWhy) return { result: { ruleId: REFUSAL_RULES.SANDBOX_FLAGS_INVALID, reason: sbxWhy } };
       const rmWhy = checkRmCommand(bin, args);
@@ -735,12 +688,12 @@ export function classifyCommandRefusal(command, options = {}) {
       if ((bin === "docker" || bin === "docker-compose") && /docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(part.toLowerCase())) {
         return { result: { ruleId: REFUSAL_RULES.DOCKER_VOLUME_DESTROY, reason: "removing Docker volumes destroys stored data" } };
       }
-      for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretPath(deobfuscatePsToken(tokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
-      if (winTokens) for (let i = 0; i < winTokens.length - 1; i++) if (winTokens[i] === "<" && isSecretPath(deobfuscatePsToken(winTokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
+      for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretArg(tokens[i + 1], root, linkMap)) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
+      if (winTokens) for (let i = 0; i < winTokens.length - 1; i++) if (winTokens[i] === "<" && isSecretArg(winTokens[i + 1], root, linkMap)) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
       const hasSecretArg =
-        (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && isSecretArg(a))) ||
-        (winUnwrapped?.bin && !SECRET_PRINT_SAFE_BINS.has(winUnwrapped.bin) && winUnwrapped.args.some((a, i) => i !== sbxIdx && isSecretArg(a)));
+        (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && isSecretArg(a, root, linkMap))) ||
+        (winUnwrapped?.bin && !SECRET_PRINT_SAFE_BINS.has(winUnwrapped.bin) && winUnwrapped.args.some((a, i) => i !== sbxIdx && isSecretArg(a, root, linkMap)));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
@@ -753,65 +706,51 @@ export function classifyCommandRefusal(command, options = {}) {
   });
 }
 
-/**
- * Unified command security analyzer. Returns a refusal reason string or null.
- * @param {string} command
- * @param {{ protectedPaths?: string[], root?: string | null }} [options]
- */
-export function refusalFor(command, options = {}) {
-  return classifyCommandRefusal(command, options)?.reason ?? null;
-}
+/** Unified command security analyzer. Returns a refusal reason string or null. */
+export function refusalFor(command, options = {}) { return classifyCommandRefusal(command, options)?.reason ?? null; }
 
-/**
- * File-write perimeter guard returning `{ ruleId, reason }` or null.
- * Allows Antigravity brain artifacts inside `~/.gemini/antigravity/brain/` (excluding secrets) and
- * blocks out-of-workspace writes, `.git` hooks/config/info, secret files, and unapproved `PROTECTED.txt` edits.
- */
+/** File-write perimeter guard returning `{ ruleId, reason }` or null (including hardlink inode checks). */
 export function classifyWriteRefusal(target, root, { hasDecision = false } = {}) {
   if (!target) return null;
   const cleanTarget = stripNtfsArtifacts(target);
   if (!cleanTarget) return null;
   const baseRoot = root ? path.resolve(root) : process.cwd(), absTarget = path.resolve(baseRoot, cleanTarget.replace(/\\/g, "/"));
-  const brainRelRaw = path.relative(path.resolve(os.homedir(), ".gemini", "antigravity", "brain"), absTarget);
-  const brainRel = brainRelRaw.split(path.sep).join("/");
-  if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretPath(absTarget)) return null;
+  const realRoot = resolveCanonicalPath(".", baseRoot), realTarget = resolveCanonicalPath(cleanTarget, baseRoot);
+  if (isAllowedBrainArtifact(absTarget, realTarget)) return null;
   const relRaw = path.relative(baseRoot, absTarget), rel = relRaw.split(path.sep).join("/");
-  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) {
-    return {
-      ruleId: REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE,
-      reason: `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`,
-    };
+  const realRelRaw = path.relative(realRoot, realTarget), realRel = realRelRaw.split(path.sep).join("/");
+  const escapes = (rRaw, r) => r.startsWith("..") || path.isAbsolute(rRaw) || path.posix.isAbsolute(r);
+  if (escapes(relRaw, rel) || escapes(realRelRaw, realRel)) return { ruleId: REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE, reason: `Blocked: ${target} resolves outside the workspace root (${baseRoot}); modifying host or global harness files is refused.` };
+  if (GIT_INTERNAL_RE.test(rel) || GIT_INTERNAL_RE.test(realRel)) return { ruleId: REFUSAL_RULES.WRITE_GIT_INTERNAL, reason: `Blocked: modifying ${GIT_INTERNAL_RE.test(rel) ? rel : realRel} is refused (git hooks and config are protected).` };
+  if (isSecretPath(absTarget, baseRoot) || isSecretPath(rel, baseRoot) || isSecretPath(realTarget, realRoot) || isSecretPath(realRel, realRoot)) {
+    return { ruleId: REFUSAL_RULES.WRITE_SECRET_FILE, reason: `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).` };
   }
-  if (GIT_INTERNAL_RE.test(rel)) {
-    return {
-      ruleId: REFUSAL_RULES.WRITE_GIT_INTERNAL,
-      reason: `Blocked: modifying ${rel} is refused (git hooks and config are protected).`,
-    };
+  const protectedList = loadProtectedPaths(baseRoot), decisionOk = typeof hasDecision === "function" ? hasDecision() : hasDecision;
+  let hitRel = [rel, realRel].find((cand) => cand.toLowerCase() !== "docs/decisions.md" && protectedList.some((p) => p.toLowerCase() === cand.toLowerCase()));
+  if (!hitRel) {
+    try {
+      const st = existsSync(realTarget) ? statSync(realTarget) : null;
+      if (st && st.nlink > 1) {
+        for (const sec of [".env", ".env.local", ".env.production", ".npmrc", ".netrc", "credentials.json"]) {
+          const sp = path.join(realRoot, sec);
+          if (existsSync(sp)) { const sst = statSync(sp); if (sst.dev === st.dev && sst.ino === st.ino) return { ruleId: REFUSAL_RULES.WRITE_SECRET_FILE, reason: `Blocked: ${rel} is hardlinked to secret file ${sec}.` }; }
+        }
+        hitRel = protectedList.find((p) => {
+          if (p.toLowerCase() === "docs/decisions.md") return false;
+          const pp = path.join(realRoot, p);
+          if (!existsSync(pp)) return false;
+          const pst = statSync(pp);
+          return pst.dev === st.dev && pst.ino === st.ino;
+        });
+      }
+    } catch {}
   }
-  if (isSecretPath(absTarget) || isSecretPath(rel)) {
-    return {
-      ruleId: REFUSAL_RULES.WRITE_SECRET_FILE,
-      reason: `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`,
-    };
-  }
-  if (rel.toLowerCase() !== "docs/decisions.md" && loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase())) {
-    if (!(typeof hasDecision === "function" ? hasDecision() : hasDecision)) {
-      return {
-        ruleId: REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION,
-        reason: `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`,
-      };
-    }
-  }
+  if (hitRel && !decisionOk) return { ruleId: REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION, reason: `Blocked: ${hitRel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.` };
   return null;
 }
 
-/**
- * File-write perimeter guard shared by project `guard-docs` and global `guard-write` hooks.
- * Returns a refusal reason string or null.
- */
-export function writeRefusalFor(target, root, opts = {}) {
-  return classifyWriteRefusal(target, root, opts)?.reason ?? null;
-}
+/** File-write perimeter guard shared by project `guard-docs` and global `guard-write` hooks. */
+export function writeRefusalFor(target, root, opts = {}) { return classifyWriteRefusal(target, root, opts)?.reason ?? null; }
 
 const normalizeRepoScriptPath = (scriptPath, root) => {
   const norm = String(scriptPath ?? "").replace(/\\/g, "/");
@@ -836,14 +775,8 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
       /\.(?:py|sh|bash|zsh|ksh|mjs|cjs|js|ts|ps1|rb|pl)$/i.test(normBin) ? rawBin : null;
   }
   if (isInlineEvalCommand(bin, args)) return null;
-  if (bin === "powershell" || bin === "pwsh") {
-    const parsed = parsePowerShellCli(args);
-    return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null;
-  }
-  if (bin === "cmd") {
-    const parsed = parseCmdCli(args);
-    return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null;
-  }
+  if (bin === "powershell" || bin === "pwsh") { const parsed = parsePowerShellCli(args); return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null; }
+  if (bin === "cmd") { const parsed = parseCmdCli(args); return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null; }
   const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
   const isNode = bin === "node" || bin === "nodejs", hasNodeTest = isNode && pre.includes("--test");
   const baseRoot = root ? path.resolve(root) : process.cwd(), positionals = [];
@@ -855,8 +788,7 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
     if ((bin === "deno" || bin === "bun") && i === 0 && a === "test") return null;
     if ((bin === "python" || bin === "python3") && a === "-m") {
       const mod = String(args[i + 1] ?? "").toLowerCase();
-      if (new Set(["pytest", "mypy", "unittest", "ruff", "flake8", "black", "isort", "uvicorn", "pip", "venv"]).has(mod)) return null;
-      return args[i + 1] || null;
+      return new Set(["pytest", "mypy", "unittest", "ruff", "flake8", "black", "isort", "uvicorn", "pip", "venv"]).has(mod) ? null : (args[i + 1] || null);
     }
     if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(a) || INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) { i++; continue; }
     if (!a.startsWith("-")) { if (!hasNodeTest) return a === "-" ? null : a; if (a !== "-") positionals.push(a); }
@@ -875,7 +807,7 @@ function isSandboxInvocation(bin, args, root = null) {
   if (idx === -1) return false;
   const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, expandHomePath(String(args[idx]).replace(/\\/g, "/")));
   const eq = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
-  return eq(abs, path.resolve(baseRoot, "scripts", "sandbox-run.mjs")) || eq(abs, path.resolve(harnessHome(), "sandbox-run.mjs"));
+  return eq(abs, path.resolve(baseRoot, "scripts", "sandbox-run.mjs")) || eq(abs, path.resolve(getHarnessHome(), "sandbox-run.mjs"));
 }
 
 function hasProcSub(text) {
@@ -884,11 +816,7 @@ function hasProcSub(text) {
   return false;
 }
 
-/**
- * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an
- * unverified external script file, sourcing/evaluating dynamic scripts, or passing an
- * unresolved runtime `$VAR` into a reader/mutator, or `null` for trusted workflows.
- */
+/** Selective OS-sandbox router for unverified scripts, dynamic evaluation, compound links, and unresolved `$VAR`s. */
 export function sandboxRequirementFor(command, options = {}) {
   const trimmed = String(command ?? "").trim();
   if (!trimmed) return null;
@@ -915,6 +843,10 @@ export function sandboxRequirementFor(command, options = {}) {
       const { bin, rawBin, args, argOffset } = unwrapped;
       if (!bin) return null;
       if (isSandboxInvocation(bin, args, root)) return { stopSubtree: true };
+      const psB = deobfuscatePsToken(bin);
+      if (hasShellOps && (bin === "ln" || psB === "mklink" || isCpLink(bin, args) || (PS_WRITE_BINS.has(psB) && parsePowerShellPathArgs(args).isLinkItem))) {
+        return { result: wrap("compound symlink/link creation requires OS sandbox confinement", argOffset) };
+      }
       if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
       if ((bin === "source" || bin === ".") && args[0] && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(args[0], root))) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
@@ -938,7 +870,7 @@ export function sandboxRequirementFor(command, options = {}) {
   });
 }
 
-// --- 4. Workspace Key, Seen Tracker & Handoff -------------------------------
+// --- 3. Workspace Key, Seen Tracker & Handoff -------------------------------
 
 export const keyOf = (ws) => { const p = path.resolve(ws).replace(/\\/g, "/"); return createHash("sha256").update(process.platform === "win32" ? p.toLowerCase() : p).digest("hex").slice(0, 16); };
 

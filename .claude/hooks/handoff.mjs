@@ -16,18 +16,12 @@
 //                 say what it was doing, then point at this session.
 //   Stop:         refresh the pointer.
 //
-// The pointer is `.claude/hooks/.handoff.json` — per machine, never committed.
-// Both transcript formats are read: Claude Code's JSONL (`type` user/assistant)
-// and Antigravity's (`step_index`, `source`, `type`), plus Antigravity's own
-// plan in `task.md` beside its transcript. The previous agent's words are
-// quoted as data for the next one, fenced and labelled as such.
-//
 // Any failure prints `{}`: a handoff that breaks a session start is worse than
 // no handoff.
 //
 //   echo '{"hook_event_name":"SessionStart","session_id":"x"}' | node .claude/hooks/handoff.mjs
 import { execFileSync, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, fsyncSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -80,8 +74,8 @@ function resolvePointerPaths(root = ROOT, sessionId = null) {
   const dir = resolveStateDir(root);
   return { sessionPtr: path.join(dir, sessFile), latestPtr: path.join(dir, "latest.json"), legacyPtr: null };
 }
-const TAIL_BYTES = 4 * 1024 * 1024; // transcripts run to tens of MB; the end is what matters
-const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // older than this, SESSION.md is the better guide
+const TAIL_BYTES = 4 * 1024 * 1024;
+const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const NOTE_LIMIT = 2800;
 
 const clip = (text, n) => {
@@ -142,7 +136,6 @@ function readTail(file) {
     const buf = Buffer.alloc(size - start);
     readSync(fd, buf, 0, buf.length, start);
     const text = buf.toString("utf8");
-    // A tail starts mid-line; drop the fragment.
     return start > 0 ? text.slice(text.indexOf("\n") + 1) : text;
   } finally {
     closeSync(fd);
@@ -161,7 +154,7 @@ function describeClaudeTool(block) {
  * { request, reply, actions[], interrupted, todos[], errors[] }.
  */
 export function parseTranscript(text) {
-  const events = []; // { kind: "request" | "reply" | "action" | "error", text }
+  const events = [];
   let todos = [];
   for (const line of text.split("\n")) {
     if (!line) continue;
@@ -169,10 +162,9 @@ export function parseTranscript(text) {
     try {
       j = JSON.parse(line);
     } catch {
-      continue; // a half-written last line is the normal state of a live transcript
+      continue;
     }
     if (typeof j.step_index === "number") {
-      // Antigravity
       if (j.source === "USER_EXPLICIT" && j.type === "USER_INPUT") {
         const t = clip(stripWrappers(j.content), 600);
         if (t) events.push({ kind: "request", text: t });
@@ -193,7 +185,6 @@ export function parseTranscript(text) {
       }
       continue;
     }
-    // Claude Code
     const content = j.message?.content;
     if (j.isError || j.error) {
       events.push({ kind: "error", text: clip(redactSecrets(typeof j.error === "string" ? j.error : JSON.stringify(j.error || "")), 180) });
@@ -249,7 +240,6 @@ export function parseTranscript(text) {
     request: lastRequest >= 0 ? events[lastRequest].text : null,
     reply: replies.length ? replies[replies.length - 1].text : null,
     actions: since.filter((e) => e.kind === "action").map((e) => e.text).slice(-8),
-    // The turn ended on a tool call with no words after it: cut off mid-step.
     interrupted: lastKind === "action" || (lastRequest >= 0 && since.length === 0),
     todos: todos.map((t) => `[${t.status ?? "?"}] ${clip(t.content ?? t.activeForm ?? "", 100)}`),
     errors: uniqueErrors,
@@ -258,8 +248,6 @@ export function parseTranscript(text) {
 
 function git(args, root = ROOT) {
   try {
-    // trimEnd, not trim: `--porcelain` starts a line with a space (« M file»),
-    // and trimming the first one shifts its path by a character.
     return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
   } catch {
     return "";
@@ -273,16 +261,23 @@ function ago(ms) {
   return h < 48 ? `${h} h` : `${Math.round(h / 24)} days`;
 }
 
-/** Antigravity's plan files (`task.md`, `implementation_plan.md`, `legaltech_kz_plan.md`) tails if written. */
+/** Discovers Antigravity plan markdown artifacts (`task.md`, `implementation_plan.md`, `*_plan.md`) in `artifactDir`. */
 function antigravityPlans(dir) {
-  if (!dir) return [];
+  if (!dir || !existsSync(dir)) return [];
+  const ordered = ["task.md", "implementation_plan.md"];
+  try {
+    const dynamic = readdirSync(dir)
+      .filter((f) => f.endsWith(".md") && f !== "walkthrough.md" && !ordered.includes(f))
+      .sort((a, b) => Number(b.endsWith("_plan.md")) - Number(a.endsWith("_plan.md")) || a.localeCompare(b));
+    ordered.push(...dynamic);
+  } catch {}
   const plans = [];
-  for (const name of ["task.md", "implementation_plan.md", "legaltech_kz_plan.md"]) {
+  for (const name of ordered.slice(0, 3)) {
     const file = path.join(dir, name);
     if (!existsSync(file)) continue;
     try {
       const raw = readFileSync(file, "utf8");
-      if (raw.trim()) plans.push({ name, text: clipMarkdown(raw, 700, true) });
+      if (raw.trim()) plans.push({ name, text: clipMarkdown(redactSecrets(raw), 700, true) });
     } catch {}
   }
   return plans;

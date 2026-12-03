@@ -196,6 +196,7 @@ export function measureStaticBudget(root = ROOT) {
     agentFiles,
     skills,
     idleSkillTokens,
+    evidenceBasis: "inferred_bytes_div_4",
     failures,
     violations: failures.length,
   };
@@ -203,7 +204,7 @@ export function measureStaticBudget(root = ROOT) {
 
 function auditStaticBudget(root = ROOT) {
   const report = measureStaticBudget(root);
-  console.log("=== 1. Static Context Budget Audit (HarnessTax & Antigravity Limits) ===");
+  console.log("=== 1. Static Context Budget Audit (HarnessTax & Antigravity Limits | basis: inferred bytes/4) ===");
   for (const f of report.staticFiles) {
     const status = f.bytes > BUDGET_CAPS.SINGLE_RULE_FILE_MAX_BYTES ? "❌ OVER 24KB CAP" : "✓";
     console.log(
@@ -212,7 +213,7 @@ function auditStaticBudget(root = ROOT) {
   }
   const budgetMark = report.staticTokens <= BUDGET_CAPS.STATIC_RULES_MAX_TOKENS ? "✓" : "❌";
   console.log(
-    `  ${budgetMark} Static Always-On Rules Total: ~${report.staticTokens} tokens (Hard cap: ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS}; AGY cap: 20,000)`
+    `  ${budgetMark} Static Always-On Rules Total: ~${report.staticTokens} tokens [basis: inferred] (Hard cap: ${BUDGET_CAPS.STATIC_RULES_MAX_TOKENS}; AGY cap: 20,000)`
   );
   if (report.sessionFile) {
     const sf = report.sessionFile;
@@ -234,7 +235,7 @@ function auditStaticBudget(root = ROOT) {
   }
   console.log();
 
-  console.log("=== 2. Skills Progressive Disclosure Audit (.agents/skills/*) ===");
+  console.log("=== 2. Skills Progressive Disclosure Audit (.agents/skills/* | basis: inferred bytes/4) ===");
   for (const s of report.skills) {
     const modeTag = s.userOnly ? "[user-invoked: 0 idle tok]" : `[model-invoked: ~${s.descTokens} tok]`;
     const codexTag = s.hasCodexYaml ? "codex:✓" : "codex:missing";
@@ -244,7 +245,7 @@ function auditStaticBudget(root = ROOT) {
   }
   const idleMark = report.idleSkillTokens <= BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS ? "✓" : "❌";
   console.log(
-    `  ${idleMark} Idle Skill Catalog Footprint: ~${report.idleSkillTokens} tokens (Hard cap: ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS})\n`
+    `  ${idleMark} Idle Skill Catalog Footprint: ~${report.idleSkillTokens} tokens [basis: inferred] (Hard cap: ${BUDGET_CAPS.IDLE_SKILLS_MAX_TOKENS})\n`
   );
   return report.violations;
 }
@@ -301,7 +302,7 @@ function transcriptMatchesWorkspace(filePath, resolvedRoot) {
     const calls = step.tool_calls || step.message?.content?.filter?.((c) => c.type === "tool_use") || [];
     for (const c of calls) {
       const args = c.arguments || c.input || c.args || {};
-      for (const k of ["Path", "file_path", "TargetFile", "path", "SearchPath", "DirectoryPath", "TargetDirectory"]) {
+      for (const k of ["Path", "AbsolutePath", "file_path", "TargetFile", "path", "Cwd", "SearchPath", "DirectoryPath", "TargetDirectory"]) {
         const cleaned = unquotePath(args[k]);
         if (cleaned && path.isAbsolute(cleaned) && pathMatchesRoot(cleaned, resolvedRoot)) {
           implicitMatch = true;
@@ -336,28 +337,35 @@ function findAuditLogs(root) {
   }
 }
 
+function walkBrainTranscripts(baseDir, depth, maxDepth, out) {
+  if (depth > maxDepth || !existsSync(baseDir)) return;
+  const logsDir = path.join(baseDir, ".system_generated", "logs");
+  const full = path.join(logsDir, "transcript_full.jsonl");
+  const compact = path.join(logsDir, "transcript.jsonl");
+  const p = existsSync(full) ? full : existsSync(compact) ? compact : null;
+  if (p) {
+    try {
+      out.push({ shell: "antigravity", path: p, mtime: statSync(p).mtimeMs });
+    } catch {}
+    return;
+  }
+  let entries = [];
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory() || e.name.startsWith(".")) continue;
+    walkBrainTranscripts(path.join(baseDir, e.name), depth + 1, maxDepth, out);
+  }
+}
+
 function findLatestTranscript(root) {
   const resolvedRoot = path.resolve(root);
   const candidates = [];
-  const agyBrain = path.join(os.homedir(), ".gemini", "antigravity", "brain");
-  if (existsSync(agyBrain)) {
-    try {
-      for (const conv of readdirSync(agyBrain)) {
-        const logsDir = path.join(agyBrain, conv, ".system_generated", "logs");
-        const full = path.join(logsDir, "transcript_full.jsonl");
-        const compact = path.join(logsDir, "transcript.jsonl");
-        const p = existsSync(full) ? full : existsSync(compact) ? compact : null;
-        if (p) {
-          try {
-            candidates.push({ shell: "antigravity", path: p, mtime: statSync(p).mtimeMs });
-          } catch {
-            /* Best-effort telemetry discovery when sandboxed or rotating logs */
-          }
-        }
-      }
-    } catch {
-      /* Best-effort telemetry discovery: sandboxed environments may deny external transcript dirs */
-    }
+  for (const variant of ["antigravity", "jetski"]) {
+    walkBrainTranscripts(path.join(os.homedir(), ".gemini", variant, "brain"), 0, 5, candidates);
   }
   const claudeProjects = path.join(os.homedir(), ".claude", "projects");
   if (existsSync(claudeProjects)) {
@@ -371,13 +379,9 @@ function findLatestTranscript(root) {
               candidates.push({ shell: "claude-code", path: p, mtime: statSync(p).mtimeMs });
             }
           }
-        } catch {
-          /* Best-effort telemetry discovery: unreadable project log dir */
-        }
+        } catch {}
       }
-    } catch {
-      /* Best-effort telemetry discovery: sandboxed environments may deny external transcript dirs */
-    }
+    } catch {}
   }
   candidates.sort((a, b) => b.mtime - a.mtime);
   return candidates.find((c) => transcriptMatchesWorkspace(c.path, resolvedRoot)) || null;
@@ -450,11 +454,13 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     log(
       `  Events: ${events} | Hook denials: ${denials} (agy-adapter: ${agyDenials}) | Sandbox wraps: ${sandboxWraps} | Warnings: ${warnings}`
     );
+    const sp = actorTelemetry.outputSpillBytes || { rawBytes: 0, keptBytes: 0, elidedBytes: 0, basis: "observed_bytes" };
     log(
-      `  Actors (Condition 1/2): root=${actorTelemetry.root.events} (${actorTelemetry.root.denials} deny) | subagent=${actorTelemetry.sub.events} (${actorTelemetry.sub.denials} deny) | Output offloads: ${actorTelemetry.truncations}`
+      `  Actors (Condition 1/2 | basis: observed_audit): root=${actorTelemetry.root.events} (${actorTelemetry.root.denials} deny) | subagent=${actorTelemetry.sub.events} (${actorTelemetry.sub.denials} deny) | Output offloads: ${actorTelemetry.truncations}` +
+        (sp.rawBytes > 0 ? ` | Spill saved: ${sp.elidedBytes}/${sp.rawBytes} B [basis: ${sp.basis}]` : "")
     );
     log(
-      `  Hook latency (Pattern 27): p50=${latency.p50Ms}ms | p95=${latency.p95Ms}ms | max=${latency.maxMs}ms (${latency.count} samples)`
+      `  Hook latency (Pattern 27 | basis: observed_audit): p50=${latency.p50Ms}ms | p95=${latency.p95Ms}ms | max=${latency.maxMs}ms (${latency.count} samples)`
     );
     if (churnHotspots.length > 0) {
       log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
@@ -466,6 +472,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     );
     return {
       source: "audit",
+      evidenceBasis: "observed_audit",
       auditDir: auditInfo.auditDir,
       files: auditInfo.files.length,
       events,

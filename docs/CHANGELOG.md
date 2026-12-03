@@ -1,5 +1,21 @@
 # Changelog
 
+## [5.6.0] - 2026-12-03
+### Added
+- `harness/global/output-compressor.mjs` (`<= 260` lines S4 structural output compressor & class-invariant summarizer) with ANSI/CR noise stripping, `test-report`/`diff`/`log`/`text` shape detection, exact Class-Invariant Elision Summaries, and fail-closed S4 recovery wired into `scripts/sandbox-run.mjs` (`offloadOversizedOutput`), `.claude/hooks/after-bash.mjs`, `scripts/install-global-harness.mjs`, and `scripts/harness-sync.mjs`.
+- Query-aware `queryRlmSlice` (`--ask "<query>" [--budget N]`) in `scripts/rlm-slice.mjs` (sub-identifier BM25 + 2-hop rare-symbol anchoring + cohesive bridging + verified fold markers) and updated `.agents/skills/rlm-deep-read/SKILL.md`.
+- Compact `Cavecrew` inter-agent wire formats in `.agents/agents/{flash-explorer,argon-critic,flash-worker}.md` (and sterile template mirrors) with `+0` static rule tokens.
+- Explicit `evidenceBasis` labeling (`inferred_bytes_div_4`, `observed_bytes`, `observed_audit`, `benchmark_counterfactual`) and observed spill-byte savings in `harness/global/audit.mjs`, `scripts/harness-metrics.mjs`, and `scripts/ab-benchmark.mjs` (`A129`–`A130`).
+
+## [5.5.0] - 2026-12-02
+### Added
+- `harness/global/path-perimeter.mjs` (`<= 220` lines `Canonical Symlink Perimeter` deep module, keeping `core.mjs` well below `950` lines) with left-to-right VFS `resolveCanonicalPath` (expanding live and dangling symlinks before `..` collapse, plus `realpathSync.native`), fail-closed oversized-path/glob & `/proc/*/environ` canonicalization in `isSecretPath`, dual lexical+canonical read-only `isHarnessSpillLogPath` (`lstatSync` + `cands.every`), and `isAllowedBrainArtifact` supporting `~/.gemini/(antigravity|jetski)/brain` while blocking `.system_generated` transcript writes.
+- `REFUSAL_RULES.ENV_SECRET_DUMP` in `harness/global/core.mjs` (`env`, `printenv`, `export -p`, `declare -p`, `declare -x`, `typeset -x`, `Get-ChildItem|Get-Content env:`, `[Environment]::GetEnvironmentVariable*()`, unquoted host `$SECRET` expansion), ancestor/relative/chained/out-of-workspace `ln`, `cp -s/-l`, `mklink`, & PowerShell link aliasing protection, `(dev, ino)` hardlink protection in `classifyWriteRefusal`, spill-log & `.system_generated` shell mutation blocks, and short-flag cluster + GNU long wrapper flag unwrapping (`timeout`, `setsid`, `stdbuf`, `ionice`, `busybox`, `env`, `nice`, `time`, `sudo`) in `harness/global/shell-parser.mjs`.
+- Comment/template/Rust-lifetime-aware & rename-aware Check #18 (`Monotonic Test Floor`), Check #19 (`Modularity & Subagent Self-Protection / Tool-Converter Check`), and `H-RN3S` template-parity/sterility validation (`20/20` rule checks), plus `A84`–`A128`, `L34`–`L42`, and `M9`–`M11` in `scripts/ab-benchmark.mjs`.
+
+### Fixed
+- Resolved deadlock between v5.2 offloaded output logs (`state/<ws>/outputs/*.log`) and `SECRET_PATH_RE` (adding full `head`/`tail`/`[EXTRACTED_ERROR_LINES]`/file secret scrubbing in `offloadOversizedOutput`), wired Claude Code `PostToolUse` + anti-`||` wrapper-aware `verifiedPass` churn decay and `0o600` redacted spooling in `.claude/hooks/after-bash.mjs`, exempted live hook modules in `.claude/hooks/after-docs.mjs`, added `isCliEntry` guard to `scripts/install-global-harness.mjs`, replaced unregistered `read_file`/`edit_file`/`write_file` entries with registered Antigravity 2.0 tool converters (`view_file`, `write_to_file`, `replace_file_content`) in `.agents/agents/*.md`, added nested `jetski/brain` transcript discovery in `scripts/harness-metrics.mjs`, and removed legacy FastAPI/`legaltech_kz`/`zan-build` residue.
+
 ## [5.4.0] - 2026-12-01
 ### Added
 - Agent-Native 1-prompt cross-PC adoption via ADOPT.md and scripts/adopt.mjs with stack/plan auto-detection, non-destructive backups, pre-commit chaining, and symlink/junction escape protection.

@@ -9,12 +9,14 @@ export const ENV_DECL_BINS = new Set(["export", "local", "declare", "readonly", 
 export const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
 export const JS_EVAL_BINS = new Set(["node", "nodejs", "bun", "deno", "perl", "ruby", "tsx"]);
 export const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", ...JS_EVAL_BINS, "pwsh", "powershell", "cmd"]);
-export const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice"]);
-export const WRAPPER_VALUE_FLAGS = new Set(["sudo:-u", "sudo:-g", "env:-u", "env:-C", "nice:-n", "exec:-a"]);
-export const DANGEROUS_ENV_VARS = new Set([
-  "HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV",
-  "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
+export const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice", "timeout", "setsid", "stdbuf", "ionice", "busybox"]);
+export const WRAPPER_VALUE_FLAGS = new Set([
+  "sudo:-u", "sudo:--user", "sudo:-g", "sudo:--group", "sudo:-D", "sudo:--chdir", "sudo:-C", "sudo:--close-from", "sudo:-h", "sudo:--host", "sudo:-p", "sudo:--prompt", "sudo:--role", "sudo:--type", "sudo:--other-user",
+  "env:-u", "env:--unset", "env:-C", "env:--chdir", "nice:-n", "nice:--adjustment", "exec:-a", "time:-f", "time:--format", "time:-o", "time:--output",
+  "timeout:-k", "timeout:--kill-after", "timeout:-s", "timeout:--signal", "stdbuf:-i", "stdbuf:--input", "stdbuf:-o", "stdbuf:--output", "stdbuf:-e", "stdbuf:--error",
+  "ionice:-c", "ionice:--class", "ionice:-n", "ionice:--classdata", "ionice:-p", "ionice:--pid",
 ]);
+export const DANGEROUS_ENV_VARS = new Set(["HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS"]);
 export const TRUSTED_REPO_SCRIPTS = new Set([
   "scripts/rules-check.ts", "scripts/rules-check.mjs", "scripts/floor-guard.mjs",
   "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs",
@@ -29,7 +31,7 @@ export const COPY_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--su
 export const READER_MUTATOR_BINS = new Set([
   "cat", "head", "tail", "less", "more", "sed", "awk", "cut", "dd", "base64", "xxd", "od",
   "strings", "curl", "wget", "gc", "get-content", "bat", "tac", "nl", "fold", "rev", "cp",
-  "mv", "rm", "unlink", "shred", "truncate", "install", "ln", "tee", "chmod", "chown", "touch",
+  "mv", "rm", "unlink", "shred", "truncate", "install", "ln", "mklink", "tee", "chmod", "chown", "touch",
   "mkdir", "rmdir", "remove-item", "ri", "del", "rd", "tar", "unzip", "zip",
 ]);
 export const GIT_FLAGS = {
@@ -133,9 +135,7 @@ export function extractBackticks(text) {
       if (str[j] === "`") break;
       buf += str[j];
     }
-    if (j < str.length && buf.trim()) {
-      if (!(isPs && buf.length === 1 && !/\s/.test(buf))) results.push(buf.trim());
-    }
+    if (j < str.length && buf.trim() && !(isPs && buf.length === 1 && !/\s/.test(buf))) results.push(buf.trim());
     i = j;
   }
   return results;
@@ -239,13 +239,26 @@ export function unwrapCommandTokens(tokens) {
     const tok = tokens[idx];
     if (tok === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx++; continue; }
     const base = baseBin(tok);
-    if (!WRAPPER_BINS.has(base)) break;
+    if (!WRAPPER_BINS.has(base) || (base === "busybox" && tokens[idx + 1]?.startsWith("-"))) break;
     idx++;
-    while (idx < tokens.length && tokens[idx].startsWith("-")) {
+    while (idx < tokens.length && tokens[idx].startsWith("-") && tokens[idx] !== "-") {
       const fl = tokens[idx];
-      if (base === "env" && (fl === "-S" || fl === "--split-string") && tokens[idx + 1]) { envSplitCmd = tokens[idx + 1]; idx += 2; }
-      else idx += WRAPPER_VALUE_FLAGS.has(`${base}:${fl}`) ? 2 : 1;
+      if (fl === "--") { idx++; break; }
+      if (fl.startsWith("--")) {
+        if (base === "env" && fl === "--split-string" && tokens[idx + 1]) { envSplitCmd = tokens[idx + 1]; idx += 2; }
+        else if (base === "env" && fl.startsWith("--split-string=")) { envSplitCmd = fl.slice(15); idx += 1; }
+        else idx += WRAPPER_VALUE_FLAGS.has(`${base}:${fl}`) ? 2 : 1;
+        continue;
+      }
+      let step = 1;
+      for (let j = 1; j < fl.length; j++) {
+        const ch = fl[j];
+        if (base === "env" && ch === "S") { envSplitCmd = j < fl.length - 1 ? fl.slice(j + 1) : (tokens[idx + 1] ?? null); step = j < fl.length - 1 ? 1 : 2; break; }
+        if (WRAPPER_VALUE_FLAGS.has(`${base}:-${ch}`)) { step = j < fl.length - 1 ? 1 : 2; break; }
+      }
+      idx += step;
     }
+    if (base === "timeout" && idx < tokens.length) idx++;
   }
   if (idx >= tokens.length) return { bin: "", rawBin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd };
   return { bin: baseBin(tokens[idx]), rawBin: tokens[idx], args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };
@@ -271,22 +284,12 @@ function extractCompoundBody(part) {
   return null;
 }
 
-export const PS_NO_VAL_FLAGS = new Set([
-  "-nop", "-noprofile", "-noni", "-noninteractive", "-nol", "-nologo",
-  "-sta", "-mta", "-b", "-bypass", "-sshs", "-login", "-l", "-v",
-  "-noe", "-noexit",
-]);
-export const PS_VAL_FLAGS = new Set([
-  "-ep", "-executionpolicy", "-w", "-windowstyle", "-inputformat", "-if",
-  "-outputformat", "-of", "-configurationname", "-version",
-  "-wd", "-workingdirectory", "-settingsfile", "-custompipename", "-configurationfile",
-]);
+export const PS_NO_VAL_FLAGS = new Set(["-nop", "-noprofile", "-noni", "-noninteractive", "-nol", "-nologo", "-sta", "-mta", "-b", "-bypass", "-sshs", "-login", "-l", "-v", "-noe", "-noexit"]);
+export const PS_VAL_FLAGS = new Set(["-ep", "-executionpolicy", "-w", "-windowstyle", "-inputformat", "-if", "-outputformat", "-of", "-configurationname", "-version", "-wd", "-workingdirectory", "-settingsfile", "-custompipename", "-configurationfile"]);
 export const PS_ENCODED_FLAG_RE = /^-(?:e|ec|enc|encoded|encodedcommand)(?:[:=](.*))?$/i;
 export const PS_COMMAND_FLAG_RE = /^-(?:c|command)(?:[:=](.*))?$/i;
 export const PS_FILE_FLAG_RE = /^-(?:f|file)(?:[:=](.*))?$/i;
-export const CMD_NO_VAL_FLAGS = new Set([
-  "/d", "/q", "/v:on", "/v:off", "/e:on", "/e:off", "/f:on", "/f:off", "/s", "/u", "/a",
-]);
+export const CMD_NO_VAL_FLAGS = new Set(["/d", "/q", "/v:on", "/v:off", "/e:on", "/e:off", "/f:on", "/f:off", "/s", "/u", "/a"]);
 export const CMD_SWITCH_RE = /^\/-?[a-z](?::[^\s/\\]*)?$/i;
 
 /** Tokenizes a Windows/PowerShell command segment while preserving literal backslashes. */
@@ -320,12 +323,9 @@ export function parsePowerShellCli(args) {
     if (a === "--") {
       const next = args[i + 1];
       if (!next) return { kind: "none" };
-      if (/\.ps1$/i.test(next)) return { kind: "file", file: next };
-      return { kind: "positional", command: args.slice(i + 1).join(" ") };
+      return /\.ps1$/i.test(next) ? { kind: "file", file: next } : { kind: "positional", command: args.slice(i + 1).join(" ") };
     }
-    const sep = a.search(/[:=]/);
-    const flag = (sep === -1 ? a : a.slice(0, sep)).toLowerCase();
-    const hasAttached = sep !== -1;
+    const sep = a.search(/[:=]/), flag = (sep === -1 ? a : a.slice(0, sep)).toLowerCase(), hasAttached = sep !== -1;
     if (PS_NO_VAL_FLAGS.has(flag)) continue;
     if (PS_VAL_FLAGS.has(flag)) { if (!hasAttached) i++; continue; }
     const encMatch = PS_ENCODED_FLAG_RE.exec(a);
@@ -337,9 +337,7 @@ export function parsePowerShellCli(args) {
     }
     const fileMatch = PS_FILE_FLAG_RE.exec(a);
     if (fileMatch) return { kind: "file", file: fileMatch[1] !== undefined ? fileMatch[1] : (args[i + 1] ?? "") };
-    if (!a.startsWith("-")) {
-      return /\.ps1$/i.test(a) ? { kind: "file", file: a } : { kind: "positional", command: args.slice(i).join(" ") };
-    }
+    if (!a.startsWith("-")) return /\.ps1$/i.test(a) ? { kind: "file", file: a } : { kind: "positional", command: args.slice(i).join(" ") };
   }
   return { kind: "none" };
 }
@@ -352,10 +350,7 @@ export function parseCmdCli(args) {
     if (/^\/[ck]$/i.test(a)) return { kind: "command", command: args.slice(i + 1).join(" ") };
     const m = /^\/[ck](.+)$/i.exec(a);
     if (m) return { kind: "command", command: [m[1], ...args.slice(i + 1)].join(" ") };
-    if (a === "--") {
-      const next = args[i + 1];
-      return next && next !== "-" ? { kind: "file", file: next } : { kind: "none" };
-    }
+    if (a === "--") { const next = args[i + 1]; return next && next !== "-" ? { kind: "file", file: next } : { kind: "none" }; }
     if (!a.startsWith("-") && !CMD_SWITCH_RE.test(a)) return a === "-" ? { kind: "none" } : { kind: "file", file: a };
   }
   return { kind: "none" };
@@ -396,12 +391,8 @@ export function extractNestedCommands({ bin, args, envSplitCmd, rawPart = null }
     }
     if (winChild) {
       nested.push(winChild);
-      if (posixChild && posixChild !== winChild && (rawPart.includes("$") || rawPart.includes('\\"') || rawPart.includes("$'"))) {
-        nested.push(posixChild);
-      }
-    } else if (posixChild) {
-      nested.push(posixChild);
-    }
+      if (posixChild && posixChild !== winChild && (rawPart.includes("$") || rawPart.includes('\\"') || rawPart.includes("$'"))) nested.push(posixChild);
+    } else if (posixChild) nested.push(posixChild);
   } else if (bin === "eval" && args.length > 0) nested.push(args.join(" "));
   else if (bin === "xargs" && args.length > 0) {
     let i = 0;
@@ -479,10 +470,7 @@ export function visitCommand(command, { envMap = null, envUnresolved = null, onP
   return stopped;
 }
 
-/**
- * Recursively extracts all executable command segments, including nested `$(...)` subshells,
- * backticks `` `...` ``, process substitutions, and dynamic evaluators (`bash -c`, `eval`, `xargs`, `find -exec`).
- */
+/** Recursively extracts all executable command segments across subshells, backticks, and dynamic evaluators. */
 export function segments(command) {
   const result = [];
   visitCommand(command, { onPart: ({ part }) => { result.push(part); } });

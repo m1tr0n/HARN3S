@@ -6,6 +6,7 @@
 //
 // Usage:
 //   node scripts/rlm-slice.mjs <file> --toc [--json]
+//   node scripts/rlm-slice.mjs <file> --ask "<query>" [--budget 1200] [--json]
 //   node scripts/rlm-slice.mjs <file> --search <regex> [--context 2] [--max-hits 30] [--json]
 //   node scripts/rlm-slice.mjs <file> --slice <start>:<end> [--json]
 //   node scripts/rlm-slice.mjs <file> --chunks [maxChars] [--chunk <index>] [--json]
@@ -17,10 +18,19 @@ const ERROR_SUMMARY_RE = /\b(?:ERROR|FAIL|Traceback|Exception)\b|❌/;
 // Inline fallback for sterile exports where harness/global/core.mjs is absent.
 const FALLBACK_SECRET_BASENAME_RE = /^(?:\.env(?!\.(?:example|sample|template|dist|defaults?|schema|test)$)(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub$).*|\.(?:npmrc|pypirc|netrc|git-credentials|pgpass)|credentials(?:\.json)?|service-account[^/]*\.json|.*\.(?:pem|p12|pfx|key|keystore|jks|tfvars))$/i;
 let coreIsSecretPath = null;
+let summarizeSpanFn = null;
 try {
-  const coreUrl = new URL("../harness/global/core.mjs", import.meta.url);
+  const coreUrl = existsSync(new URL("./core.mjs", import.meta.url))
+    ? new URL("./core.mjs", import.meta.url)
+    : new URL("../harness/global/core.mjs", import.meta.url);
   if (existsSync(fileURLToPath(coreUrl))) coreIsSecretPath = (await import(coreUrl.href)).isSecretPath ?? null;
 } catch { coreIsSecretPath = null; }
+try {
+  const compUrl = existsSync(new URL("./output-compressor.mjs", import.meta.url))
+    ? new URL("./output-compressor.mjs", import.meta.url)
+    : new URL("../harness/global/output-compressor.mjs", import.meta.url);
+  if (existsSync(fileURLToPath(compUrl))) summarizeSpanFn = (await import(compUrl.href)).summarizeElidedSpan ?? null;
+} catch { summarizeSpanFn = null; }
 
 /** True when the path (or its basename) names a secret file; rlm-slice refuses to read it. */
 export function isSecretTarget(p) {
@@ -62,6 +72,17 @@ function detectFormat(filePath, raw) {
   if (ext === ".py") return "python";
   if ([".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"].includes(ext)) return "js";
   if (ext === ".json" || ext === ".jsonl") return "json";
+  if (ext === ".diff" || ext === ".patch") return "diff";
+  const sample = raw.length > 16000 ? `${raw.slice(0, 8000)}\n${raw.slice(-8000)}` : raw;
+  if (/^diff --git\s/m.test(sample) || (/^---\s+\S+/m.test(sample) && /^\+\+\+\s+\S+/m.test(sample) && /^@@\s+-\d+/m.test(sample))) return "diff";
+  if (
+    /^TAP version \d+/m.test(sample) ||
+    /^\s*(?:not )?ok \d+\s+-/m.test(sample) ||
+    /^\s*(?:=== RUN|--- (?:PASS|FAIL):)/m.test(sample) ||
+    /={3,}\s*\d+\s+(?:passed|failed)/i.test(sample)
+  ) {
+    return "test-report";
+  }
   if (ext === ".log" || ext === ".txt") return "log";
   const trimmed = raw.trimStart();
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) return "json";
@@ -76,6 +97,22 @@ function extractSections(lines, format, raw) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lineNum = i + 1;
+
+    if (format === "diff") {
+      const dg = /^diff --git\s+a\/(.+?)\s+b\/(.+)$/.exec(line);
+      if (dg) { sections.push({ line: lineNum, endLine: lineNum, level: 1, kind: "diff-file", title: dg[2] }); continue; }
+      const hk = /^@@\s+([^\s]+\s+[^\s]+)\s+@@\s*(.*)$/.exec(line);
+      if (hk) { sections.push({ line: lineNum, endLine: lineNum, level: 2, kind: "diff-hunk", title: `${hk[1]} ${hk[2]}`.trim() }); }
+      continue;
+    }
+
+    if (format === "test-report") {
+      const suite = /^\s*(?:#\s*Subtest:\s*(.+)|=== RUN\s+(\S+)|={3,}\s*(.+?)\s*={3,})\s*$/.exec(line);
+      if (suite) { sections.push({ line: lineNum, endLine: lineNum, level: 1, kind: "test-suite", title: (suite[1] || suite[2] || suite[3]).trim() }); continue; }
+      const fail = /^\s*(?:not ok\s+\d+\s*-\s*(.+)|--- FAIL:\s*(\S+)|FAILED\s+(\S+))/.exec(line);
+      if (fail) { sections.push({ line: lineNum, endLine: lineNum, level: 2, kind: "test-fail", title: (fail[1] || fail[2] || fail[3]).trim() }); }
+      continue;
+    }
 
     if (format === "markdown") {
       if (/^\s*(?:```|~~~)/.test(line)) {
@@ -268,6 +305,70 @@ export function sliceRlmLines(filePath, startLine, endLine) {
   };
 }
 
+function tokenizeSubIdentifiers(text) {
+  const raw = String(text ?? "").match(/[A-Za-z_][A-Za-z0-9_]*|\d+/g) || [];
+  const out = [];
+  for (const tok of raw) {
+    const low = tok.toLowerCase();
+    if (low.length >= 2) out.push(low);
+    const parts = tok.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").split(/[_\s]+/);
+    if (parts.length > 1) {
+      for (const p of parts) { const pl = p.toLowerCase(); if (pl.length >= 2 && pl !== low) out.push(pl); }
+    }
+  }
+  return out;
+}
+
+function scoreQueryLines(lines, query) {
+  const n = lines.length, qTokens = [...new Set(tokenizeSubIdentifiers(query))], qSet = new Set(qTokens);
+  const wantsErrors = /\b(?:err|error|fail|failed|exception|traceback|bug|crash|panic)\b/i.test(query);
+  const lineTokens = new Array(n), df = new Map();
+  let totalLen = 0;
+  for (let i = 0; i < n; i++) {
+    const toks = tokenizeSubIdentifiers(lines[i]);
+    lineTokens[i] = toks;
+    totalLen += toks.length;
+    for (const t of new Set(toks)) df.set(t, (df.get(t) || 0) + 1);
+  }
+  const avgLen = Math.max(1, totalLen / Math.max(1, n));
+  const idf = (t) => Math.log(1 + (n - (df.get(t) || 0) + 0.5) / ((df.get(t) || 0) + 0.5));
+  const scores = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const toks = lineTokens[i];
+    if (toks.length === 0) continue;
+    const tf = new Map();
+    for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
+    let s = 0;
+    const norm = 1.2 * (0.25 + 0.75 * (toks.length / avgLen));
+    for (const qt of qTokens) { const f = tf.get(qt) || 0; if (f > 0) s += idf(qt) * ((f * 2.2) / (f + norm)); }
+    const line = lines[i];
+    if (s > 0) {
+      if (/^\s*(?:export\s+|function\s+|class\s+|def\s+|#{1,4}\s+|diff --git |@@ )/.test(line)) s += 0.35;
+      if (wantsErrors && ERROR_SUMMARY_RE.test(line)) s += 0.5;
+    } else if (wantsErrors && ERROR_SUMMARY_RE.test(line)) s += 0.6;
+    if (/[0-9a-f]{40,}|[A-Za-z0-9+/=]{80,}/.test(line)) s -= 0.4;
+    scores[i] = Math.max(0, s);
+  }
+  // Stage 2: 2-hop rare-symbol anchor from top Stage-1 lines
+  const topStage1 = Array.from({ length: n }, (_, i) => i).filter((i) => scores[i] > 0).sort((a, b) => scores[b] - scores[a]).slice(0, 6);
+  const rareLimit = Math.max(4, Math.floor(n * 0.08)), anchorWeights = new Map();
+  for (const idx of topStage1) {
+    for (const t of new Set(lineTokens[idx])) {
+      if (t.length < 4 || qSet.has(t) || /^\d+$/.test(t) || (df.get(t) || 0) > rareLimit) continue;
+      const w = 0.35 * idf(t);
+      if (w > (anchorWeights.get(t) || 0)) anchorWeights.set(t, w);
+    }
+  }
+  if (anchorWeights.size > 0) {
+    for (let i = 0; i < n; i++) {
+      let bonus = 0;
+      for (const t of new Set(lineTokens[i])) { const w = anchorWeights.get(t); if (w) bonus += w; }
+      if (bonus > 0) scores[i] += Math.min(bonus, 2.5);
+    }
+  }
+  return { scores, anchorTerms: [...anchorWeights.keys()].slice(0, 12) };
+}
+
 /**
  * Partitions a file into self-contained RLM chunks (`<= maxChunkChars`) aligned along
  * structural boundaries (Markdown headings, JS functions/classes, Python defs/classes)
@@ -394,6 +495,59 @@ export function partitionRlmChunks(filePath, { maxChunkChars = 6000 } = {}) {
   };
 }
 
+/**
+ * Query-aware line selector (`--ask`): Stage-1 sub-identifier BM25 + Stage-2 2-hop
+ * rare-symbol anchoring (`scoreQueryLines`), cohesive gap bridging, and verified fold markers.
+ */
+export function queryRlmSlice(filePath, query, { maxTokens = 1200 } = {}) {
+  const q = String(query ?? "").trim();
+  if (!q) throw new Error("Query string is required for --ask");
+  const budgetTokens = Math.max(120, Number.isFinite(Number(maxTokens)) ? Math.floor(Number(maxTokens)) : 1200);
+  const budgetChars = budgetTokens * 4;
+  const { file, lines, chars } = readTargetLines(filePath);
+  const n = lines.length;
+  const { scores, anchorTerms } = scoreQueryLines(lines, q);
+
+  const ranked = Array.from({ length: n }, (_, i) => i).filter((i) => scores[i] > 0).sort((a, b) => scores[b] - scores[a] || a - b);
+  const keep = new Uint8Array(n);
+  let usedChars = 0;
+  for (let r = 0; r < ranked.length; r++) {
+    const idx = ranked[r], span = r < 12 ? [Math.max(0, idx - 1), Math.min(n - 1, idx + 1)] : [idx, idx];
+    for (let j = span[0]; j <= span[1]; j++) {
+      if (keep[j]) continue;
+      const cost = lines[j].length + 8;
+      if (usedChars + cost > budgetChars && usedChars > 0) break;
+      keep[j] = 1;
+      usedChars += cost;
+    }
+    if (usedChars >= budgetChars) break;
+  }
+  for (let i = 0; i < n;) {
+    if (keep[i]) { i++; continue; }
+    let j = i;
+    while (j < n && !keep[j]) j++;
+    if (i > 0 && j < n && j - i <= 2) for (let k = i; k < j; k++) keep[k] = 1;
+    i = j;
+  }
+
+  const outLines = [];
+  let keptLines = 0, foldedSpans = 0;
+  for (let i = 0; i < n;) {
+    if (keep[i]) { outLines.push(`${i + 1}: ${lines[i]}`); keptLines++; i++; continue; }
+    let j = i;
+    while (j < n && !keep[j]) j++;
+    outLines.push(summarizeSpanFn ? summarizeSpanFn(lines.slice(i, j), i + 1, j, { maxSummaryChars: 120 }) : `[ELIDED L${i + 1}-L${j}: ${j - i} lines]`);
+    foldedSpans++;
+    i = j;
+  }
+  const content = outLines.join("\n");
+  return {
+    file, query: q, totalLines: n, keptLines, foldedSpans, originalChars: chars,
+    keptChars: content.length, estimatedTokens: Math.ceil(Buffer.byteLength(content, "utf8") / 4),
+    evidenceBasis: "inferred_bytes_div_4", anchorTerms, content,
+  };
+}
+
 function runCli() {
   const argv = process.argv.slice(2);
   const has = (f) => argv.includes(f);
@@ -402,11 +556,29 @@ function runCli() {
     return idx !== -1 && idx + 1 < argv.length && !argv[idx + 1].startsWith("--") ? argv[idx + 1] : null;
   };
   const jsonMode = has("--json");
-  const fileArg = argv.find((a) => !a.startsWith("--") && argv[argv.indexOf(a) - 1] !== "--search" && argv[argv.indexOf(a) - 1] !== "--slice" && argv[argv.indexOf(a) - 1] !== "--context" && argv[argv.indexOf(a) - 1] !== "--max-hits" && argv[argv.indexOf(a) - 1] !== "--chunk" && argv[argv.indexOf(a) - 1] !== "--chunks");
+  const valueFlags = new Set(["--search", "--slice", "--context", "--max-hits", "--chunk", "--chunks", "--ask", "--budget"]);
+  const fileArg = argv.find((a, idx) => !a.startsWith("--") && !valueFlags.has(argv[idx - 1]));
 
   if (!fileArg) {
-    console.error("Usage: node scripts/rlm-slice.mjs <file> (--toc | --search <regex> | --slice <start>:<end> | --chunks [maxChars]) [--json]");
+    console.error("Usage: node scripts/rlm-slice.mjs <file> (--toc | --ask <query> [--budget N] | --search <regex> | --slice <start>:<end> | --chunks [maxChars]) [--json]");
     process.exit(2);
+  }
+
+  if (has("--ask")) {
+    const query = val("--ask");
+    if (!query) {
+      console.error("Missing <query> for --ask");
+      process.exit(2);
+    }
+    const maxTokens = val("--budget") !== null ? Number(val("--budget")) : 1200;
+    const res = queryRlmSlice(fileArg, query, { maxTokens });
+    if (jsonMode) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`=== RLM Ask: ${res.file} | kept ${res.keptLines}/${res.totalLines} lines (~${res.estimatedTokens} tok, basis: ${res.evidenceBasis}) ===`);
+      console.log(res.content);
+    }
+    return;
   }
 
   if (has("--search")) {

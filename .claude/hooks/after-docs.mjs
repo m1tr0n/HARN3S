@@ -1,39 +1,30 @@
 #!/usr/bin/env node
-// PostToolUse on Write|Edit. Two jobs on the file that was just written.
-//
-// **1. Line endings.** `.gitattributes` pins the whole repository to LF, and
-// says why: `deploy/backup.sh` and `deploy/postfix/entrypoint.sh` are
-// bind-mounted straight into Alpine containers, and a shebang ending in CRLF
-// makes the container fail with a confusing "not found". Editing tools on
-// Windows write CRLF, and this session produced it four times in files as
-// varied as a route, a test and DECISIONS.md — each caught by a git warning and
-// fixed by hand afterwards. Converting at write time removes the class.
-//
-// **2. The rule checker.** When the file is `docs/SESSION.md` or one of the
-// protected documents, run it and hand the result straight back.
-//
-// Never blocks. The verdict is injected as context so the next thing the model
-// reads is the failure, which is the whole point.
-//
-//   echo '{"tool_input":{"file_path":"docs/SESSION.md"}}' | node .claude/hooks/after-docs.mjs
+// PostToolUse on Write|Edit. Two jobs on the file that was just written:
+//   1. Line endings: converts CRLF to LF in-place for workspace text files (`.gitattributes`).
+//   2. Rule checker: runs `rules-check.mjs` immediately when `docs/SESSION.md` or a protected file changes.
+// Exempts live hook modules (`harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/floor-guard.mjs`)
+// from whole-file rewrite warnings per CODING-STANDARDS §5 (Live Hook Atomicity).
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { loadProtectedPaths } from "../../harness/global/core.mjs";
+import { isSecretPath, loadProtectedPaths } from "../../harness/global/core.mjs";
 
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
+const LIVE_HOOK_MODULE_RE = /^(?:harness\/global\/[^/]+\.mjs|\.claude\/hooks\/[^/]+\.mjs|scripts\/floor-guard\.mjs)$/i;
 const TEXT_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md", ".txt",
-  ".yml", ".yaml", ".css", ".html", ".sh", ".sql", ".prisma", ".env",
+  ".yml", ".yaml", ".css", ".html", ".sh", ".sql", ".prisma",
   ".gitignore", ".gitattributes", ".dockerignore", ".template",
 ]);
 
-/** CRLF to LF, in place, only for text this repository owns. */
-function normaliseLineEndings(file) {
+/** CRLF to LF, in place, only for non-secret text files inside this repository. */
+function normaliseLineEndings(file, rel, root) {
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) return false;
+  if (isSecretPath(rel, root)) return false;
   const ext = path.extname(file) || path.basename(file);
   if (!TEXT_EXTENSIONS.has(ext)) return false;
   try {
@@ -52,7 +43,8 @@ function normaliseLineEndings(file) {
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 
 function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
-  if (toolName !== "Write") return null;
+  if (toolName !== "Write" || LIVE_HOOK_MODULE_RE.test(rel)) return null;
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) return null;
   const git = (args) => {
     try {
       return execFileSync("git", args, { cwd: root, stdio: "pipe", timeout: 10_000 })
@@ -79,9 +71,9 @@ function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
   if (share >= 0.3) return null;
   return (
     `You used Write on ${rel}, but only about ${changed} of its ${total} lines ` +
-    `(${Math.round(share * 100)}%) differ from HEAD. MODEL-RULES §2: under ~30%, edit in ` +
+    `(${Math.round(share * 100)}%) differ from HEAD. MODEL-RULES §4: under ~30%, edit in ` +
     `place — a whole-file rewrite bills output tokens for every line that did not change. ` +
-    `If the rewrite was genuinely simpler, §2 allows it; say so in one line.`
+    `If the rewrite was genuinely simpler, §4 allows it; say so in one line.`
   );
 }
 
@@ -105,7 +97,7 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
   const absolute = path.resolve(root, file);
   const rel = path.relative(root, absolute).split(path.sep).join("/");
 
-  const converted = normaliseLineEndings(absolute);
+  const converted = normaliseLineEndings(absolute, rel, root);
   const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute, root);
   const anomaly = safeAnomaly(root, sessionId, { hook: "after-docs", tool: toolName || "Write", targetRel: rel, isEdit: true });
   const withNote = (text) => [rewriteNote, text, anomaly?.warning].filter(Boolean).join("\n\n");

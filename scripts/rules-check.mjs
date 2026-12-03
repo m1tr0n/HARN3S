@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency Universal mechanical checks for Universal OO-Harness v5.4 (OCP/SRP).
+// Zero-dependency Universal mechanical checks for Universal OO-Harness v5.5 (OCP/SRP).
 // Domain-specific checks live in `scripts/project-rules.mjs` (or `.ts`) and are loaded dynamically if present.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -17,6 +17,98 @@ const SESSION_HEADINGS = [
   "## Next command for the owner",
 ];
 const SESSION_MAX_CHARS = 4000;
+
+function stripCodeCommentsAndStrings(src, ext = "") {
+  const s = String(src ?? "");
+  const isPy = ext === ".py";
+  const isRs = ext === ".rs";
+  let out = "", prevSig = ";";
+  const tplBraceStack = [];
+  const scanTemplateChunk = (startIdx) => {
+    out += '""';
+    let j = startIdx;
+    for (; j < s.length; j++) {
+      if (s[j] === "\\") { j++; continue; }
+      if (s[j] === "\n") { out += "\n"; continue; }
+      if (s[j] === "`") { prevSig = '"'; return j; }
+      if (s[j] === "$" && s[j + 1] === "{") {
+        tplBraceStack.push(0);
+        out += " ";
+        prevSig = "{";
+        return j + 1;
+      }
+    }
+    return j;
+  };
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i], n = s[i + 1] ?? "";
+    if (isPy) {
+      if (c === "#") { while (i < s.length && s[i] !== "\n") i++; out += "\n"; continue; }
+      if ((c === "'" || c === '"') && n === c && s[i + 2] === c) {
+        const q3 = c.repeat(3); out += '""'; i += 3;
+        while (i < s.length && s.slice(i, i + 3) !== q3) { if (s[i] === "\n") out += "\n"; i++; }
+        i += 2; continue;
+      }
+      if (c === "'" || c === '"') { out += '""'; for (i++; i < s.length && s[i] !== c && s[i] !== "\n"; i++) if (s[i] === "\\") i++; continue; }
+      out += c; continue;
+    }
+    if (c === "/" && n === "/") { while (i < s.length && s[i] !== "\n") i++; out += "\n"; continue; }
+    if (c === "/" && n === "*") {
+      for (i += 2; i < s.length && !(s[i] === "*" && s[i + 1] === "/"); i++) if (s[i] === "\n") out += "\n";
+      i++; continue;
+    }
+    if (c === "`") { i = scanTemplateChunk(i + 1); continue; }
+    if (c === "'" && isRs) {
+      // Rust lifetimes ('a, 'static, '_) are not strings; only strip char literals ('x', '\n', '\u{...}').
+      if (n === "\\") {
+        let k = i + 2;
+        while (k < s.length && k - i <= 14 && s[k] !== "'" && s[k] !== "\n") k++;
+        if (k < s.length && s[k] === "'") { out += '""'; i = k; prevSig = '"'; continue; }
+      } else if (n && n !== "\n" && s[i + 2] === "'") {
+        out += '""'; i += 2; prevSig = '"'; continue;
+      }
+      out += c; prevSig = c; continue;
+    }
+    if (c === "'" || c === '"') {
+      out += '""';
+      for (i++; i < s.length && s[i] !== c; i++) { if (s[i] === "\\") i++; else if (s[i] === "\n") out += "\n"; }
+      prevSig = '"'; continue;
+    }
+    if (c === "/" && /[=([,:!&|?{};\n]/.test(prevSig)) {
+      let inCls = false; out += "/x/";
+      for (i++; i < s.length && s[i] !== "\n"; i++) {
+        if (s[i] === "\\") { i++; continue; }
+        if (s[i] === "[") inCls = true; else if (s[i] === "]") inCls = false; else if (s[i] === "/" && !inCls) break;
+      }
+      prevSig = "/"; continue;
+    }
+    if (tplBraceStack.length > 0) {
+      if (c === "{") { tplBraceStack[tplBraceStack.length - 1]++; out += c; prevSig = c; continue; }
+      if (c === "}") {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          out += " ";
+          i = scanTemplateChunk(i + 1);
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1]--;
+        out += c; prevSig = c; continue;
+      }
+    }
+    out += c;
+    if (!/\s/.test(c)) prevSig = c;
+  }
+  return out;
+}
+
+export function countActiveTestCases(src, rel) {
+  const ext = path.posix.extname(String(rel ?? "")).toLowerCase();
+  const clean = stripCodeCommentsAndStrings(src, ext);
+  if (ext === ".py") return (clean.match(/^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]*\s*\(/gm) || []).length;
+  if (ext === ".go") return (clean.match(/^\s*func\s+Test[A-Za-z0-9_]*\s*\(/gm) || []).length;
+  if (ext === ".rs") return (clean.match(/^\s*#\[(?:tokio::)?test\b/gm) || []).length;
+  return (clean.match(/(?:^|[^.$\w])(?:it|test)\s*\(|\bDeno\.test\s*\(/g) || []).length;
+}
 
 function walkAgentFilesFallback(root) {
   const base = path.join(root, ".agents");
@@ -335,6 +427,84 @@ export function createUniversalChecks(root = ROOT) {
           }
         }
         return broken.length > 0 ? broken.join("; ") : null;
+      },
+    },
+    {
+      name: "monotonic test floor: test files never lose test cases without a DECISIONS entry",
+      run: () => {
+        if (!exists(".git")) return null;
+        const ref = process.env.RULES_BASE_REF || "HEAD";
+        if (!git(["rev-parse", "--verify", "--quiet", ref]).trim()) return null;
+        const isTestRel = (rel) =>
+          /\.(?:test|spec)\.[A-Za-z0-9]+$/i.test(rel) ||
+          /(?:^|\/)tests?\/.+\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs)$/i.test(rel) ||
+          /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/i.test(rel);
+        const beforeSet = new Set(), afterSet = new Set();
+        const nsArgs = process.env.RULES_BASE_REF ? ["diff", "--name-status", `${process.env.RULES_BASE_REF}...HEAD`] : ["diff", "--name-status", "HEAD"];
+        for (const line of git(nsArgs).split(/\r?\n/).filter(Boolean)) {
+          const parts = line.split("\t").map((s) => s.trim().replace(/^"|"$/g, ""));
+          const st = parts[0] || "";
+          if ((st.startsWith("R") || st.startsWith("C")) && parts[1] && parts[2]) {
+            if (st.startsWith("R") && isTestRel(parts[1])) beforeSet.add(parts[1]);
+            if (isTestRel(parts[2])) afterSet.add(parts[2]);
+          } else if (parts[1] && isTestRel(parts[1])) {
+            if (st !== "A") beforeSet.add(parts[1]);
+            if (st !== "D") afterSet.add(parts[1]);
+          }
+        }
+        const changed = changedFiles();
+        for (const rel of changed.filter(isTestRel)) if (exists(rel)) afterSet.add(rel);
+        const touchedTests = [...new Set([...beforeSet, ...afterSet])];
+        if (touchedTests.length === 0) return null;
+        if (changed.includes("docs/DECISIONS.md")) {
+          const decDiff = process.env.RULES_BASE_REF
+            ? git(["diff", "--unified=0", `${process.env.RULES_BASE_REF}...HEAD`, "--", "docs/DECISIONS.md"])
+            : git(["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"]);
+          if (/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(decDiff)) return null;
+        }
+        let beforeTotal = 0, afterTotal = 0;
+        for (const rel of beforeSet) {
+          try {
+            const beforeSrc = execFileSync("git", ["show", `${ref}:${rel}`], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+            beforeTotal += beforeSrc ? countActiveTestCases(beforeSrc, rel) : 0;
+          } catch {}
+        }
+        for (const rel of afterSet) afterTotal += exists(rel) ? countActiveTestCases(read(rel), rel) : 0;
+        return afterTotal < beforeTotal
+          ? `test case count dropped (${beforeTotal} -> ${afterTotal}) across [${touchedTests.join(", ")}] without a dated DECISIONS entry`
+          : null;
+      },
+    },
+    {
+      name: "modularity & self-protection: core modules stay within line caps and subagents are protected",
+      run: () => {
+        const lineCaps = [
+          ["harness/global/core.mjs", 950],
+          ["harness/global/shell-parser.mjs", 500],
+          ["harness/global/path-perimeter.mjs", 220],
+          ["harness/global/output-compressor.mjs", 260],
+        ];
+        for (const [rel, cap] of lineCaps) {
+          if (!exists(rel)) continue;
+          const lines = read(rel).split(/\r?\n/).length;
+          if (lines > cap) return `${rel} is ${lines} lines (> ${cap} modularity ceiling)`;
+        }
+        if (exists("docs/PROTECTED.txt") && exists(".agents/agents")) {
+          const listed = new Set(protectedList().map((p) => p.toLowerCase()));
+          const agentFiles = readdirSync(path.join(root, ".agents", "agents")).filter((f) => f.endsWith(".md")).sort();
+          const unguarded = agentFiles.map((f) => `.agents/agents/${f}`).filter((rel) => !listed.has(rel.toLowerCase()));
+          if (unguarded.length > 0) {
+            return `subagent spec(s) missing from docs/PROTECTED.txt: ${unguarded.join(", ")}`;
+          }
+          const badToolRe = /^\s*-\s*(read_file|edit_file|write_file|grep_search|find_by_name|list_dir|multi_replace_file_content)\s*$/m;
+          for (const f of agentFiles) {
+            const rel = `.agents/agents/${f}`;
+            const fm = /^---\r?\n([\s\S]+?)\r?\n---/.exec(read(rel));
+            const bad = fm ? badToolRe.exec(fm[1]) : null;
+            if (bad) return `${rel} declares unregistered Antigravity 2.0 tool '${bad[1]}' (use view_file/write_to_file/replace_file_content)`;
+          }
+        }
+        return null;
       },
     },
   ];

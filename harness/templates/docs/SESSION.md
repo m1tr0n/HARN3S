@@ -3,7 +3,7 @@
 Updated: {{DATE}}
 
 ## ✅ Done
-- Initialized Universal OO-Harness v5.4 governance, security hooks, Floor Guard, RLM slicer, and verification suite.
+- Initialized Universal OO-Harness v5.5 governance, security hooks, Floor Guard, RLM slicer, and verification suite.
 
 ## 🔄 In progress
 - Tailor `AGENTS.md`, `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, `scripts/project-rules.mjs`, and `.agents/agents/` to the project specification (if not yet customized).

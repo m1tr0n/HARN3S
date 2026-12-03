@@ -18,7 +18,11 @@ Inspects oversized logs, `.claude/hooks/.observations/*.txt` command spills, tes
    ```bash
    node scripts/rlm-slice.mjs <file> --toc
    ```
-2. **Targeted Regex Search with Context Windows:**
+2. **Query-Aware Line Selection (Sub-Identifier BM25 + 2-Hop Anchor + Verified Fold Markers):**
+   ```bash
+   node scripts/rlm-slice.mjs <file> --ask "your specific question" --budget 1200
+   ```
+3. **Targeted Regex Search with Context Windows:**
    ```bash
    node scripts/rlm-slice.mjs <file> --search "ERROR|FAIL|Traceback|Exception" --context 3 --max-hits 20
    ```

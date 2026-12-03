@@ -2,9 +2,9 @@
 name: flash-worker
 description: 5h-pool implementation worker for code, UI, migrations, and tests: Model="flash" -> gemini-4-hydrogen-tiered-high, Model="inherit" -> Neon, Model="pro" -> gemini-4-hydrogen-tiered-xhigh.
 tools:
-  - read_file
-  - edit_file
-  - write_file
+  - view_file
+  - write_to_file
+  - replace_file_content
   - run_command
   - manage_task
   - send_message
@@ -25,10 +25,16 @@ Implement clean, minimal, well-tested code matching the Architect's specificatio
    - Before asserting any external API, file path, schema, or domain constant (`CLAIM`), read its source definition (`EXTRACT`), check edge cases and failure modes (`DOUBT`), align with project specs (`RECONCILE`), and only then write code (`STOP`).
 3. **Protected Files & Live Hook Atomicity (`docs/PROTECTED.txt`):**
    - Never edit protected files without an approved entry in `docs/DECISIONS.md`.
-   - Apply edits to live hook modules atomically in a single `write_file(Overwrite: true)` call after reading the whole file.
+   - Apply edits to live hook modules atomically in a single `write_to_file(Overwrite: true)` call after reading the whole file.
    - Never suppress or skip tests (`.skip`, `.only`, `pytest.skip`, `@ts-ignore`, early `exit(0)` in tests).
 4. **Mandatory Verification Before Reporting:**
    - Run project tests, `node scripts/rules-check.mjs`, and `node scripts/floor-guard.mjs`, confirming exit code `0`.
+
+## Compact Inter-Agent Handoff Format
+- Never paste raw source files or long command logs back to the orchestrator; return a compact 3-line summary:
+  - `Changed: <comma-separated relative paths>`
+  - `Gates: <cmd=exitCode, ...>`
+  - `Residual risks: <none | path:line summary>`
 
 ## Anti-Rationalization Table
 

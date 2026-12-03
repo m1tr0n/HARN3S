@@ -18,7 +18,9 @@ scripts/project-rules.mjs
 docs/PROTECTED.txt
 
 # The harness itself.
+harness/global/path-perimeter.mjs
 harness/global/shell-parser.mjs
+harness/global/output-compressor.mjs
 harness/global/core.mjs
 harness/global/audit.mjs
 harness/global/critic-gate.mjs
@@ -44,9 +46,14 @@ scripts/harness-sync.mjs
 scripts/bootstrap.mjs
 scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
+scripts/setup-model-routing.mjs
 scripts/rlm-slice.mjs
 scripts/adopt.mjs
 .githooks/pre-commit
 zcode.json
 .agents/hooks.json
+.agents/rules/model-routing.md
+.agents/agents/argon-critic.md
+.agents/agents/flash-explorer.md
+.agents/agents/flash-worker.md
 .github/workflows/ci.yml

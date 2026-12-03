@@ -1,13 +1,22 @@
 #!/usr/bin/env node
 // PreToolUse guard for Read|Grep|Glob in Claude Code and Antigravity (`guard-read`).
-// Blocks reading secret files (`isSecretName`: `.env*` except examples, private keys,
-// `.npmrc`, `.netrc`, `*.pem`, `*.key`) and paths listed in `.claude/settings.json`
-// `permissions.deny` `Read(...)`.
+// Blocks reading secret files (including symlinked credential dirs), `.claude/settings.json`
+// `permissions.deny` `Read(...)`, while allowing read-only inspection of offloaded spill logs.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, SECRET_READ, extractReadCandidates, isSecretName, isSecretPath, reasonFor, stripNtfsArtifacts } from "../../harness/global/core.mjs";
+import {
+  FAIL_CLOSED_REASON,
+  REFUSAL_RULES,
+  SECRET_READ,
+  extractReadCandidates,
+  isSecretName,
+  isSecretPath,
+  reasonFor,
+  resolveCanonicalPath,
+  stripNtfsArtifacts,
+} from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -37,14 +46,16 @@ function loadReadDenyRules(root) {
 
 export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
   const deniedList = loadReadDenyRules(root).map((d) => d.toLowerCase());
+  const realRoot = resolveCanonicalPath(".", root);
   for (const val of candidates) {
     if (typeof val !== "string" || !val.trim()) continue;
     const norm = stripNtfsArtifacts(val).replace(/\\/g, "/");
     if (!norm) continue;
-    if (isSecretPath(norm)) return isSecretName(norm) ? path.posix.basename(norm) : norm;
+    if (isSecretPath(norm, root)) return isSecretName(norm) ? path.posix.basename(norm) : norm;
     try {
       const rel = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
-      const hit = deniedList.find((d) => rel.toLowerCase() === d);
+      const realRel = path.relative(realRoot, resolveCanonicalPath(norm, root)).split(path.sep).join("/");
+      const hit = deniedList.find((d) => rel.toLowerCase() === d || realRel.toLowerCase() === d);
       if (hit) return hit;
     } catch {}
   }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-Dependency 1-Command Project Onboarding & Stack Detector (Universal OO-Harness v5.4).
+// Zero-Dependency 1-Command Project Onboarding & Stack Detector (Universal OO-Harness v5.5).
 //
 // Detects project stack (python, node, go, rust, flutter, generic), discovers existing
 // plan/spec files, deploys the universal guard/hook/script layer and sterile templates
@@ -399,6 +399,25 @@ export async function adoptProject({
     copyFileRel(srcAbs, dstRel, { overwrite: forceTemplates, render });
   }
 
+  // Ensure an existing project .gitignore ignores local harness spool, skill junctions, and adoption backups
+  if (preserved.includes(".gitignore")) {
+    const giAbs = safeDst(".gitignore");
+    if (existsSync(giAbs)) {
+      const curGi = readFileSync(giAbs, "utf8");
+      const existingLines = new Set(curGi.split(/\r?\n/).map((l) => l.trim()));
+      const requiredIgnores = [
+        ".claude/hooks/.observations/",
+        ".claude/skills/*",
+        ".harness-backup/",
+        "*.pre-harness.bak",
+      ].filter((rule) => !existingLines.has(rule));
+      if (requiredIgnores.length > 0) {
+        const suffix = `${curGi.endsWith("\n") || !curGi ? "" : "\n"}# Universal OO-Harness local artifacts\n${requiredIgnores.join("\n")}\n`;
+        writeAtomicText(giAbs, curGi + suffix, 0o644);
+      }
+    }
+  }
+
   // Only scaffold project-rules.mjs if neither project-rules.mjs nor project-rules.ts exists
   const hasAnyProjectRules =
     existsSync(path.join(target, "scripts", "project-rules.mjs")) ||
@@ -470,9 +489,9 @@ export async function adoptProject({
       const existingDec = readFileSync(decAbs, "utf8");
       const adoptionEntry = [
         "",
-        `## ${today} — Adopt Universal OO-Harness v5.4`,
+        `## ${today} — Adopt Universal OO-Harness v5.5`,
         "",
-        "- **Decision:** Deployed Universal OO-Harness v5.4 executable guards, hooks, RLM slicer, and verification suite.",
+        "- **Decision:** Deployed Universal OO-Harness v5.5 executable guards, hooks, RLM slicer, and verification suite.",
         "- **Why:** Enforce zero-trust command/write/secret guards and mechanical rule checks across shells.",
         "- **Rejected alternatives:** Relying on unguarded prompts without pre-tool hooks or `rules:check`.",
         "- **Verified by:** `node scripts/rules-check.mjs` and `.claude/hooks/agy-adapter.mjs` smoke test.",

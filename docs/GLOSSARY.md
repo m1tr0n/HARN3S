@@ -14,3 +14,4 @@ Canonical domain terms for code identifiers, documentation, tests, and agent pro
 | Side-effecting guard check | `Pure CQS Query` (`decide`) | Side-effect-free decision returning verdict + `ruleId` | `.claude/hooks/guard-*.mjs` |
 | Unverified context paste | `RLM Slicer` | Out-of-context TOC, search, and chunking for large files | `scripts/rlm-slice.mjs` |
 | Repeated failed hypothesis | `Dead-End Compaction` | Ruled-out approaches preserved in `SESSION.md` & handoffs | `scripts/session-compact.mjs` |
+| Lexical-only path check | `Canonical Symlink Perimeter` | `realpathSync` ancestor resolution for secret, brain, and write guards | `harness/global/path-perimeter.mjs` |
