@@ -5,10 +5,10 @@ Updated: 2026-12-03
 ## ✅ Done
 - v5.4.1: Claude Code shell guards cover `Monitor` and `PowerShell` (DECISIONS 2026-12-03); PowerShell + sandbox-required → fail-closed `SANDBOX_SHELL_UNSUPPORTED`.
 - v5.4.2: Stop hook no longer loops 9x per turn on "Session clean." (DECISIONS 2026-12-03, second entry).
-- Audit stages 1–6 (docs vs code, threat model, hosts, stacks, red-team, resilience) → `docs/AUDIT-2026-12-03.md`, findings F01–F34.
+- Full harness audit, stages 1–7 (owner request 2026-12-03) → `docs/AUDIT-2026-12-03.md`. Summary «Итог» at the top: 6 critical, 25 important, 3 minor findings (F01–F34), agent × layer table, what is and is not achievable. Probes: `benchmarks/audit-2026-12-03/`. No fixes applied, no protected files touched.
 
 ## 🔄 In progress
-- Full harness audit (owner request 2026-12-03, re-sent after a worker restart: continue, do not restart): verification only, no fixes, no protected-file edits. Report: `docs/AUDIT-2026-12-03.md`; probes: `benchmarks/audit-2026-12-03/` (claims, hosts, stacks.sh, redteam, wrappers, resilience, limits, latency). Next: stage 7 summary at the top of the report (severity list F01–F34, final agent × layer table, honest conclusion), final rules/floor/npm test, push.
+- None. Next: the owner prioritises fixes. Suggested order (report, «Что достижимо»): F30 → F09 → F20 → F21 → F28/F32 → F01/F18 → F12 → F14–F17. Each touches protected files: owner approval + dated DECISIONS entry first.
 
 ## ⏸ Blocker
 - None. Live red-team beyond one probe was refused by Claude Code's auto-mode classifier ("Undermining Oversight"): do not work around it; stage 5 results are in-process ([модель]).
@@ -21,8 +21,9 @@ Updated: 2026-12-03
 - No Windows/macOS/Antigravity/Cursor/Codex/Flutter here: those parts are simulated or marked unverified.
 
 ## 🚫 Dead ends (ruled out)
-- `Permission denied` on `/root/.gitconfig`, `mkdir`/`mktemp` in `/tmp`, or scratchpad scripts is NOT sandbox flakiness: guard-bash wraps the whole compound command in Landlock when it contains `node <script outside repo>`, `node - <<EOF`, `node -e require(...)`, a `$VAR` command or a `$var` redirect (also `> /tmp/x-$d.json`). Run file writes and git in a separate call; keep probe scripts inside the repo; use literal paths.
+- `Permission denied` on `/root/.gitconfig`, `mkdir`/`mktemp` in `/tmp`, or scratchpad scripts is NOT sandbox flakiness: guard-bash wraps the whole compound command in Landlock when it contains `node <script outside repo>`, `node - <<EOF`, `node -e require(...)`, a `$VAR` command or a `$var` redirect. Split such calls; keep probes in the repo; use literal paths.
 - Reading `~/.agent-harness` is refused by design (`core.mjs:142`, harness state); do not retry.
+- Edit-churn warnings on the audit report: by design (built per stage, then self-checked); do not roll back.
 
 ## Next command for the owner
 `node benchmarks/audit-2026-12-03/redteam.mjs --all`
