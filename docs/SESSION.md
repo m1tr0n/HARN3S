@@ -5,10 +5,10 @@ Updated: 2026-12-03
 ## ✅ Done
 - v5.4.1: Claude Code shell guards cover `Monitor` and `PowerShell` (DECISIONS 2026-12-03); PowerShell + sandbox-required → fail-closed `SANDBOX_SHELL_UNSUPPORTED`.
 - v5.4.2: Stop hook no longer loops 9x per turn on "Session clean." (DECISIONS 2026-12-03, second entry).
-- Audit stage 1 (docs vs code) → `docs/AUDIT-2026-12-03.md`, findings F01–F07.
+- Audit stages 1–2 (docs vs code, threat model) → `docs/AUDIT-2026-12-03.md`, findings F01–F07.
 
 ## 🔄 In progress
-- Full harness audit (owner request 2026-12-03): verification only, no fixes, no protected-file edits. Report: `docs/AUDIT-2026-12-03.md`; probes: `benchmarks/audit-2026-12-03/`. Next: stage 2 (threat model), then 3 hosts, 4 stacks, 5 red-team, 6 resilience, 7 summary.
+- Full harness audit (owner request 2026-12-03): verification only, no fixes, no protected-file edits. Report: `docs/AUDIT-2026-12-03.md`; probes: `benchmarks/audit-2026-12-03/`. Next: stage 3 hosts, 4 stacks, 5 red-team, 6 resilience, 7 summary.
 
 ## ⏸ Blocker
 - None.
