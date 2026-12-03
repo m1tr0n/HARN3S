@@ -25,7 +25,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeAtomicJson } from "../harness/global/core.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,7 +39,9 @@ const CLAUDE_SETTINGS = process.env.CLAUDE_SETTINGS || path.join(os.homedir(), "
 const CLAUDE_SKILL_DST = path.join(path.dirname(CLAUDE_SETTINGS), "skills", "port-harness");
 export const GROUP = "agent-harness-global";
 const FILES = [
+  ["harness/global/path-perimeter.mjs", "path-perimeter.mjs"],
   ["harness/global/shell-parser.mjs", "shell-parser.mjs"],
+  ["harness/global/output-compressor.mjs", "output-compressor.mjs"],
   ["harness/global/core.mjs", "core.mjs"],
   ["harness/global/audit.mjs", "audit.mjs"],
   ["harness/global/critic-gate.mjs", "critic-gate.mjs"],
@@ -163,7 +165,16 @@ function check() {
   process.exit(wired && claudeWired && current && skills ? 0 : 1);
 }
 
-const arg = process.argv[2];
-if (arg === "--uninstall") uninstall();
-else if (arg === "--check") check();
-else install();
+const isCliEntry = Boolean(
+  process.argv[1] &&
+    (process.platform === "win32"
+      ? path.resolve(fileURLToPath(import.meta.url)).toLowerCase() === path.resolve(process.argv[1]).toLowerCase()
+      : path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]))
+);
+
+if (isCliEntry) {
+  const arg = process.argv[2];
+  if (arg === "--uninstall") uninstall();
+  else if (arg === "--check") check();
+  else install();
+}

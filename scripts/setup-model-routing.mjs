@@ -83,7 +83,6 @@ function main() {
 
   const buildSkills = [
     ".agents/skills/autopilot-build/SKILL.md",
-    ".agents/skills/zan-build/SKILL.md",
   ].filter((rel) => existsSync(path.join(ROOT, rel)));
 
   let allPresent = true;
@@ -97,7 +96,7 @@ function main() {
     }
   }
   if (buildSkills.length === 0) {
-    console.error("MISS .agents/skills/{autopilot-build,zan-build}/SKILL.md");
+    console.error("MISS .agents/skills/autopilot-build/SKILL.md");
     allPresent = false;
   }
 

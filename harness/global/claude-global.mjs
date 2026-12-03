@@ -195,7 +195,7 @@ export function handle(hook, input) {
     case "guard-read": {
       const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);
       const targetRel = candidates[0] || "";
-      if (candidates.some(isSecretPath)) {
+      if (candidates.some((c) => isSecretPath(c, auditRoot))) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(SECRET_READ);
@@ -208,7 +208,7 @@ export function handle(hook, input) {
     }
     case "guard-write": {
       const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
-      const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
+      const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.targetFile ?? inputObj.AbsolutePath ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
       const refusal = classifyWriteRefusal(target, root, { hasDecision: () => hasPendingDecision(root) });
       if (refusal) {

@@ -91,14 +91,15 @@ function normalizeActor(event) {
 }
 
 /**
- * Condition-1 vs Condition-2 telemetry split (`root` vs `subagent` + output offloads,
- * alphaXiv:2611.harness-cg §3.3 Fig. 5, Table 5, Table 19).
+ * Condition-1 vs Condition-2 telemetry split (`root` vs `subagent` + output offloads
+ * with observed byte-savings basis, alphaXiv:2611.harness-cg §3.3 Fig. 5, Table 5, Table 19).
  */
 export function summarizeActorTelemetry(events = []) {
   const out = {
     root: { events: 0, denials: 0, warnings: 0 },
     sub: { events: 0, denials: 0, warnings: 0 },
     truncations: 0,
+    outputSpillBytes: { rawBytes: 0, keptBytes: 0, elidedBytes: 0, basis: "observed_bytes" },
   };
   if (!Array.isArray(events)) return out;
   for (const ev of events) {
@@ -109,6 +110,9 @@ export function summarizeActorTelemetry(events = []) {
     if (dec === "deny") bucket.denials++;
     else if (dec === "warn") bucket.warnings++;
     if (ev.truncated === true) out.truncations++;
+    if (Number.isFinite(ev.rawBytes) && ev.rawBytes > 0) out.outputSpillBytes.rawBytes += ev.rawBytes;
+    if (Number.isFinite(ev.keptBytes) && ev.keptBytes >= 0) out.outputSpillBytes.keptBytes += ev.keptBytes;
+    if (Number.isFinite(ev.elidedBytes) && ev.elidedBytes > 0) out.outputSpillBytes.elidedBytes += ev.elidedBytes;
   }
   return out;
 }
@@ -160,6 +164,11 @@ function fitAuditEntry(entry) {
     if (!entry.reason) delete entry.reason;
     if (!entry.targetRel) delete entry.targetRel;
     if (!entry.cmdDigest) delete entry.cmdDigest;
+  }
+  if (byteLen() > MAX_AUDIT_LINE_BYTES) {
+    delete entry.rawBytes;
+    delete entry.keptBytes;
+    delete entry.elidedBytes;
   }
   if (byteLen() > MAX_AUDIT_LINE_BYTES) {
     trimField("sandboxMode", 0, false);
@@ -225,6 +234,9 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
     const ruleId = /^[A-Z0-9_]{2,36}$/.test(rawRuleId) ? rawRuleId : "";
     const actor = normalizeActor(event);
     const truncated = Boolean(event?.truncated);
+    const rawBytes = Number.isInteger(event?.rawBytes) && event.rawBytes > 0 ? event.rawBytes : 0;
+    const keptBytes = Number.isInteger(event?.keptBytes) && event.keptBytes >= 0 && rawBytes > 0 ? event.keptBytes : 0;
+    const elidedBytes = Number.isInteger(event?.elidedBytes) && event.elidedBytes > 0 ? event.elidedBytes : 0;
     const entry = {
       ts: String(event?.ts || new Date().toISOString()).slice(0, 30),
       seq,
@@ -241,6 +253,7 @@ export function appendHookAudit(event = {}, ws = process.cwd()) {
       ...(sandboxMode ? { sandboxMode } : {}),
       ...(actor === "sub" ? { actor: "sub" } : {}),
       ...(truncated ? { truncated: true } : {}),
+      ...(rawBytes > 0 ? { rawBytes, keptBytes, elidedBytes } : {}),
       durationMs: Math.round(Math.max(0, Number(event?.durationMs) || 0) * 100) / 100,
       gitHeadDirty: typeof event?.gitHeadDirty === "boolean" ? event.gitHeadDirty : null,
       prevSha256,

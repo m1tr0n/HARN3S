@@ -16,7 +16,15 @@ import { pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
+const PARSER_URL = existsSync(new URL("./shell-parser.mjs", import.meta.url))
+  ? new URL("./shell-parser.mjs", import.meta.url)
+  : new URL("../harness/global/shell-parser.mjs", import.meta.url);
+const COMPRESSOR_URL = existsSync(new URL("./output-compressor.mjs", import.meta.url))
+  ? new URL("./output-compressor.mjs", import.meta.url)
+  : new URL("../harness/global/output-compressor.mjs", import.meta.url);
 const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+const { unwrapCommandTokens } = await import(PARSER_URL);
+const { compressToolOutput } = await import(COMPRESSOR_URL);
 
 const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
 
@@ -217,10 +225,20 @@ const MIN_MAX_OUTPUT_CHARS = 256;
 const OUTPUT_ERROR_LINE_RE =
   /\b(?:Error|Exception|FAIL|AssertionError|EACCES|ENOENT|SyntaxError|TypeError|ReferenceError|RangeError|Traceback)\b|✖|❌|Command exited with code [1-9]/i;
 
+function scrubSpillText(raw) {
+  return String(raw ?? "")
+    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, "[REDACTED_PRIVATE_KEY]")
+    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "[REDACTED_KEY]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{8,})\b/g, "[REDACTED]")
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._+/=-]{8,}/gi, "$1 [REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, "$1[REDACTED]@")
+    .replace(/\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|DSN|AUTH|CREDENTIAL)[A-Z0-9_]*)=("[^"]*"|'[^']*'|[^\s;]+)/gi, "$1=[REDACTED]");
+}
+
 /**
  * Context Offloading helper (alphaXiv:2611.harness-cg §2 Fig. 2a, App. A.1):
  * bounds oversized tool/sandbox streams to `maxChars` by keeping head, extracted error lines,
- * and tail while atomically spilling the full raw output (`0o600`) to `spillDir` when provided.
+ * and tail while atomically spilling secret-scrubbed output (`0o600`) to `spillDir` when provided.
  */
 export function offloadOversizedOutput(
   text,
@@ -241,16 +259,17 @@ export function offloadOversizedOutput(
     };
   }
 
+  const safeText = scrubSpillText(raw);
   let spillPath = null;
   if (spillDir) {
     let tmp = null;
     try {
       mkdirSync(spillDir, { recursive: true, mode: 0o700 });
       const safeLabel = String(label || "output").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 24) || "output";
-      const hash = createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12);
+      const hash = createHash("sha256").update(safeText, "utf8").digest("hex").slice(0, 12);
       const target = path.join(spillDir, `${Date.now()}-${hash}-${safeLabel}.log`);
       tmp = `${target}.${process.pid}.tmp`;
-      writeFileSync(tmp, raw, { encoding: "utf8", mode: 0o600 });
+      writeFileSync(tmp, safeText, { encoding: "utf8", mode: 0o600 });
       renameSync(tmp, target);
       tmp = null;
       spillPath = target;
@@ -262,12 +281,28 @@ export function offloadOversizedOutput(
     }
   }
 
+  if (spillPath) {
+    const comp = compressToolOutput(safeText, { maxChars, spillPath });
+    if (comp.compressed && comp.text.length <= maxChars) {
+      return {
+        text: comp.text,
+        truncated: true,
+        originalChars: raw.length,
+        keptChars: comp.text.length,
+        omittedChars: Math.max(0, raw.length - comp.text.length),
+        spillPath,
+        shape: comp.shape,
+        elidedSpans: comp.elidedSpans,
+      };
+    }
+  }
+
   const headBudget = Math.max(64, Math.floor(maxChars * 0.4));
   const tailBudget = Math.max(64, Math.floor(maxChars * 0.25));
   const errBudget = Math.max(0, Math.floor(maxChars * 0.2));
-  const head = raw.slice(0, headBudget).trimEnd();
-  const tail = raw.slice(raw.length - tailBudget).trimStart();
-  const middle = raw.slice(headBudget, Math.max(headBudget, raw.length - tailBudget));
+  const head = safeText.slice(0, headBudget).trimEnd();
+  const tail = safeText.slice(Math.max(0, safeText.length - tailBudget)).trimStart();
+  const middle = safeText.slice(headBudget, Math.max(headBudget, safeText.length - tailBudget));
 
   let errorBlock = "";
   if (errBudget >= 40 && middle) {
@@ -285,14 +320,14 @@ export function offloadOversizedOutput(
     if (picked.length > 0) errorBlock = `\n[EXTRACTED_ERROR_LINES]\n${picked.join("\n")}`;
   }
 
-  const omittedEstimate = Math.max(0, raw.length - head.length - tail.length);
+  const omittedEstimate = Math.max(0, safeText.length - head.length - tail.length);
   const banner = `\n[OUTPUT_OFFLOADED: ${raw.length} chars > ${maxChars} cap; omitted ~${omittedEstimate} chars${spillPath ? `; full_log=${spillPath}` : ""}]${errorBlock}\n`;
   let combined = `${head}${banner}${tail}`;
   if (combined.length > maxChars) {
     const spare = Math.max(0, maxChars - banner.length);
     const hLen = Math.floor(spare * 0.6);
     const tLen = Math.max(0, spare - hLen);
-    combined = `${raw.slice(0, hLen)}${banner}${tLen > 0 ? raw.slice(raw.length - tLen) : ""}`;
+    combined = `${safeText.slice(0, hLen)}${banner}${tLen > 0 ? safeText.slice(Math.max(0, safeText.length - tLen)) : ""}`;
     if (combined.length > maxChars) combined = combined.slice(0, maxChars);
   }
   return {
@@ -692,8 +727,8 @@ const SECRET_ENV_KEY_RE =
 const OBFUSCATED_DECODE_PIPE_RE = /\b(?:base64\b[^;\r\n|]*(?:-[a-zA-Z]*[dD]|--decode)|xxd\b[^;\r\n|]*-[a-zA-Z]*r|openssl\b[^;\r\n|]*(?:enc|base64)[^;\r\n|]*-[a-zA-Z]*d|gzip\b[^;\r\n|]*-[a-zA-Z]*d|gunzip|rev)\b[^;\r\n]*\|[^;\r\n]*\b(?:(?:ba|z|da|k)?sh|pwsh|powershell|python3?|node|bun|deno|perl|ruby|eval)\b|\b(?:(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c|eval)\b[^;\r\n]*\$\([^)]*\b(?:base64\b[^;\r\n)]*(?:-[a-zA-Z]*[dD]|--decode)|xxd\b[^;\r\n)]*-[a-zA-Z]*r)\b/i;
 const INTERPRETER_RE = /^(python(?:\d+(?:\.\d+)*)?|node|bun|deno|sh|bash|zsh|dash|ksh|pwsh|powershell)$/;
 const SCRIPT_EXT_RE = /\.(py|js|mjs|cjs|ts|mts|sh|bash|zsh|ps1|psm1)$/i;
-const WRITE_CALL_RE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|truncateSync|truncate|unlinkSync|unlink|rmSync|renameSync|rename|copyFileSync|copyFile|write_text|write_bytes|rmtree|Set-Content|Out-File|Add-Content|Remove-Item)\b|\.(?:write|unlink|remove|replace|rename)\s*\(/i;
-const SHELL_MUTATE_LINE_RE = /^\s*(?:rm|unlink|shred|truncate|mv|cp|install|ln|tee|sed\s+[^;\n]*-i|Set-Content|Out-File|Add-Content|Remove-Item|del|rd)\b/i;
+const WRITE_CALL_RE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|truncateSync|truncate|unlinkSync|unlink|rmSync|renameSync|rename|copyFileSync|copyFile|symlinkSync|linkSync|symlink|link|write_text|write_bytes|rmtree|Set-Content|Out-File|Add-Content|Remove-Item)\b|\.(?:write|unlink|remove|replace|rename|symlink|link)\s*\(/i;
+const SHELL_MUTATE_LINE_RE = /^\s*(?:rm|unlink|shred|truncate|mv|cp|install|ln|mklink|tee|sed\s+[^;\n]*-i|Set-Content|Out-File|Add-Content|Remove-Item|del|rd)\b/i;
 
 function sha256File(absPath) {
   return createHash("sha256").update(readFileSync(absPath)).digest("hex");
@@ -1146,30 +1181,8 @@ function scanScriptText(text, sourceLabel, protectedEntries, root, isShell) {
 }
 
 function unwrapCommandArgs(cmdArgs) {
-  let idx = 0;
-  const extraInline = [];
-  while (idx < cmdArgs.length) {
-    const tok = cmdArgs[idx];
-    if (tok === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx++; continue; }
-    const base = path.posix.basename(tok.replace(/\\/g, "/")).toLowerCase().replace(/\.exe$/, "");
-    if (base === "env" || base === "sudo" || base === "command" || base === "nohup" || base === "time" || base === "exec" || base === "nice") {
-      idx++;
-      while (idx < cmdArgs.length && cmdArgs[idx].startsWith("-")) {
-        const fl = cmdArgs[idx];
-        if (base === "env" && (fl === "-S" || fl === "--split-string") && cmdArgs[idx + 1]) {
-          extraInline.push(cmdArgs[idx + 1]);
-          idx += 2;
-        } else if ((base === "sudo" && (fl === "-u" || fl === "-g")) || (base === "env" && (fl === "-u" || fl === "-C")) || (base === "nice" && fl === "-n") || (base === "exec" && fl === "-a")) {
-          idx += 2;
-        } else {
-          idx++;
-        }
-      }
-      continue;
-    }
-    break;
-  }
-  return { bin: cmdArgs[idx] ? path.posix.basename(cmdArgs[idx].replace(/\\/g, "/")).toLowerCase().replace(/\.exe$/, "") : "", rawBin: cmdArgs[idx] || "", args: cmdArgs.slice(idx + 1), extraInline };
+  const u = unwrapCommandTokens(cmdArgs);
+  return { bin: u.bin, rawBin: u.rawBin, args: u.args, extraInline: u.envSplitCmd ? [u.envSplitCmd] : [] };
 }
 
 /**

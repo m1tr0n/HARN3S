@@ -52,15 +52,18 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     messages.push(`New untracked files left: ${leftBehind.slice(0, 5).join(", ")}${leftBehind.length > 5 ? "..." : ""}`);
   }
 
-  // Run Floor Guard in-process against current git diff AND untracked code files
+  // Run Floor Guard in-process against current git diff (falling back to --cached on unborn HEAD) AND untracked code files
   let floorFailure = null;
   let violations = [];
   if (floorLoadError || !scanDiff || !scanUntrackedFiles) {
     floorFailure = `Floor Guard module failed to load (${floorLoadError || "missing exports"})`;
     messages.push(floorFailure);
   } else {
-    const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
-    violations = [...scanDiff(diff), ...scanUntrackedFiles(root)];
+    const diff =
+      run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ??
+      run("git", ["diff", "--cached", "--unified=0", "--no-color"], root) ??
+      "";
+    violations = [...scanDiff(diff, { root }), ...scanUntrackedFiles(root)];
     if (violations.length > 0) {
       floorFailure =
         "Floor Guard failed — reward-hacking / check suppression detected:\n" +
@@ -69,7 +72,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     }
   }
 
-  // Deterministic Two-Attempt Loop Detector (MODEL-RULES §5)
+  // Deterministic Two-Attempt Loop Detector (MODEL-RULES §15)
   const failureSig = floorFailure
     ? (floorLoadError || !scanDiff || !scanUntrackedFiles
         ? "floor:load-error"
@@ -80,7 +83,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
 
   if (repeatCount >= 2) {
     messages.push(
-      "LOOP DETECTOR (MODEL-RULES §5): 2 consecutive stops hit the same check failure. Stop repeating the same hypothesis, record the blocker in docs/SESSION.md, and change approach."
+      "LOOP DETECTOR (MODEL-RULES §15): 2 consecutive stops hit the same check failure. Stop repeating the same hypothesis, record the blocker in docs/SESSION.md, and change approach."
     );
   }
 

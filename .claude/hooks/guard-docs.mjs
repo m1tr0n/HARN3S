@@ -13,6 +13,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
 const DECISIONS = "docs/DECISIONS.md";
 
+const denyOutput = (reason) => ({
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse",
+    permissionDecision: "deny",
+    permissionDecisionReason: reason,
+  },
+});
+
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
@@ -68,7 +76,7 @@ export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const shell = payload?.shell || "claude-code";
   const tool = String(payload?.tool_name ?? payload?.toolCall?.name ?? "Write");
   const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
-  const target = input.file_path ?? input.TargetFile ?? input.Path ?? input.path;
+  const target = input.file_path ?? input.TargetFile ?? input.targetFile ?? input.AbsolutePath ?? input.Path ?? input.path;
   const targetRel = toTargetRel(target, root);
 
   if (!target) {
@@ -156,8 +164,9 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const verdict = decide(payload, root, opts);
 
   if (verdict.decision === "allow") {
+    let allowAnomaly = null;
     if (shouldAudit) {
-      if (verdict.targetRel) safeAnomaly(root, verdict.sessionId, { hook: "guard-docs", tool: verdict.tool, decision: "allow", targetRel: verdict.targetRel });
+      if (verdict.targetRel) allowAnomaly = safeAnomaly(root, verdict.sessionId, { hook: "guard-docs", tool: verdict.tool, decision: "allow", targetRel: verdict.targetRel });
       safeAudit({
         session: verdict.sessionId,
         shell: verdict.shell,
@@ -169,13 +178,16 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
         durationMs: performance.now() - t0,
       }, root);
     }
-    return { status: 0, output: {} };
+    return {
+      status: 0,
+      output: allowAnomaly?.warning ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: allowAnomaly.warning } } : {},
+    };
   }
 
   let reason = verdict.reason;
   if (verdict.reason === FAIL_CLOSED_REASON) {
     if (shouldAudit) safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-docs", tool: verdict.tool, decision: "deny", ruleId: verdict.ruleId, reason: FAIL_CLOSED_REASON, targetRel: verdict.targetRel, durationMs: performance.now() - t0 }, root);
-    return { status: 2, output: {}, ...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}), stderr: FAIL_CLOSED_REASON };
+    return { status: 2, output: denyOutput(FAIL_CLOSED_REASON), ...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}), stderr: FAIL_CLOSED_REASON };
   }
 
   if (shouldAudit) {
@@ -183,18 +195,12 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     if (anomaly?.warning) reason = `${reason}\n${anomaly.warning}`;
     safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-docs", tool: verdict.tool, decision: "deny", ruleId: verdict.ruleId, reason: verdict.rawReason, targetRel: verdict.targetRel, durationMs: performance.now() - t0 }, root);
   }
-  return { status: 2, output: {}, ...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}), stderr: reason };
+  return { status: 2, output: denyOutput(reason), ...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}), stderr: reason };
 }
 
 function failClosed() {
   safeAudit({ hook: "guard-docs", shell: "claude-code", tool: "Write", decision: "deny", reason: FAIL_CLOSED_REASON }, DEFAULT_ROOT);
-  process.stdout.write(JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: FAIL_CLOSED_REASON,
-    },
-  }));
+  process.stdout.write(JSON.stringify(denyOutput(FAIL_CLOSED_REASON)));
   process.stderr.write(FAIL_CLOSED_REASON);
   process.exitCode = 2;
 }
@@ -213,6 +219,7 @@ async function main() {
       return;
     }
     const res = evaluate(payload);
+    process.stdout.write(JSON.stringify(res.output ?? {}));
     if (res.status === 2) {
       process.stderr.write(res.stderr ?? "Blocked by guard-docs");
       process.exitCode = 2;

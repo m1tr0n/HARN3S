@@ -193,7 +193,7 @@ export function handle(hook, payload) {
     case "guard-read": {
       if (standAside) return allow;
       const candidates = extractReadCandidates(payload?.toolCall?.name, payload?.toolCall?.args);
-      const blocked = candidates.some(isSecretPath);
+      const blocked = candidates.some((c) => isSecretPath(c, auditRoot));
       const targetRel = candidates[0] || "";
       if (blocked) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
@@ -209,7 +209,7 @@ export function handle(hook, payload) {
     case "guard-write": {
       if (standAside) return allow;
       const inputObj = payload?.toolCall?.args ?? payload?.tool_input ?? {};
-      const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
+      const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.targetFile ?? inputObj.AbsolutePath ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
       const refusal = classifyWriteRefusal(target, root, { hasDecision: () => hasPendingDecision(root) });
       if (refusal) {
