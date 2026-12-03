@@ -112,7 +112,9 @@ export function extractBalancedSubshells(text) {
         if (s > 0) { j += s - 1; continue; }
         if (!iq.double) { if (str[j] === "(") depth++; else if (str[j] === ")") depth--; }
       }
-      if (depth === 0) { const inner = str.slice(i + 2, j - 1).trim(); if (inner) results.push(inner); }
+      // Top-level only: nested subshells are reached by walking `inner`, which keeps the cost
+      // linear in nesting depth and lets `visitCommand` enforce PARSE_LIMITS.maxDepth (audit F31).
+      if (depth === 0) { const inner = str.slice(i + 2, j - 1).trim(); if (inner) results.push(inner); i = j - 1; }
     }
   }
   return results;
@@ -432,21 +434,38 @@ function recordLocalEnv(tokens, { bin, args, argOffset }, unresolvedList, envMap
   else if (SHELL_BINS.has(bin) || bin === "eval" || bin === "env") for (let i = 0; i < argOffset - 1; i++) setVar(tokens[i], i);
 }
 
-export function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline = null, onPart = null, onHeredoc = null } = {}) {
-  const visiting = new Set();
-  let count = 0, stopped = null;
+/**
+ * Inspection limits for `visitCommand`. When a limit would leave part of the command unread,
+ * `onLimit(kind)` decides the outcome: a guard must refuse rather than allow on a partial read
+ * (audit F30: 200 × `true &&` hid any command; F31: deep `$( )` nesting outran the hook timeout).
+ */
+export const PARSE_LIMITS = Object.freeze({ maxParts: 150, maxDepth: 32, maxChars: 65536, maxMs: 2000 });
+
+export function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline = null, onPart = null, onHeredoc = null, onLimit = null } = {}) {
+  const visiting = new Set(), t0 = Date.now();
+  let count = 0, depth = 0, stopped = null, exhausted = null;
+  const exhaust = (kind) => {
+    if (exhausted === null) { exhausted = kind; if (stopped === null && onLimit) stopped = onLimit(kind) ?? null; }
+    return true;
+  };
+  const over = () => exhausted !== null ||
+    (count >= PARSE_LIMITS.maxParts && exhaust("parts")) ||
+    (Date.now() - t0 > PARSE_LIMITS.maxMs && exhaust("time"));
+  if (String(command ?? "").length > PARSE_LIMITS.maxChars) { exhaust("length"); return stopped; }
   function walkUnit(unit) {
-    if (!unit || stopped !== null || visiting.has(unit) || count >= 150) return;
+    if (!unit || stopped !== null || visiting.has(unit) || over()) return;
+    if (depth >= PARSE_LIMITS.maxDepth) { exhaust("depth"); return; }
     visiting.add(unit);
+    depth++;
     try {
       const heredocs = onHeredoc ? [] : null;
       const clean = unit.includes("<<") ? stripHeredocs(unit, heredocs) : unit;
       for (const pipeline of splitTopLevel(clean, "list")) {
-        if (stopped !== null || count >= 150) return;
+        if (stopped !== null || over()) return;
         const stages = splitTopLevel(pipeline, "pipe");
         if (onPipeline && stages.length >= 2) { const hit = onPipeline(stages); if (hit) { stopped = hit; return; } }
         for (const part of stages) {
-          if (stopped !== null || count >= 150) return;
+          if (stopped !== null || over()) return;
           const compound = extractCompoundBody(part);
           if (compound) { walkUnit(compound.inner); if (stopped === null && compound.rest) walkUnit(`: ${compound.rest}`); continue; }
           for (const inner of extractBalancedSubshells(part)) walkUnit(inner);
@@ -473,7 +492,7 @@ export function visitCommand(command, { envMap = null, envUnresolved = null, onP
           if (hit) { stopped = hit; return; }
         }
       }
-    } finally { visiting.delete(unit); }
+    } finally { visiting.delete(unit); depth--; }
   }
   walkUnit(command);
   return stopped;

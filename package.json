@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/universal-harness.test.mjs",
+    "test": "node --test tests/universal-harness.test.mjs tests/audit-fixes.test.mjs",
     "rules:check": "node scripts/rules-check.mjs",
     "floor:check": "node scripts/floor-guard.mjs",
     "session:check": "node scripts/session-compact.mjs --check",

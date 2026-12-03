@@ -74,3 +74,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Raising `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` (hides the bug); dropping the Floor Guard block entirely (loses the anti-erosion gate); blocking forever on a repeated failure (the same loop, only for failures).
 - **Verified by:** `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `node scripts/ab-benchmark.mjs --redteam`, `npm test` (new clean/warn/block/stop_hook_active cases in `tests/universal-harness.test.mjs`).
 - **Status:** active.
+
+## 2026-12-03 — Audit fix 1 (F30, F31): refuse commands the shell guard cannot inspect completely
+
+- **Decision:** `visitCommand` (`harness/global/shell-parser.mjs`) gets explicit limits, `PARSE_LIMITS = { maxParts: 150, maxDepth: 32, maxChars: 65536, maxMs: 2000 }`, and an `onLimit` callback that fires when a limit would leave part of the command unread. `classifyCommandRefusal` (`harness/global/core.mjs`) answers it with the new refusal `COMMAND_TOO_COMPLEX` (deny), and `sandboxRequirementFor` with a sandbox wrap, so an over-limit command is never allowed on the strength of a partial read. Owner approved the whole audit fix series in this conversation (2026-12-03: "Даю согласие на запись в защищённых файлах").
+- **Why:** Audit `docs/AUDIT-2026-12-03.md` F30: the walk stopped silently after 150 parts and returned "no refusal", so 200 × `true &&` before any command (`git reset --hard`, `cat .env`, `rm -rf ~`) was allowed. F31: nesting depth was unbounded, 2 000 nested `$( )` took 18.4 s, past the 15 s hook timeout, after which the host runs the command.
+- **Rejected alternatives:** Raising the part limit (moves the threshold, keeps the bypass); dropping the limit (unbounded time, F31); relying on the host's own `permissions.deny` (eight rules, does not cover the harness catalog).
+- **Verified by:** `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `node scripts/ab-benchmark.mjs --redteam`, `npm test` (new cases in `tests/audit-fixes.test.mjs`), `node benchmarks/audit-2026-12-03/limits.mjs`.
+- **Status:** active.

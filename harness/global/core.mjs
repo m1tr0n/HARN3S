@@ -17,7 +17,7 @@ import {
   PIPE_CODEC_BINS, PIPE_INTERPRETER_BINS, rawWinTokens, READER_MUTATOR_BINS,
   SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS,
   splitShellPipeline, stripHeredocs, tokenizeShellArgs, TRUSTED_REPO_SCRIPTS,
-  unwrapCommandTokens, visitCommand,
+  unwrapCommandTokens, visitCommand, PARSE_LIMITS,
 } from "./shell-parser.mjs";
 
 export { extractBalancedSubshells, segments, splitShellPipeline, stripHeredocs, tokenizeShellArgs };
@@ -62,6 +62,7 @@ export const REFUSAL_RULES = Object.freeze({
   WRITE_GIT_INTERNAL: "WRITE_GIT_INTERNAL",
   WRITE_SECRET_FILE: "WRITE_SECRET_FILE",
   WRITE_PROTECTED_NO_DECISION: "WRITE_PROTECTED_NO_DECISION",
+  COMMAND_TOO_COMPLEX: "COMMAND_TOO_COMPLEX",
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -680,6 +681,12 @@ function checkInlineCodeRefusal(code, protectedList, root) {
   return null;
 }
 
+const tooComplexReason = (kind) => {
+  const { maxParts, maxDepth, maxChars, maxMs } = PARSE_LIMITS;
+  const what = { parts: `more than ${maxParts} commands`, depth: `nesting deeper than ${maxDepth} levels`, length: `more than ${maxChars} characters`, time: `analysis longer than ${maxMs} ms` }[kind] || "an inspection limit";
+  return `the command is too complex for the harness to inspect completely (${what}), so it is refused rather than allowed on a partial read; split it into smaller commands`;
+};
+
 /**
  * Unified command security analyzer. Returns `{ ruleId, reason }` or null.
  * @param {string} command
@@ -690,6 +697,7 @@ export function classifyCommandRefusal(command, options = {}) {
   const envMap = new Map(), envUnresolved = new Map();
   return visitCommand(command, {
     envMap, envUnresolved,
+    onLimit: (kind) => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason(kind) }),
     onPipeline: (stages) => {
       let sawCodec = false;
       for (const stage of stages) {
@@ -902,6 +910,7 @@ export function sandboxRequirementFor(command, options = {}) {
 
   return visitCommand(trimmed, {
     envMap, envUnresolved,
+    onLimit: (kind) => wrap(`a command the harness cannot inspect completely (${kind} limit) requires OS sandbox confinement`, 0),
     onPipeline: (stages) => {
       let sawNet = false;
       for (const stage of stages) {
