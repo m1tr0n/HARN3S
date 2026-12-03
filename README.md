@@ -1,6 +1,18 @@
 # H-RN3S — Universal OO-Harness (v5.4)
 
-Zero-dependency, cross-shell, cross-platform AI coding harness (`Claude Code`, `Antigravity 2.0`, `OpenAI Codex CLI`, `ZCode`, `Cursor`) with fail-closed execution guards, Windows/POSIX shell & NTFS hardening, Floor Guard anti-reward-hacking sensors, Pattern 8 RLM Slicer, Pattern 19 Dead-End Compaction, Pattern 27 Hook Latency Degradation checks, and 5-Tier Quota-Aware Model Routing.
+Zero-dependency, cross-shell AI coding harness with fail-closed pre-tool guards, Windows/POSIX shell & NTFS hardening, Floor Guard anti-reward-hacking sensors, Pattern 8 RLM Slicer, Pattern 19 Dead-End Compaction, Pattern 27 Hook Latency Degradation checks, and 5-Tier Quota-Aware Model Routing.
+
+**What protects you on which agent** (audit `docs/AUDIT-2026-12-03.md`):
+
+| Agent | Instructions | Pre-tool guards (block on failure) | Pre-commit + CI |
+| :--- | :--- | :--- | :--- |
+| Claude Code ≥ 2.1.314 | `CLAUDE.md` → `AGENTS.md` | yes: shell (with Linux/macOS sandbox), write, read | yes |
+| Antigravity 2.0 | `GEMINI.md`, `AGENTS.md` | yes, via `agy-adapter.mjs` (sandbox = refusal with a rerun recipe); not tested on a live host | yes |
+| ZCode | `AGENTS.md` | `zcode.json`, Claude Code schema; not tested on a live host | yes |
+| Cursor, OpenAI Codex CLI | `.cursor/rules/harness.mdc`, `AGENTS.md` | not configured yet (both hosts support hooks) | yes |
+| Aider, OpenCode, Cline, OpenHands | `AGENTS.md` if the agent reads it | none | yes (Aider: only with `--git-commit-verify`) |
+
+Hooks run with the agent's own user rights. Against a hostile or uncensored model they are an early-warning layer, not a boundary: run such agents in a container or VM without secrets, with read-only harness files, an egress allowlist and server-side branch protection.
 
 ## 🤖 For AI Agents: 1-Command Project Adoption & Tailoring
 

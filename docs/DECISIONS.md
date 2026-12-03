@@ -106,3 +106,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Making harness files writable by nobody (blocks owner-approved fixes such as this series); signing DECISIONS entries with an owner key (the key would sit on the same machine as the agent).
 - **Verified by:** new F21/F22 cases in `tests/audit-fixes.test.mjs`, `node benchmarks/audit-2026-12-03/redteam.mjs --all` (diff), `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `node scripts/ab-benchmark.mjs --redteam`, `npm test`.
 - **Status:** active.
+
+## 2026-12-03 — Audit fix F02: records v5.0–v5.2 describe files and functions that no longer exist
+
+- **Decision:** The DECISIONS entries for v5.0, v5.1 and v5.2 and the CHANGELOG 0.5.x entries are superseded where they name artefacts that the v5.4 sterile export removed: `tests/harness-v3.test.mjs`, `tests/redteam.test.mjs`, `tests/windows-parity.test.mjs`, `tests/fuzzer.test.mjs`, `.github/workflows/harness-ci.yml`, `benchmarks/tasks.json`, `benchmarks/heldout-tests/*`, `benchmarks/shell-probes.json`, the npm scripts `skills:eval` and `test:fast`, `scripts/rules-check.ts`, `agents/goldfish-critic.md`, 32 functions and constants (for example `rollbackLocalize`, `classifyWithNoiseFloor`, `HELDOUT_BLIND`, `computeHarnessSensitivity`) and 14 CLI flags (`--noise-floor`, `--trials`, `--fault-inject`, …), as listed in `docs/AUDIT-2026-12-03.md` (stage 1). The entries stay unchanged (the journal is append-only); this entry is the correction. The authoritative state is the code plus `tests/universal-harness.test.mjs` and `tests/audit-fixes.test.mjs`; CI runs on `ubuntu-latest` only. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Audit F02: an agent or a person reading DECISIONS would rely on mechanisms (held-out tests, Windows/macOS CI, fuzzers) that do not exist.
+- **Rejected alternatives:** Editing or deleting the old entries (breaks the append-only journal); restoring the removed files (their content is not in the repository).
+- **Verified by:** `node benchmarks/audit-2026-12-03/claims.mjs`; `docs/CHANGELOG.md` "Unreleased / Documentation (F02)".
+- **Status:** active.

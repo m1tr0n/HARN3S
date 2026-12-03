@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased] - audit fixes (`docs/AUDIT-2026-12-03.md`)
+### Security
+- F30/F31: guard-bash refuses a command it cannot inspect completely (`COMMAND_TOO_COMPLEX`: more than 150 parts, nesting deeper than 32, longer than 64 KiB, analysis over 2 s). Before, 200 × `true &&` hid any command. Deep `$( )` nesting is checked in milliseconds instead of seconds.
+- F09: pre-tool guards fail closed on every host config: `|| exit 2` after each guard command and `"onFailure": "block"` on Claude Code. A missing `node`, a missing guard file or a module that fails to load now blocks the call. `session-start` probes the guards and warns.
+- F20: repository scripts are trusted by real path (with `cd`, payload `cwd` and symlinks taken into account), not by name; `PATH=` and `--source` go to the sandbox.
+- F22 (partial): `.github/CODEOWNERS` puts every protected path under owner review.
+### Documentation (F02)
+- Removed from the docs what the repository does not contain since the v5.4 sterile export: `tests/harness-v3.test.mjs`, `tests/redteam.test.mjs`, `tests/windows-parity.test.mjs`, `tests/fuzzer.test.mjs`, `.github/workflows/harness-ci.yml` (CI runs on Ubuntu only, `ci.yml`), `benchmarks/tasks.json`, `benchmarks/heldout-tests/*`, `benchmarks/shell-probes.json`, the npm scripts `skills:eval` and `test:fast`, `scripts/rules-check.ts` (now `rules-check.mjs`), `agents/goldfish-critic.md` (now `.agents/agents/argon-critic.md`), and the functions and CLI flags listed in the audit. Entries 0.5.x below and DECISIONS v5.0–v5.2 describe that earlier system; see the DECISIONS entry "Audit fix F02".
+- README states per agent which layers actually work (F12).
+
 ## [5.4.2] - 2026-12-03
 ### Fixed
 - `.claude/hooks/stop-checks.mjs` no longer returns `additionalContext: "Session clean."` on every stop, which Claude Code fed back to the model and made each turn loop until its 9-block cap. Clean → `{}`; warnings → `systemMessage`; a Floor Guard failure blocks, but not again for the same failure while `stop_hook_active`. `agy-adapter.mjs` reads `systemMessage`.
