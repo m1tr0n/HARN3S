@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.4.1] - 2026-12-03
+### Security
+- Claude Code shell guards now cover `Monitor` and `PowerShell`, not only `Bash` (`.claude/settings.json`, `harness/templates/claude-settings.json`, `scripts/install-global-harness.mjs`, `harness/global/claude-global.mjs`). A `PowerShell` command that needs the sandbox is refused (`SANDBOX_SHELL_UNSUPPORTED`) instead of being rewritten into a POSIX `bash -c` wrapper. The global layer now stands aside only when the project's matcher covers the tool being called (`matcherCovers`).
+### Changed
+- Subagent contracts (`.agents/agents/*.md` + templates): Halo Effect row in the `argon-critic` anti-rationalization table, delegation hints in `description`, and an `Obstacles:` field in every report.
+
 ## [5.4.0] - 2026-12-01
 ### Added
 - Agent-Native 1-prompt cross-PC adoption via ADOPT.md and scripts/adopt.mjs with stack/plan auto-detection, non-destructive backups, pre-commit chaining, and symlink/junction escape protection.

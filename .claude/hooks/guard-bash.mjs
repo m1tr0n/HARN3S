@@ -67,6 +67,22 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   }
 
   const req = sandboxRequirementFor(command, { root, protectedPaths });
+  // The sandbox rewrite is POSIX `bash -c '…'`: valid for Bash and Monitor, not for the
+  // PowerShell tool, so a PowerShell command that needs the sandbox is refused fail-closed.
+  if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && /^PowerShell$/i.test(tool)) {
+    const rawReason = `this command must run in the harness sandbox (${req.reason}), whose wrapper is a POSIX shell the PowerShell tool cannot run; run it through the Bash tool instead, where it is sandboxed automatically`;
+    return {
+      decision: "deny",
+      status: 0,
+      ruleId: "SANDBOX_SHELL_UNSUPPORTED",
+      reason: reasonFor(rawReason),
+      rawReason,
+      command,
+      sessionId,
+      shell,
+      tool,
+    };
+  }
   if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
     return {
       decision: "sandbox",

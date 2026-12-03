@@ -8,7 +8,7 @@
 // Claude Code runs user and project hooks together and every refusal and note
 // would otherwise come twice.
 //
-//   guard-command  PreToolUse Bash                  — the same refusals as the Antigravity entry point
+//   guard-command  PreToolUse Bash|Monitor|PowerShell — the same refusals as the Antigravity entry point
 //   guard-read     PreToolUse Read|Grep|Glob        — refuses secret files
 //   guard-write    PreToolUse Write|Edit|MultiEdit  — refuses out-of-workspace, .git/hooks, secret & unapproved protected writes
 //   start          SessionStart                     — handoff note (shared pointer with Antigravity) + branch
@@ -44,7 +44,7 @@ const denyRaw = (reason) => ({
 const deny = (why) => denyRaw(reasonFor(why));
 const PRE_TOOL = new Set(["guard-command", "guard-read", "guard-write"]);
 const CLAUDE_GUARD_MATCHERS = {
-  "guard-command": { re: /\bBash\b/i, hint: "guard-bash" },
+  "guard-command": { re: /\b(?:Bash|Monitor|PowerShell)\b/i, hint: "guard-bash" },
   "guard-read": { re: /\b(?:Read|Grep|Glob)\b/i, hint: "guard-read" },
   "guard-write": { re: /\b(?:Write|Edit|MultiEdit)\b/i, hint: "guard-docs" },
 };
@@ -68,8 +68,29 @@ function safeAnomaly(ws, sessionId, event) {
   }
 }
 
-/** True when the project's own Claude Code settings wire matching guard hooks; the global layer then stands aside. */
-export function projectHarness(ws, hook = null) {
+/** The sandbox rewrite is POSIX `bash -c '…'`; PowerShell cannot run it, so such a command is refused instead. */
+export const SANDBOX_SHELL_UNSUPPORTED = "SANDBOX_SHELL_UNSUPPORTED";
+export const sandboxShellUnsupported = (toolName) => /^PowerShell$/i.test(String(toolName ?? ""));
+export const sandboxShellReason = (why) =>
+  `this command must run in the harness sandbox (${why}), whose wrapper is a POSIX shell the PowerShell tool cannot run; run it through the Bash tool instead, where it is sandboxed automatically`;
+
+/** Claude Code matcher semantics: empty or `*` matches every tool, otherwise a case-sensitive full-match regex. */
+export function matcherCovers(matcher, toolName) {
+  const m = String(matcher ?? "").trim();
+  if (!m || m === "*") return true;
+  try {
+    return new RegExp(`^(?:${m})$`).test(String(toolName));
+  } catch {
+    return m.split("|").includes(String(toolName));
+  }
+}
+
+/**
+ * True when the project's own Claude Code settings wire matching guard hooks; the global layer then stands aside.
+ * With `toolName`, the project's guard must also cover that tool: a project still matching only `Bash` does not
+ * guard `Monitor` or `PowerShell`, so the global guard keeps them.
+ */
+export function projectHarness(ws, hook = null, toolName = null) {
   if (!ws) return false;
   for (const f of ["settings.json", "settings.local.json"]) {
     let s;
@@ -88,7 +109,8 @@ export function projectHarness(ws, hook = null) {
           Array.isArray(g?.hooks) &&
           g.hooks.some((h) => h?.command) &&
           (spec.re.test(String(g?.matcher ?? "")) ||
-            g.hooks.some((h) => String(h.command).includes(spec.hint) || String(h.command).includes(guardKey)))
+            g.hooks.some((h) => String(h.command).includes(spec.hint) || String(h.command).includes(guardKey))) &&
+          (toolName == null || matcherCovers(g?.matcher, toolName))
       );
     };
     if (hook === "guard-command" || hook === "guard-read" || hook === "guard-write") {
@@ -147,7 +169,7 @@ export function handle(hook, input) {
     return denyRaw(FAIL_CLOSED_REASON);
   }
   const ws = workspaceOf(input);
-  if (projectHarness(ws, hook)) return {};
+  if (projectHarness(ws, hook, PRE_TOOL.has(hook) ? input?.tool_name ?? null : null)) return {};
   const auditRoot = ws || process.cwd();
   const sessionId = input?.session_id ?? "default";
   const toolName = String(input?.tool_name ?? hook);
@@ -172,6 +194,13 @@ export function handle(hook, input) {
             ? globalSbx.replace(/\\/g, "/")
             : null;
       const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
+      if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxShellUnsupported(toolName)) {
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: SANDBOX_SHELL_UNSUPPORTED, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
+        const res = deny(sandboxShellReason(req.reason));
+        if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
+        return res;
+      }
       if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);

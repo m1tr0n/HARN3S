@@ -1,12 +1,13 @@
 # Session State
 
-Updated: 2026-12-01
+Updated: 2026-12-03
 
 ## ✅ Done
-- Initialized Universal OO-Harness v5.4 governance, security hooks, Floor Guard, RLM slicer, and verification suite.
+- v5.4.1: Claude Code shell guards cover `Monitor` and `PowerShell` (DECISIONS 2026-12-03); PowerShell + sandbox-required → fail-closed `SANDBOX_SHELL_UNSUPPORTED`; global layer stands aside only if project matcher covers the tool.
+- Subagent contracts: Halo Effect row (argon-critic), delegation hints, `Obstacles:` report field.
 
 ## 🔄 In progress
-- Tailor `AGENTS.md`, `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, `scripts/project-rules.mjs`, and `.agents/agents/` to the project specification (if not yet customized).
+- None. Remaining Habr #1102544 items are listed in `docs/BACKLOG.md` (protected files, awaiting owner approval).
 
 ## ⏸ Blocker
 - None.
@@ -15,10 +16,11 @@ Updated: 2026-12-01
 - None.
 
 ## Assumptions
-- Deterministic rule checks (`node scripts/rules-check.mjs`) and Floor Guard (`node scripts/floor-guard.mjs`) run cleanly with Node.js 22+/24+ without external npm dependencies.
+- The Claude Code `PowerShell` tool passes its script in `tool_input.command` like `Bash`/`Monitor` (Monitor verified from its tool schema; PowerShell not testable on this Linux host).
+- Research doc described "v5.6.0"; the repo is v5.4.x, so `rlm-slice --ask` items do not apply.
 
 ## 🚫 Dead ends (ruled out)
-- None.
+- Editing protected files from Bash (`node -e` write) is refused by guard-bash; use the file editor after the DECISIONS entry.
 
 ## Next command for the owner
-`node scripts/rules-check.mjs && node scripts/ab-benchmark.mjs --redteam`
+`npm run verify`

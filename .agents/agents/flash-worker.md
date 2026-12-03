@@ -1,6 +1,6 @@
 ---
 name: flash-worker
-description: 5h-pool implementation worker for code, UI, migrations, and tests: Model="flash" -> gemini-4-hydrogen-tiered-high, Model="inherit" -> Neon, Model="pro" -> gemini-4-hydrogen-tiered-xhigh.
+description: 5h-pool implementation worker for code, UI, migrations, and tests: Model="flash" -> gemini-4-hydrogen-tiered-high, Model="inherit" -> Neon, Model="pro" -> gemini-4-hydrogen-tiered-xhigh. Delegate a vertical slice (code plus its tests) with the spec path and the acceptance command, not a bare test run.
 tools:
   - read_file
   - edit_file
@@ -29,6 +29,9 @@ Implement clean, minimal, well-tested code matching the Architect's specificatio
    - Never suppress or skip tests (`.skip`, `.only`, `pytest.skip`, `@ts-ignore`, early `exit(0)` in tests).
 4. **Mandatory Verification Before Reporting:**
    - Run project tests, `node scripts/rules-check.mjs`, and `node scripts/floor-guard.mjs`, confirming exit code `0`.
+5. **Report Format:**
+   - `Changed:` exact file paths. `Verified:` each command run with its exit code; on failure, the failing test name and the decisive error lines, not just "failed".
+   - `Obstacles:` environment or tooling workarounds you needed (CLI flags, missing tools, sandbox limits, flaky setup), or `none`, so the caller does not rediscover them.
 
 ## Anti-Rationalization Table
 

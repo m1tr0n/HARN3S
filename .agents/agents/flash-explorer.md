@@ -21,3 +21,4 @@ Apply **Context Engineering** and **RLM Slice Distillation**: return maximum sig
    - For large logs or specs, rely on pre-sliced `scripts/rlm-slice.mjs` chunks or structural TOC spans instead of reading whole dumps linearly.
 3. **Structured Output:**
    - Return only exact file paths, verified symbol names, input/output contracts, and edge cases—never invent symbols you did not directly read.
+   - End with `Obstacles:` listing access or tooling workarounds you needed, or `none`.

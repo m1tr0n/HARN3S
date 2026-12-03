@@ -61,7 +61,8 @@ export function claudeHooks(home = HOME) {
   return {
     SessionStart: [{ hooks: [{ type: "command", command: cmd("start"), timeout: 20 }] }],
     PreToolUse: [
-      { matcher: "Bash", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
+      // Monitor (background scripts) and PowerShell (native Windows) also run shell commands.
+      { matcher: "Bash|Monitor|PowerShell", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
       { matcher: "Read|Grep|Glob", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },
       { matcher: "Write|Edit|MultiEdit", hooks: [{ type: "command", command: cmd("guard-write"), timeout: 10 }] },
     ],

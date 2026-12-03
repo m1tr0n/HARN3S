@@ -10,6 +10,7 @@ import { decide as decideRead } from "../.claude/hooks/guard-read.mjs";
 import { evaluate as evaluateHandoff, writeStageCheckpoint } from "../.claude/hooks/handoff.mjs";
 import { handle as handleAgyAdapter } from "../.claude/hooks/agy-adapter.mjs";
 import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteRefusal } from "../harness/global/core.mjs";
+import { handle as handleClaudeGlobal, matcherCovers, projectHarness } from "../harness/global/claude-global.mjs";
 import { runRedTeamBenchmark } from "../scripts/ab-benchmark.mjs";
 import { adoptProject } from "../scripts/adopt.mjs";
 import { scanBoyScoutHygiene, scanDiff } from "../scripts/floor-guard.mjs";
@@ -31,6 +32,66 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     assert.equal(decideRead({ tool_name: "Read", tool_input: { file_path: ".env" } }, ROOT).decision, "deny");
     const agyRes = handleAgyAdapter("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "git reset --hard" } } }));
     assert.equal(agyRes.decision, "deny");
+  });
+
+  it("guards every Claude Code shell tool (Bash, Monitor, PowerShell), not only Bash", () => {
+    const SHELL_TOOLS = ["Bash", "Monitor", "PowerShell"];
+    for (const rel of [".claude/settings.json", "harness/templates/claude-settings.json"]) {
+      const hooks = JSON.parse(readFileSync(path.join(ROOT, rel), "utf8")).hooks;
+      for (const [event, script] of [["PreToolUse", "guard-bash.mjs"], ["PostToolUse", "after-bash.mjs"]]) {
+        const groups = hooks[event].filter((g) => g.hooks.some((h) => h.command.includes(script)));
+        assert.equal(groups.length, 1, `${rel} ${event} wires ${script} once`);
+        for (const tool of SHELL_TOOLS) assert.ok(matcherCovers(groups[0].matcher, tool), `${rel} ${event} covers ${tool}`);
+        assert.equal(matcherCovers(groups[0].matcher, "Read"), false);
+      }
+    }
+    const installer = readFileSync(path.join(ROOT, "scripts", "install-global-harness.mjs"), "utf8");
+    const globalMatcher = installer.match(/matcher: "([^"]+)", hooks: \[\{ type: "command", command: cmd\("guard-command"\)/)?.[1];
+    for (const tool of SHELL_TOOLS) assert.ok(matcherCovers(globalMatcher, tool), `global guard-command covers ${tool}`);
+
+    // Monitor runs in the same POSIX shell as Bash: same refusals, same sandbox rewrite.
+    assert.equal(decideBash({ tool_name: "Monitor", tool_input: { command: "tail -f log; git reset --hard" } }, ROOT).ruleId, REFUSAL_RULES.GIT_RESET_HARD);
+    assert.equal(decideBash({ tool_name: "Monitor", tool_input: { command: "node /tmp/untrusted.mjs" } }, ROOT).decision, "sandbox");
+    assert.equal(decideBash({ tool_name: "Monitor", tool_input: {} }, ROOT).decision, "allow");
+    // PowerShell cannot run the POSIX sandbox wrapper: refused fail-closed instead of rewritten.
+    const ps = decideBash({ tool_name: "PowerShell", tool_input: { command: "node /tmp/untrusted.mjs" } }, ROOT);
+    assert.equal(ps.decision, "deny");
+    assert.equal(ps.ruleId, "SANDBOX_SHELL_UNSUPPORTED");
+    assert.equal(ps.wrappedCommand, undefined);
+    assert.equal(decideBash({ tool_name: "PowerShell", tool_input: { command: "Get-Content .env" } }, ROOT).decision, "deny");
+    assert.equal(decideBash({ tool_name: "PowerShell", tool_input: { command: "git status" } }, ROOT).decision, "allow");
+
+    // Global layer: a project still guarding only `Bash` must not make it stand aside for Monitor/PowerShell.
+    const ws = mkdtempSync(path.join(os.tmpdir(), "hrn3s-shell-tools-"));
+    const home = mkdtempSync(path.join(os.tmpdir(), "hrn3s-shell-home-"));
+    const prevHome = process.env.AGENT_HARNESS_HOME;
+    process.env.AGENT_HARNESS_HOME = home;
+    try {
+      mkdirSync(path.join(ws, ".claude"), { recursive: true });
+      mkdirSync(path.join(ws, "scripts"), { recursive: true });
+      writeFileSync(path.join(ws, "scripts", "sandbox-run.mjs"), "", "utf8");
+      const settings = (matcher) =>
+        writeFileSync(path.join(ws, ".claude", "settings.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command: "node .claude/hooks/guard-bash.mjs" }] }] } }), "utf8");
+      settings("Bash");
+      assert.equal(projectHarness(ws, "guard-command", "Bash"), true);
+      assert.equal(projectHarness(ws, "guard-command", "Monitor"), false);
+      assert.equal(projectHarness(ws, "guard-command"), true, "no tool name keeps the old answer");
+      const viaMonitor = handleClaudeGlobal("guard-command", { cwd: ws, session_id: "t", tool_name: "Monitor", tool_input: { command: "git reset --hard" } });
+      assert.equal(viaMonitor.hookSpecificOutput?.permissionDecision, "deny");
+      settings("Bash|Monitor|PowerShell");
+      assert.equal(projectHarness(ws, "guard-command", "PowerShell"), true);
+      rmSync(path.join(ws, ".claude", "settings.json"));
+      const viaPs = handleClaudeGlobal("guard-command", { cwd: ws, session_id: "t", tool_name: "PowerShell", tool_input: { command: "node /tmp/untrusted.mjs" } });
+      assert.equal(viaPs.hookSpecificOutput?.permissionDecision, "deny");
+      assert.equal(viaPs.hookSpecificOutput?.updatedInput, undefined);
+      const viaBash = handleClaudeGlobal("guard-command", { cwd: ws, session_id: "t", tool_name: "Bash", tool_input: { command: "node /tmp/untrusted.mjs" } });
+      assert.match(viaBash.hookSpecificOutput?.updatedInput?.command ?? "", /sandbox-run\.mjs/);
+    } finally {
+      if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
+      else process.env.AGENT_HARNESS_HOME = prevHome;
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("enforces Floor Guard, rules-check.mjs (18/18), and Red-Team + Latency Degradation benchmark", async () => {
