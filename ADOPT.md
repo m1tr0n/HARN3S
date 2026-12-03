@@ -2,6 +2,8 @@
 
 Use this two-phase protocol when onboarding `H-RN3S` (Universal OO-Harness v5.4) into any new or existing repository (`Python`, `Node.js`, `Go`, `Rust`, `Flutter`, or generic) across **Antigravity 2.0**, **Claude Code**, **OpenAI Codex CLI**, **ZCode**, and **Cursor**.
 
+**Requirements:** Node.js 24+ on `PATH` for the agent host; Claude Code v2.1.314 or later (the guards use the `Monitor` matcher and `"onFailure": "block"`). Pre-tool guards fail closed: if `node` or a guard cannot start, the tool call is blocked, not allowed.
+
 ---
 
 ## Step 1: Mechanical Install on New or Existing PC (1 Command)

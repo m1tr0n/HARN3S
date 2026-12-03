@@ -18,6 +18,7 @@ import { scanBoyScoutHygiene, scanDiff } from "../scripts/floor-guard.mjs";
 import { computeLatencyStats } from "../scripts/harness-metrics.mjs";
 import { inspectRlmToc, partitionRlmChunks, searchRlmContext, sliceRlmLines } from "../scripts/rlm-slice.mjs";
 import { runAllChecks } from "../scripts/rules-check.mjs";
+import { claudeHooks } from "../scripts/install-global-harness.mjs";
 import { compactSession } from "../scripts/session-compact.mjs";
 
 const ROOT = process.cwd();
@@ -46,8 +47,7 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
         assert.equal(matcherCovers(groups[0].matcher, "Read"), false);
       }
     }
-    const installer = readFileSync(path.join(ROOT, "scripts", "install-global-harness.mjs"), "utf8");
-    const globalMatcher = installer.match(/matcher: "([^"]+)", hooks: \[\{ type: "command", command: cmd\("guard-command"\)/)?.[1];
+    const globalMatcher = claudeHooks("/home/x/.agent-harness").PreToolUse.find((g) => g.hooks.some((h) => / guard-command\b/.test(h.command)))?.matcher;
     for (const tool of SHELL_TOOLS) assert.ok(matcherCovers(globalMatcher, tool), `global guard-command covers ${tool}`);
 
     // Monitor runs in the same POSIX shell as Bash: same refusals, same sandbox rewrite.

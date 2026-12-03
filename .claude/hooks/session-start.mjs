@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SessionStart hook. Records baseline untracked files using atomic JSON persistence
 // and exports `evaluate(payload, root)` for zero-spawn in-process dispatch.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -36,6 +36,27 @@ export async function checkFastApiHealth(timeoutMs = 800) {
   } catch {
     return false;
   }
+}
+
+// Each guard must refuse a payload that is always refused (audit F09: a guard that cannot
+// load used to fail open silently). Returns the names of guards that did not refuse.
+const GUARD_PROBES = [
+  ["guard-bash", { tool_name: "Bash", tool_input: { command: "git reset --hard" } }],
+  ["guard-read", { tool_name: "Read", tool_input: { file_path: ".env" } }],
+  ["guard-docs", { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }],
+];
+export function probeGuards(root = DEFAULT_ROOT) {
+  const broken = [];
+  for (const [hook, payload] of GUARD_PROBES) {
+    const res = spawnSync(process.execPath, [path.join(root, ".claude", "hooks", `${hook}.mjs`)], {
+      cwd: root, input: JSON.stringify({ ...payload, session_id: "harness-self-check" }), encoding: "utf8", timeout: 10_000,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+    });
+    let refused = res.status === 2;
+    try { refused ||= res.status === 0 && JSON.parse(res.stdout || "{}")?.hookSpecificOutput?.permissionDecision === "deny"; } catch {}
+    if (!refused) broken.push(hook);
+  }
+  return broken;
 }
 
 export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
@@ -77,13 +98,18 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     }, root);
   }
 
+  const broken = Array.isArray(opts?.brokenGuards) ? opts.brokenGuards : [];
+  const guardWarning = broken.length
+    ? `HARNESS GUARD SELF-CHECK FAILED: ${broken.join(", ")} did not refuse a known-bad call. These guards fail closed, so the tools they cover will be blocked until the cause is fixed (run \`node .claude/hooks/${broken[0]}.mjs < /dev/null\` to see the error). Tell the owner.`
+    : "";
   return {
     status: 0,
     output: {
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.`,
+        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.${guardWarning ? `\n${guardWarning}` : ""}`,
       },
+      ...(guardWarning ? { systemMessage: guardWarning } : {}),
     },
   };
 }
@@ -95,7 +121,9 @@ async function main() {
   try { payload = raw.trim() ? JSON.parse(raw) : {}; } catch { payload = {}; }
   const hasBackend = existsSync(path.join(DEFAULT_ROOT, "backend", "app", "main.py"));
   const apiHealth = hasBackend ? await checkFastApiHealth() : undefined;
-  const { output } = evaluate(payload, DEFAULT_ROOT, { ...(apiHealth !== undefined ? { apiHealth } : {}) });
+  let brokenGuards = [];
+  try { brokenGuards = probeGuards(DEFAULT_ROOT); } catch { brokenGuards = ["guard self-check"]; }
+  const { output } = evaluate(payload, DEFAULT_ROOT, { brokenGuards, ...(apiHealth !== undefined ? { apiHealth } : {}) });
   process.stdout.write(JSON.stringify(output));
 }
 

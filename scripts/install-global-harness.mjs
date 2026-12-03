@@ -58,13 +58,16 @@ const MARK = path.join(HOME, "claude-global.mjs").replace(/\\/g, "/");
 /** Claude Code user-settings hooks, by event. Our entries are recognised by MARK in the command. */
 export function claudeHooks(home = HOME) {
   const cmd = (hook) => `node "${path.join(home, "claude-global.mjs").replace(/\\/g, "/")}" ${hook}`;
+  // Guards fail closed: `|| exit 2` blocks when node or the guard cannot start or crashes,
+  // `onFailure: "block"` (Claude Code >= 2.1.295) also on timeout and invalid output (audit F09).
+  const guard = (hook) => ({ type: "command", command: `${cmd(hook)} || exit 2`, onFailure: "block", timeout: 10 });
   return {
     SessionStart: [{ hooks: [{ type: "command", command: cmd("start"), timeout: 20 }] }],
     PreToolUse: [
       // Monitor (background scripts) and PowerShell (native Windows) also run shell commands.
-      { matcher: "Bash|Monitor|PowerShell", hooks: [{ type: "command", command: cmd("guard-command"), timeout: 10 }] },
-      { matcher: "Read|Grep|Glob", hooks: [{ type: "command", command: cmd("guard-read"), timeout: 10 }] },
-      { matcher: "Write|Edit|MultiEdit", hooks: [{ type: "command", command: cmd("guard-write"), timeout: 10 }] },
+      { matcher: "Bash|Monitor|PowerShell", hooks: [guard("guard-command")] },
+      { matcher: "Read|Grep|Glob", hooks: [guard("guard-read")] },
+      { matcher: "Write|Edit|MultiEdit", hooks: [guard("guard-write")] },
     ],
     Stop: [{ hooks: [{ type: "command", command: cmd("stop"), timeout: 20 }] }],
   };

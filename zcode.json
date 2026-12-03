@@ -25,7 +25,7 @@
           "hooks": [
             {
               "type": "command",
-              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-docs.mjs\"",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-docs.mjs\" || exit 2",
               "timeout": 15,
               "statusMessage": "Guard: protected documents"
             }
@@ -36,7 +36,7 @@
           "hooks": [
             {
               "type": "command",
-              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-read.mjs\"",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-read.mjs\" || exit 2",
               "timeout": 15,
               "statusMessage": "Guard: secret files"
             }
@@ -47,7 +47,7 @@
           "hooks": [
             {
               "type": "command",
-              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-bash.mjs\"",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-bash.mjs\" || exit 2",
               "timeout": 15,
               "statusMessage": "Guard: destructive commands"
             }
