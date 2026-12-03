@@ -98,15 +98,16 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     }, root);
   }
 
+  // Claude Code feeds a Stop hook's additionalContext back to the model and continues the
+  // turn, so nothing goes there (an unconditional "Session clean." looped 9x per turn).
+  // Warnings reach the owner via systemMessage; only a Floor Guard failure blocks, and a
+  // repeated failure while stop_hook_active stops blocking instead of looping.
+  const stopHookActive = payload?.stop_hook_active === true;
+  const block = Boolean(floorFailure) && !(stopHookActive && repeatCount >= 2);
+  const text = messages.join("\n");
   return {
     status: 0,
-    output: {
-      ...(floorFailure ? { decision: "block", reason: messages.join("\n") } : {}),
-      hookSpecificOutput: {
-        hookEventName: "Stop",
-        additionalContext: messages.length ? messages.join("; ") : "Session clean.",
-      },
-    },
+    output: block ? { decision: "block", reason: text } : text ? { systemMessage: text } : {},
   };
 }
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## [5.4.2] - 2026-12-03
+### Fixed
+- `.claude/hooks/stop-checks.mjs` no longer returns `additionalContext: "Session clean."` on every stop, which Claude Code fed back to the model and made each turn loop until its 9-block cap. Clean → `{}`; warnings → `systemMessage`; a Floor Guard failure blocks, but not again for the same failure while `stop_hook_active`. `agy-adapter.mjs` reads `systemMessage`.
+
 ## [5.4.1] - 2026-12-03
 ### Security
 - Claude Code shell guards now cover `Monitor` and `PowerShell`, not only `Bash` (`.claude/settings.json`, `harness/templates/claude-settings.json`, `scripts/install-global-harness.mjs`, `harness/global/claude-global.mjs`). A `PowerShell` command that needs the sandbox is refused (`SANDBOX_SHELL_UNSUPPORTED`) instead of being rewritten into a POSIX `bash -c` wrapper. The global layer now stands aside only when the project's matcher covers the tool being called (`matcherCovers`).

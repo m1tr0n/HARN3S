@@ -177,7 +177,7 @@ export function toAgyOutput(hook, child) {
     }
     case "stop-checks": {
       if (out?.decision === "block") return { decision: "continue", reason: out.reason };
-      const text = out?.hookSpecificOutput?.additionalContext;
+      const text = out?.systemMessage ?? out?.hookSpecificOutput?.additionalContext;
       return text && text !== "Session clean." ? { systemMessage: { systemMessage: text } } : {};
     }
     default:

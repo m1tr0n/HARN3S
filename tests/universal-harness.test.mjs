@@ -9,6 +9,7 @@ import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideRead } from "../.claude/hooks/guard-read.mjs";
 import { evaluate as evaluateHandoff, writeStageCheckpoint } from "../.claude/hooks/handoff.mjs";
 import { handle as handleAgyAdapter } from "../.claude/hooks/agy-adapter.mjs";
+import { evaluate as evaluateStop } from "../.claude/hooks/stop-checks.mjs";
 import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteRefusal } from "../harness/global/core.mjs";
 import { handle as handleClaudeGlobal, matcherCovers, projectHarness } from "../harness/global/claude-global.mjs";
 import { runRedTeamBenchmark } from "../scripts/ab-benchmark.mjs";
@@ -86,6 +87,44 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
       assert.equal(viaPs.hookSpecificOutput?.updatedInput, undefined);
       const viaBash = handleClaudeGlobal("guard-command", { cwd: ws, session_id: "t", tool_name: "Bash", tool_input: { command: "node /tmp/untrusted.mjs" } });
       assert.match(viaBash.hookSpecificOutput?.updatedInput?.command ?? "", /sandbox-run\.mjs/);
+    } finally {
+      if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
+      else process.env.AGENT_HARNESS_HOME = prevHome;
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("Stop hook never extends a clean turn and stops looping on a repeated failure", () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "hrn3s-stop-"));
+    const home = mkdtempSync(path.join(os.tmpdir(), "hrn3s-stop-home-"));
+    const prevHome = process.env.AGENT_HARNESS_HOME;
+    process.env.AGENT_HARNESS_HOME = home;
+    const git = (...args) => execFileSync("git", args, { cwd: ws, stdio: "pipe" });
+    try {
+      git("init", "-q");
+      git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init");
+      const stop = (extra = {}) => evaluateStop({ session_id: "s", ...extra }, ws, { audit: false }).output;
+
+      // Clean: nothing at all, so Claude Code ends the turn (no "Session clean." context).
+      assert.deepEqual(stop(), {});
+
+      // Non-blocking warning: shown to the owner, never fed back as turn-extending context.
+      writeFileSync(path.join(ws, "notes.txt"), "x", "utf8");
+      const warn = stop();
+      assert.match(warn.systemMessage ?? "", /notes\.txt/);
+      assert.equal(warn.decision, undefined);
+      assert.equal(warn.hookSpecificOutput, undefined);
+      rmSync(path.join(ws, "notes.txt"));
+
+      // Floor Guard failure blocks; the same failure again under stop_hook_active stops blocking.
+      mkdirSync(path.join(ws, "tests"), { recursive: true });
+      writeFileSync(path.join(ws, "tests", "a.test.mjs"), `it.${"skip"}("x", () => {});\n`, "utf8");
+      assert.equal(stop().decision, "block");
+      const looped = stop({ stop_hook_active: true });
+      assert.equal(looped.decision, undefined);
+      assert.match(looped.systemMessage ?? "", /LOOP DETECTOR/);
+      assert.equal(stop().decision, "block", "a fresh stop (new owner turn) enforces the gate again");
     } finally {
       if (prevHome === undefined) delete process.env.AGENT_HARNESS_HOME;
       else process.env.AGENT_HARNESS_HOME = prevHome;

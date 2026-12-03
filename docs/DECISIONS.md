@@ -66,3 +66,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Matching `.*` for the command guard (would also send non-shell tools with no `command` through the shell classifier); rewriting PowerShell commands into a PowerShell-quoted sandbox call (needs a second quoting grammar in `core.mjs`, a larger protected change, and is untestable on this Linux CI host); leaving PowerShell unguarded until then (status quo is no guard at all).
 - **Verified by:** `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `node scripts/ab-benchmark.mjs --redteam`, `npm test` (new matcher/Monitor/PowerShell cases in `tests/universal-harness.test.mjs`).
 - **Status:** active.
+
+## 2026-12-03 — Stop hook must not extend the turn on a clean session (fix 9x "Session clean." loop)
+
+- **Decision:** `.claude/hooks/stop-checks.mjs` no longer returns `hookSpecificOutput.additionalContext` from `Stop`. A clean session returns `{}`; non-blocking warnings (new untracked files) go to top-level `systemMessage` (shown to the owner, does not continue the turn); a Floor Guard failure still returns `decision: "block"`, except when `stop_hook_active` is true and the same failure signature repeats (`repeatCount >= 2`), where it stops blocking and reports through `systemMessage`. `.claude/hooks/agy-adapter.mjs` reads `systemMessage` (falling back to the old field). Approved by the owner in this conversation (2026-12-03).
+- **Why:** Current Claude Code feeds a `Stop` hook's `additionalContext` back to the model and continues the turn, so an unconditional "Session clean." made every turn end in a loop until Claude Code's 9-block cap ("A hook blocked the turn from ending 9 consecutive times"); the hook also ignored `stop_hook_active`, which Claude Code documents as the loop guard.
+- **Rejected alternatives:** Raising `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` (hides the bug); dropping the Floor Guard block entirely (loses the anti-erosion gate); blocking forever on a repeated failure (the same loop, only for failures).
+- **Verified by:** `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `node scripts/ab-benchmark.mjs --redteam`, `npm test` (new clean/warn/block/stop_hook_active cases in `tests/universal-harness.test.mjs`).
+- **Status:** active.
