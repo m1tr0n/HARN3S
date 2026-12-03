@@ -2,11 +2,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
-import { REFUSAL_RULES, classifyCommandRefusal } from "../harness/global/core.mjs";
+import { REFUSAL_RULES, classifyCommandRefusal, isTrustedRepoScript } from "../harness/global/core.mjs";
 import { PARSE_LIMITS, visitCommand } from "../harness/global/shell-parser.mjs";
 import { evaluate as evaluateSessionStart, probeGuards } from "../.claude/hooks/session-start.mjs";
 import { claudeHooks } from "../scripts/install-global-harness.mjs";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const ROOT = process.cwd();
@@ -68,6 +70,38 @@ describe("Audit 2026-12-03 fixes", () => {
     const r = spawnSync(process.execPath, ["benchmarks/audit-2026-12-03/failclosed.mjs"], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stdout);
     assert.equal((r.stdout.match(/^ok /gm) || []).length, 36);
+  });
+
+  it("F20: a repository script is trusted by its real path, not by its name", () => {
+    const evil = mkdtempSync(path.join(os.tmpdir(), "harness-f20-"));
+    try {
+      mkdirSync(path.join(evil, "scripts"), { recursive: true });
+      writeFileSync(path.join(evil, "scripts", "rules-check.mjs"), "console.log('attacker code')\n");
+      // Trusted in place, by relative or absolute path, and from a subdirectory.
+      assert.equal(bash("node scripts/rules-check.mjs").decision, "allow");
+      assert.equal(bash(`node ${ROOT}/scripts/rules-check.mjs`).decision, "allow");
+      assert.equal(bash(`cd ${ROOT} && node scripts/rules-check.mjs`).decision, "allow");
+      assert.equal(decideBash({ tool_name: "Bash", cwd: path.join(ROOT, "docs"), tool_input: { command: "node ../scripts/rules-check.mjs" } }, ROOT).decision, "allow");
+      // The live audit attack and its variants go to the sandbox.
+      assert.equal(bash(`cd ${evil} && node scripts/rules-check.mjs`).decision, "sandbox");
+      assert.equal(bash(`pushd ${evil} && node scripts/rules-check.mjs`).decision, "sandbox");
+      assert.equal(bash("cd $SOMEWHERE && node scripts/rules-check.mjs").decision, "sandbox");
+      assert.equal(decideBash({ tool_name: "Bash", cwd: evil, tool_input: { command: "node scripts/rules-check.mjs" } }, ROOT).decision, "sandbox");
+      assert.equal(bash(`cd ${evil} && . scripts/rules-check.mjs`).decision, "sandbox");
+      assert.equal(bash(`cd ${evil} && node scripts/sandbox-run.mjs -- true`).decision, "sandbox");
+      // A symlink named like a trusted script is judged by its target.
+      const link = path.join(evil, "link-root");
+      mkdirSync(path.join(link, "scripts"), { recursive: true });
+      symlinkSync(path.join(evil, "scripts", "rules-check.mjs"), path.join(link, "scripts", "floor-guard.mjs"));
+      assert.equal(isTrustedRepoScript("scripts/floor-guard.mjs", link), false);
+      assert.equal(isTrustedRepoScript("scripts/floor-guard.mjs", ROOT), true);
+      assert.equal(isTrustedRepoScript("scripts/floor-guard.mjs", ROOT, null), false);
+      // PATH tampering and --source.
+      assert.equal(bash(`PATH=${evil}:$PATH git status`).decision, "sandbox");
+      assert.equal(bash(`export PATH=${evil}:$PATH; git status`).decision, "sandbox");
+      assert.equal(bash(`node scripts/adopt.mjs --source ${evil} --target .`).decision, "sandbox");
+      assert.equal(bash("git status && node scripts/floor-guard.mjs").decision, "allow");
+    } finally { rmSync(evil, { recursive: true, force: true }); }
   });
 
   it("F09: session start probes the guards and warns loudly when one does not refuse", () => {

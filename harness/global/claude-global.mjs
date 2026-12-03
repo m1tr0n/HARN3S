@@ -193,7 +193,8 @@ export function handle(hook, input) {
           : existsSync(globalSbx)
             ? globalSbx.replace(/\\/g, "/")
             : null;
-      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
+      const cwd = typeof input?.cwd === "string" && input.cwd ? input.cwd : undefined; // audit F20
+      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd }) : null;
       if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxShellUnsupported(toolName)) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: SANDBOX_SHELL_UNSUPPORTED, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);

@@ -6,7 +6,7 @@
 //   4. Command refusal engine, file-write perimeter guard, and selective OS-sandbox router.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -821,10 +821,38 @@ export function writeRefusalFor(target, root, opts = {}) {
   return classifyWriteRefusal(target, root, opts)?.reason ?? null;
 }
 
-const normalizeRepoScriptPath = (scriptPath, root) => {
-  const norm = String(scriptPath ?? "").replace(/\\/g, "/");
-  return root && path.posix.isAbsolute(norm) ? path.relative(root, path.resolve(root, norm)).split(path.sep).join("/") : norm.replace(/^\.\//, "");
-};
+/**
+ * Audit F20: a repository script is trusted by the file the shell will really open, not by its name.
+ * `cwd` is the directory the command runs in (`null` = unknown: nothing relative is trusted).
+ * The script must exist and its realpath must be a `TRUSTED_REPO_SCRIPTS` entry inside the realpath of `root`.
+ */
+export function isTrustedRepoScript(scriptPath, root, cwd = root) {
+  if (!root) return false;
+  const raw = expandHomePath(String(scriptPath ?? "").replace(/\\/g, "/"));
+  const absolute = path.isAbsolute(raw) || path.posix.isAbsolute(raw);
+  if (!raw || (!absolute && !cwd)) return false;
+  let real, realRoot;
+  try { real = realpathSync(path.resolve(cwd || root, raw)); realRoot = realpathSync(root); } catch { return false; }
+  let rel = path.relative(realRoot, real).split(path.sep).join("/");
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  if (process.platform === "win32") rel = rel.toLowerCase();
+  return TRUSTED_REPO_SCRIPTS.has(rel);
+}
+
+/** Directory after a `cd`/`pushd`/`popd` part, or `null` when it cannot be known statically. */
+function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
+  if (bin === "popd") return null;
+  const operands = args.map((a, i) => [a, i]).filter(([a]) => !/^-[LPe@]+$/.test(a));
+  if (operands.length === 0) return bin === "pushd" ? null : os.homedir();
+  const [dest, i] = operands[0];
+  if (dest === "-" || unresolvedList?.[argOffset + i]?.size > 0) return null;
+  const target = expandHomePath(dest.replace(/\\/g, "/"));
+  if (path.isAbsolute(target) || path.posix.isAbsolute(target)) return path.resolve(target);
+  return cwd ? path.resolve(cwd, target) : null;
+}
+
+const assignsPath = (tokens, { bin, args, argOffset }) =>
+  [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args : [])].some((t) => /^PATH\+?=/.test(t));
 
 function hasPreloadFlag(bin, args) {
   if (!JS_EVAL_BINS.has(bin)) return false;
@@ -877,13 +905,18 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
   }) ?? null;
 }
 
-function isSandboxInvocation(bin, args, root = null) {
+function isSandboxInvocation(bin, args, root = null, cwd = undefined) {
   if (bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox") return true;
   const idx = hasPreloadFlag(bin, args) ? -1 : findSandboxScriptIndex(bin, args);
   if (idx === -1) return false;
-  const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, expandHomePath(String(args[idx]).replace(/\\/g, "/")));
-  const eq = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
-  return eq(abs, path.resolve(baseRoot, "scripts", "sandbox-run.mjs")) || eq(abs, path.resolve(harnessHome(), "sandbox-run.mjs"));
+  const baseRoot = root ? path.resolve(root) : process.cwd(), raw = expandHomePath(String(args[idx]).replace(/\\/g, "/"));
+  const absolute = path.isAbsolute(raw) || path.posix.isAbsolute(raw);
+  if (cwd === null && !absolute) return false;
+  const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+  const abs = real(path.resolve(cwd ?? baseRoot, raw));
+  if (!abs) return false;
+  const eq = (a, b) => Boolean(b) && (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  return eq(abs, real(path.resolve(baseRoot, "scripts", "sandbox-run.mjs"))) || eq(abs, real(path.resolve(harnessHome(), "sandbox-run.mjs")));
 }
 
 function hasProcSub(text) {
@@ -907,6 +940,8 @@ export function sandboxRequirementFor(command, options = {}) {
     wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} --no-net-if-supported -- ${trimmed}` : `node ${sandboxScript} --no-net-if-supported -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
   });
   const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
+  // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.
+  let cwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : process.cwd());
 
   return visitCommand(trimmed, {
     envMap, envUnresolved,
@@ -922,10 +957,12 @@ export function sandboxRequirementFor(command, options = {}) {
     },
     onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
       const { bin, rawBin, args, argOffset } = unwrapped;
+      if (assignsPath(tokens, unwrapped)) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
       if (!bin) return null;
-      if (isSandboxInvocation(bin, args, root)) return { stopSubtree: true };
+      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, argOffset, unresolvedList); return null; }
+      if (isSandboxInvocation(bin, args, root, cwd)) return { stopSubtree: true };
       if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
-      if ((bin === "source" || bin === ".") && args[0] && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(args[0], root))) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
+      if ((bin === "source" || bin === ".") && args[0] && !isTrustedRepoScript(args[0], root, cwd)) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
       if (SCRIPT_INTERPRETER_BINS.has(bin) && tokens.some((t, i) => /^0?<$/.test(t) && tokens[i + 1] !== "/dev/null")) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
       if (bin === "eval" || isInlineEvalCommand(bin, args)) {
@@ -934,14 +971,15 @@ export function sandboxRequirementFor(command, options = {}) {
       }
       if (DOTNET_IO_RE.test(part)) return { result: wrap("PowerShell .NET IO invocation requires OS sandbox confinement", argOffset) };
       const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
-      if (scriptArg && !TRUSTED_REPO_SCRIPTS.has(normalizeRepoScriptPath(scriptArg, root))) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
+      if (scriptArg && !isTrustedRepoScript(scriptArg, root, cwd)) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
+      if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
       for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
       return null;
     },
     onHeredoc: (hd, { pipeBins }) => {
       const st = unwrapCommandTokens(tokenizeShellArgs(hd.stageText, envMap));
-      if (isSandboxInvocation(st.bin, st.args, root)) return null;
+      if (isSandboxInvocation(st.bin, st.args, root, cwd)) return null;
       return pipeBins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) || b === "eval") ? wrap("interpreter heredoc requires OS sandbox confinement", 0) : null;
     },
   });

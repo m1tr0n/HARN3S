@@ -66,7 +66,9 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
     };
   }
 
-  const req = sandboxRequirementFor(command, { root, protectedPaths });
+  // The host's working directory decides where relative script paths resolve (audit F20).
+  const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
+  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd });
   // The sandbox rewrite is POSIX `bash -c '…'`: valid for Bash and Monitor, not for the
   // PowerShell tool, so a PowerShell command that needs the sandbox is refused fail-closed.
   if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && /^PowerShell$/i.test(tool)) {
