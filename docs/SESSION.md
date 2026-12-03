@@ -3,15 +3,14 @@
 Updated: 2026-12-03
 
 ## ✅ Done
-- v5.4.1: Claude Code shell guards cover `Monitor` and `PowerShell` (DECISIONS 2026-12-03); PowerShell + sandbox-required → fail-closed `SANDBOX_SHELL_UNSUPPORTED`.
-- v5.4.2: Stop hook no longer loops 9x per turn on "Session clean." (DECISIONS 2026-12-03, second entry).
-- Full harness audit, stages 1–7 (owner request 2026-12-03) → `docs/AUDIT-2026-12-03.md`. Summary «Итог» at the top: 6 critical, 25 important, 3 minor findings (F01–F34), agent × layer table, what is and is not achievable. Probes: `benchmarks/audit-2026-12-03/`. No fixes applied, no protected files touched.
+- Audit 2026-12-03 (`docs/AUDIT-2026-12-03.md`, F01–F34, probes `benchmarks/audit-2026-12-03/`).
+- Owner approved the fix series ("Даю согласие на запись в защищённых файлах"). Fix 1 F30/F31 (050a3b0), fix 2 F09 fail-closed hooks (b03be8d), fix 3 F20 realpath trust (0129d90). Tests: `tests/audit-fixes.test.mjs`.
 
 ## 🔄 In progress
-- None. Next: the owner prioritises fixes. Suggested order (report, «Что достижимо»): F30 → F09 → F20 → F21 → F28/F32 → F01/F18 → F12 → F14–F17. Each touches protected files: owner approval + dated DECISIONS entry first.
+- Fix 4 F21/F22, WIP 4b81cf3: core has pendingDecisionText/decisionCoversPath/classifyWriteContent/hookDisableFindings; `.github/CODEOWNERS` + core tests uncommitted. Left: guard-docs content check, claude-global/agy-global use pendingDecisionText, `.claude/settings.local.json` in PROTECTED.txt, `~/.claude/settings*.json` shell refusal, HARNESS_NO_SANDBOX_WRAP → deny, session-start warning. Then fixes 5 (F28/F32), 6 (F01/F18), 7 (rest), report status. New pending DECISIONS entry must name every protected file it edits (F22 rule).
 
 ## ⏸ Blocker
-- None. Live red-team beyond one probe was refused by Claude Code's auto-mode classifier ("Undermining Oversight"): do not work around it; stage 5 results are in-process ([модель]).
+- `.claude/hooks/guard-docs.mjs:10` lacks `classifyWriteContent, pendingDecisionText` in its core import → guard-docs fails closed on every protected write. Owner fixes it on GitHub; then `git fetch origin claude/dreamy-tesla-ws0bv2 && git merge --ff-only FETCH_HEAD`. Lesson: in guard files add the import before the code that uses it.
 
 ## ❌ Problem
 - Critical: F09 (hooks fail open when they cannot start), F01/F18 (port/adopt overwrite guards, adopt auto-unlocks), F20 (trusted by script name: `cd /tmp/evil && node scripts/rules-check.mjs` ran unsandboxed, live), F21 (`.claude/settings.local.json` disableAllHooks), F22 (self-approval), F30 (guard-bash stops parsing after 150 parts: 200×`true &&` + anything → allow).

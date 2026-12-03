@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
-import { REFUSAL_RULES, classifyCommandRefusal, isTrustedRepoScript } from "../harness/global/core.mjs";
+import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, isTrustedRepoScript, pendingDecisionText } from "../harness/global/core.mjs";
 import { PARSE_LIMITS, visitCommand } from "../harness/global/shell-parser.mjs";
 import { evaluate as evaluateSessionStart, probeGuards } from "../.claude/hooks/session-start.mjs";
 import { claudeHooks } from "../scripts/install-global-harness.mjs";
@@ -102,6 +102,33 @@ describe("Audit 2026-12-03 fixes", () => {
       assert.equal(bash(`node scripts/adopt.mjs --source ${evil} --target .`).decision, "sandbox");
       assert.equal(bash("git status && node scripts/floor-guard.mjs").decision, "allow");
     } finally { rmSync(evil, { recursive: true, force: true }); }
+  });
+
+  it("F22: a pending DECISIONS entry unlocks only the protected paths it names", () => {
+    const entry = "## 2026-12-03 — x\n- **Decision:** edit `harness/global/core.mjs` and `.claude/hooks/*`.\n";
+    assert.equal(decisionCoversPath(entry, "harness/global/core.mjs"), true);
+    assert.equal(decisionCoversPath(entry, ".claude/hooks/guard-bash.mjs"), true);
+    assert.equal(decisionCoversPath(entry, "harness/global/shell-parser.mjs"), false);
+    assert.equal(decisionCoversPath(entry, "AGENTS.md"), false);
+    assert.equal(decisionCoversPath("see harness/templates/AGENTS.md", "AGENTS.md"), false);
+    assert.equal(decisionCoversPath("any file matching *", "AGENTS.md"), false);
+    assert.equal(classifyWriteRefusal("AGENTS.md", ROOT, { hasDecision: entry })?.ruleId, REFUSAL_RULES.WRITE_PROTECTED_NOT_NAMED);
+    assert.equal(classifyWriteRefusal("harness/global/core.mjs", ROOT, { hasDecision: entry }), null);
+    assert.equal(classifyWriteRefusal("AGENTS.md", ROOT, { hasDecision: "" })?.ruleId, REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION);
+    assert.equal(typeof pendingDecisionText(ROOT), "string");
+    assert.equal(pendingDecisionText("/nonexistent-harness-root"), "");
+  });
+
+  it("F21: writes that switch hooks off are refused for every hook-control file", () => {
+    for (const [file, text] of [
+      [".claude/settings.local.json", '{"disableAllHooks": true}'],
+      [".claude/settings.json", '{"env": {"HARNESS_NO_SANDBOX_WRAP": "1"}}'],
+      [".claude/settings.local.json", '{"env": {"RULES_BASE_REF": "HEAD~50"}}'],
+      ["zcode.json", '{"hooks": {"enabled": false}}'],
+      [".cursor/hooks.json", '{"disableAllHooks":true}'],
+    ]) assert.equal(classifyWriteContent(file, ROOT, [text])?.ruleId, REFUSAL_RULES.HOOKS_DISABLE, file);
+    assert.equal(classifyWriteContent(".claude/settings.local.json", ROOT, ['{"permissions": {"allow": []}}']), null);
+    assert.equal(classifyWriteContent("docs/notes.md", ROOT, ["disableAllHooks is a Claude Code setting"]), null);
   });
 
   it("F09: session start probes the guards and warns loudly when one does not refuse", () => {
