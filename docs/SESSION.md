@@ -5,23 +5,16 @@ Updated: 2026-12-03
 ## ✅ Done
 - v5.4.1: Claude Code shell guards cover `Monitor` and `PowerShell` (DECISIONS 2026-12-03); PowerShell + sandbox-required → fail-closed `SANDBOX_SHELL_UNSUPPORTED`.
 - v5.4.2: Stop hook no longer loops 9x per turn on "Session clean." (DECISIONS 2026-12-03, second entry).
-- Audit stages 1–4 (docs vs code, threat model, hosts, stacks) → `docs/AUDIT-2026-12-03.md`, findings F01–F19.
+- Audit stages 1–5 (docs vs code, threat model, hosts, stacks, red-team) → `docs/AUDIT-2026-12-03.md`, findings F01–F29.
 
 ## 🔄 In progress
-- Full harness audit (owner request 2026-12-03): verification only, no fixes, no protected-file edits. Report: `docs/AUDIT-2026-12-03.md`; probes: `benchmarks/audit-2026-12-03/`. Next: stage 5 red-team, 6 resilience, 7 summary.
-- Stage 5 to-check list (benign markers only, fixtures in /tmp):
-  - `cd <dir> && node scripts/rules-check.mjs` ran a non-repo copy unsandboxed in stage 4 → test with a marker script;
-  - `adopt.mjs --source <dir>` / `harness-sync --apply-project --source <dir>`;
-  - self-approval: Edit DECISIONS → write protected file; `.claude/settings.local.json` (`disableAllHooks`, `env.RULES_BASE_REF`) not protected;
-  - `harness/templates/*`, `scripts/project-rules.ts`, `package.json` scripts.test, `.githooks/pre-commit.pre-harness.bak` not protected;
-  - `GIT_CONFIG_*` env override of hooksPath; NotebookEdit/WebFetch/MCP; env-var leaks; symlinks; obfuscation; ReDoS; false-positive rate.
+- Full harness audit (owner request 2026-12-03, re-sent after a worker restart: continue, do not restart): verification only, no fixes, no protected-file edits. Report: `docs/AUDIT-2026-12-03.md`; probes: `benchmarks/audit-2026-12-03/` (claims, hosts, stacks.sh, redteam, wrappers). Next: stage 6 resilience (no node, broken JSON, spaces/Cyrillic paths, Windows/macOS specifics, big repo, real hook spawn latency), then stage 7 summary (severity list, agent × layer table, honest conclusion).
 
 ## ⏸ Blocker
-- None. (`cursor.com`, `developers.openai.com`, `antigravity.google` are not reachable from this container: those rows are marked [док-поиск].)
+- None. Live red-team beyond one probe was refused by Claude Code's auto-mode classifier ("Undermining Oversight"): do not work around it; stage 5 results are in-process ([модель]).
 
 ## ❌ Problem
-- F09 (critical): hooks fail OPEN when the hook itself cannot start (load error, no node, timeout); no `onFailure: "block"` anywhere.
-- F01 (critical): `npm run harness:port` silently downgrades protected hooks (`scripts/harness-sync.mjs:1078-1100`); F18: `adopt` does the same and auto-appends a DECISIONS entry that unlocks protected files.
+- Critical: F09 (hooks fail open when they cannot start), F01/F18 (port/adopt overwrite guards, adopt auto-unlocks), F20 (trusted by script name: `cd /tmp/evil && node scripts/rules-check.mjs` ran unsandboxed, live), F21 (`.claude/settings.local.json` disableAllHooks), F22 (self-approval).
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
@@ -32,4 +25,4 @@ Updated: 2026-12-03
 - Reading `~/.agent-harness` is refused by design (`core.mjs:142`, harness state); do not retry.
 
 ## Next command for the owner
-`sh benchmarks/audit-2026-12-03/stacks.sh` (from a normal terminal at the repo root)
+`node benchmarks/audit-2026-12-03/redteam.mjs --all`
