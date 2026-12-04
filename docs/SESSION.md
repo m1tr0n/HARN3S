@@ -20,7 +20,7 @@ Updated: 2026-12-04
 - Fix 14: Grep tool tree check; opt-in `HARNESS_STRICT_EXEC=1`; sandboxed git gets its own config (`npm test` 39/39 in the sandbox).
 
 ## 🔄 In progress
-- None. Fixes 12–13 passed CI on Ubuntu, macOS and Windows (all three now block); `main` fast-forwarded to 06e2740 with owner approval, CI on `main` green (run 47297781590). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- None. Fixes 12–13 passed CI on Ubuntu, macOS and Windows (all three now block); `main` fast-forwarded to 99bd683 (fix 14) with owner approval, CI on `main` green (run 47299049597). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.
