@@ -30,6 +30,7 @@ Updated: 2026-12-04
 - Guard editing its own checks: add the import or definition first, then the call.
 - A path named anywhere in a pending DECISIONS entry counts as approval for it: name only the paths you change.
 - Run checks with `npm test` / `npm run verify`; `node --run test` from the shell is sandboxed.
+- `/goal` with a condition that needs the owner (a browser setting, a program not in the container) loops: its Stop hook re-prompts until Claude Code's cap of 9. Give `/goal` only conditions the agent can meet and check alone.
 
 ## Next command for the owner
 `npm run verify -- --full`
