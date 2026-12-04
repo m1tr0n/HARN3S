@@ -178,3 +178,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Refusing these commands (they are ordinary work); sandboxing every `grep -r` (needless cost where no secret exists). Claude Code's own Grep tool is not a shell command and is left as is: ripgrep skips hidden and git-ignored files by default.
 - **Verified by:** `tests/audit-fixes.test.mjs` (F25 run-time reads, with and without a `.env` in the tree), `node scripts/ab-benchmark.mjs --redteam` (FPR 0%), `benchmarks/audit-2026-12-03/redteam.mjs`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 10 (F33): Windows short names and PowerShell bypasses
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `.claude/hooks/guard-bash.mjs`. (1) A path segment in 8.3 short-name form (`AGENTS~1.MD`, `.en~1`) is treated as every protected or secret name it can abbreviate: writes are judged as the protected path it expands to, and `isSecretName` matches abbreviations of the known secret names. (2) For the PowerShell tool, the command is also judged with PowerShell backtick escapes removed, so ``g`it reset --hard`` is the same as `git reset --hard`. (3) `iex`/`Invoke-Expression`, `Start-Process`/`saps`, `Start-Job`, `Invoke-Command`/`icm` need the sandbox (which the PowerShell tool refuses, `SANDBOX_SHELL_UNSUPPORTED`). (4) Listing the `env:` drive (`Get-ChildItem env:`, `gci`, `ls`, `dir`) and `$env:` variables with secret names are refused (`SECRET_ENV_READ`). (5) `Remove-Item -Recurse` and its aliases count as `rm -r` for tracked directories. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Audit F33 (`resilience.mjs` sections 3–4) found these allowed while their bash equivalents were refused or sandboxed.
+- **Rejected alternatives:** Expanding short names with `GetLongPathName` (only on Windows, and only for files that exist); refusing every `~N` segment (backup files like `file~1` are ordinary).
+- **Verified by:** `tests/audit-fixes.test.mjs` (F33), `benchmarks/audit-2026-12-03/resilience.mjs` sections 3–4, `npm test`, `node scripts/ab-benchmark.mjs --redteam`. Not run on Windows.
+- **Status:** active.

@@ -9,6 +9,7 @@ import {
   FAIL_CLOSED_REASON,
   REFUSAL_RULES,
   classifyCommandRefusal,
+  deobfuscatePsToken,
   loadProtectedPaths,
   reasonFor,
   sandboxRequirementFor,
@@ -54,7 +55,11 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   }
 
   const protectedPaths = loadProtectedPaths(root);
-  const refusal = classifyCommandRefusal(command, { protectedPaths, root });
+  // Audit F33: PowerShell drops a backtick before an ordinary character (``g`it`` runs `git`), so judge that form too.
+  const isPowerShell = /^PowerShell$/i.test(tool);
+  const psPlain = isPowerShell ? deobfuscatePsToken(command) : command;
+  const refusal = classifyCommandRefusal(command, { protectedPaths, root }) ||
+    (psPlain !== command ? classifyCommandRefusal(psPlain, { protectedPaths, root }) : null);
   if (refusal) {
     return {
       decision: "deny",
@@ -71,7 +76,8 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
 
   // The host's working directory decides where relative script paths resolve (audit F20).
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
-  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd });
+  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd }) ||
+    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd }) : null);
   // HARNESS_NO_SANDBOX_WRAP=1 no longer runs such a command bare: it refuses it (audit F21).
   if (req && sandboxWrapDisabled()) {
     return {

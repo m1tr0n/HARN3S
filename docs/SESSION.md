@@ -14,6 +14,7 @@ Updated: 2026-12-04
 - Fix 8 F12: Cursor and Codex hooks via `.claude/hooks/host-adapter.mjs` (unit-tested, no live host).
 
 - Fix 9 F25 remainder: run-time file names and whole-tree reads of trees with secrets go to the sandbox (red-team 22/155).
+- Fix 10 F33: 8.3 short names, PowerShell backticks, `iex`/`Start-Process`, `env:` drive (not run on Windows).
 
 ## 🔄 In progress
 - None. Owner steps: merge to `main` (F08), branch protection (F13), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).

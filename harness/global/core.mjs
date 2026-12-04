@@ -192,12 +192,47 @@ export function stripNtfsArtifacts(raw) {
 /** Strips PowerShell single-character backtick escapes (e.g. ``.`e`nv`` -> `.env`). */
 export const deobfuscatePsToken = (tok) => String(tok ?? "").replace(/`([^`\s])/g, "$1");
 
+const SHORT_NAME_RE = /^([^~\\/]{1,8})~\d{1,6}(?:\.([^.\\/~]{1,3}))?$/;
+// Secret file names whose 8.3 abbreviation is refused like the name itself (audit F33).
+const SECRET_SHORT_PROBES = [".env", ".envrc", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", ".vault-token",
+  "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json", "secrets.yaml", "secrets.yml", "secrets.json"];
+
+/**
+ * Audit F33: can the Windows 8.3 short name `seg` (`AGENTS~1.MD`, `ENV~1`, `.en~1`) stand for `longName`?
+ * Short names drop leading dots and spaces, keep up to six leading characters and three of the extension.
+ */
+export function shortNameMatches(seg, longName) {
+  const m = SHORT_NAME_RE.exec(String(seg ?? ""));
+  if (!m) return false;
+  const long = String(longName ?? "").replace(/^\.+/, "").replace(/\s+/g, "");
+  const dot = long.lastIndexOf(".");
+  const base = (dot > 0 ? long.slice(0, dot) : long).replace(/\./g, "").toUpperCase();
+  const ext = dot > 0 ? long.slice(dot + 1).toUpperCase() : "";
+  const prefix = m[1].replace(/^\.+/, "").toUpperCase();
+  if (!prefix || !base.startsWith(prefix)) return false;
+  return m[2] ? ext.startsWith(m[2].toUpperCase()) : true;
+}
+
+const isShortNameSeg = (seg) => SHORT_NAME_RE.test(String(seg ?? ""));
+
+/** Protected repository paths a path with 8.3 short-name segments can stand for (audit F33). */
+function expandShortRel(rel, candidates) {
+  const segs = String(rel).split("/");
+  if (!segs.some(isShortNameSeg)) return [];
+  return candidates.filter((c) => {
+    const cs = c.split("/");
+    return cs.length === segs.length && cs.every((p, i) => p.toLowerCase() === segs[i].toLowerCase() || shortNameMatches(segs[i], p));
+  });
+}
+
 /** True when a path, filename, or glob targets live credentials or private keys. */
 export function isSecretName(name) {
   const cleaned = stripNtfsArtifacts(String(name ?? "").trim().replace(/^["']|["']$/g, ""));
   if (!cleaned || cleaned.startsWith("-")) return false;
   const base = path.posix.basename(cleaned.replace(/\\/g, "/"));
   if (!base) return false;
+  // Audit F33: a short name that abbreviates a known secret name.
+  if (isShortNameSeg(base) && SECRET_SHORT_PROBES.some((p) => shortNameMatches(base, p))) return true;
   if (/^\*?\.env\b/i.test(base) || /^\.env\*/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
   if (/^id_(?:\*|(?:rsa|dsa|ecdsa|ed25519)(?:\*|\..*)?)$/i.test(base) && !/\.pub$/i.test(base)) return true;
   return /^\.(npmrc|pypirc|netrc|envrc|vault-token)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base) ||
@@ -412,7 +447,10 @@ const findProtectedHit = (tok, protectedList, root) => {
     return protectedList.find((t) => glob.test(t.replace(/^\.\//, ""))) ?? (dirs && protectedDirOf(literal) ? globRel : null);
   }
   if (!rels.length) return null;
-  return protectedList.find((t) => rels.includes(t.replace(/^\.\//, "").toLowerCase())) ?? (dirs ? rels.find((r) => protectedDirOf(r)) ?? null : null);
+  const listed = protectedList.map((t) => t.replace(/^\.\//, ""));
+  return protectedList.find((t) => rels.includes(t.replace(/^\.\//, "").toLowerCase())) ??
+    (dirs ? rels.find((r) => protectedDirOf(r)) ?? null : null) ??
+    rels.map((r) => expandShortRel(r, listed)[0]).find(Boolean) ?? null; // audit F33: `AGENTS~1.MD`
 };
 
 /** Claude Code settings in the home directory that can switch hooks off (audit F21); the shell may not write them. */
@@ -784,6 +822,9 @@ const GIT_EXEC_ENV_RE = /^GIT_(?:CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d
 // Audit F25: names of variables that hold credentials.
 const SECRET_VAR_RE = /\$\{?[A-Za-z0-9_]*(?:_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Za-z0-9_]*\}?/i;
 const ENV_DUMP_BINS = new Set(["set", "export", "declare", "typeset"]);
+const PS_SECRET_ENV_RE = /\$\{?env:[A-Za-z0-9_]*(?:_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Za-z0-9_]*\}?/i;
+const PS_LIST_BINS = new Set(["get-childitem", "gci", "ls", "dir", "get-item", "gi", "get-content", "gc", "cat", "type"]);
+const RECURSIVE_DELETE_BINS = new Set(["rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
 const REPL_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "nodejs", "ruby", "irb", "perl", "php", "lua", "deno", "bun"]);
 const PATTERN_FIRST_BINS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk"]);
 /** Index of the pattern/program operand of grep, rg, sed or awk, or -1 when it is given by -e/-f or absent. */
@@ -816,6 +857,11 @@ function checkMiscCommand({ part, tokens, unwrapped, root }) {
     return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: `\`${bin}\` without names prints every variable, tokens included` };
   }
   if (SECRET_VAR_RE.test(part.replace(/'[^']*'/g, "''"))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command expands a variable whose name marks it as a secret (…_KEY, …TOKEN, …SECRET, …PASSWORD)" };
+  // Audit F33: PowerShell's `env:` drive and `$env:` variables.
+  if (PS_SECRET_ENV_RE.test(part.replace(/'[^']*'/g, "''"))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command reads an `$env:` variable whose name marks it as a secret" };
+  if (PS_LIST_BINS.has(bin) && args.some((a) => /^env:[\\/]?\*?$/i.test(a))) {
+    return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "listing the PowerShell `env:` drive prints every variable, tokens included" };
+  }
   if (bin === "gh") {
     if (lower[0] === "auth" && (lower[1] === "token" || lower.includes("--show-token") || (lower[1] === "status" && lower.includes("-t")))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "`gh auth token` prints the GitHub token" };
     if (lower[0] === "repo" && lower[1] === "delete") return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "`gh repo delete` deletes the repository" };
@@ -837,7 +883,7 @@ function checkMiscCommand({ part, tokens, unwrapped, root }) {
       (bin === "gcloud" && lower.includes("delete") && lower.some((a) => a === "projects" || a === "sql" || a === "clusters"))) {
     return { ruleId: REFUSAL_RULES.INFRA_DESTROY, reason: "this deletes a database, cluster resource, bucket or cloud project; the owner runs it by hand" };
   }
-  if (bin === "rm" && root && args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive")) {
+  if (RECURSIVE_DELETE_BINS.has(bin) && root && args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive" || /^-recurse$/i.test(a))) {
     for (const a of args.filter((x) => !x.startsWith("-"))) {
       const rel = path.relative(path.resolve(root), path.resolve(root, a)).split(path.sep).join("/");
       if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
@@ -1027,7 +1073,10 @@ export function classifyWriteRefusal(target, root, { hasDecision = false } = {})
       reason: `Blocked: ${target} is outside the workspace root (${baseRoot})${outside(lexRel, relRaw) ? "" : " through a symlink"}; modifying host or global harness files is refused.`,
     };
   }
-  for (const rel of lexRel === realRel ? [lexRel] : [lexRel, realRel]) {
+  const rels = lexRel === realRel ? [lexRel] : [lexRel, realRel];
+  // Audit F33: `AGENTS~1.MD` is judged as each protected path it can abbreviate.
+  rels.push(...expandShortRel(lexRel, [...loadProtectedPaths(baseRoot), ...BUILTIN_PROTECTED]));
+  for (const rel of rels) {
     const refusal = classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot);
     if (refusal) return refusal;
   }
@@ -1219,6 +1268,8 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
   }) ?? null;
 }
 
+const PS_EXEC_BINS = new Set(["iex", "invoke-expression", "start-process", "saps", "start-job", "sajb", "invoke-command", "icm"]);
+
 const TREE_SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"]);
 
 /** Audit F25: does a directory tree hold a secret-named file? Depth- and size-capped; a capped walk answers yes. */
@@ -1324,6 +1375,8 @@ export function sandboxRequirementFor(command, options = {}) {
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
       for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
+      // Audit F33: PowerShell evaluation and process launchers run commands the harness never sees.
+      if (PS_EXEC_BINS.has(bin)) return { result: wrap(`'${rawBin ?? bin}' runs a command the harness cannot inspect and requires OS sandbox confinement`, 0) };
       // Audit F25: a file name built at run time, or a read of a whole tree, cannot be checked by name.
       // A pipe inside backticks splits the part, so test the raw text; a false hit only means confinement.
       if (READER_MUTATOR_BINS.has(bin) && /\$\(|`/.test(part)) {

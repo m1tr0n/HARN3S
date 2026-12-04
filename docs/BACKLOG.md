@@ -14,7 +14,7 @@
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
 - [ ] F26: document a reference egress allowlist for containers running untrusted models.
 - [ ] F29: optional sandboxed mode for test runners and `npm install` (opt-in, measured FPR).
-- [ ] F33: verify 8.3 short names and `iex (iwr …)` on a real Windows runner; PowerShell-native sandbox wrapper.
+- [ ] F33 follow-up: run the short-name and PowerShell checks on a real Windows runner; PowerShell-native sandbox wrapper.
 - [ ] F19 follow-up: detect weakened assertions (not only removed test cases).
 
 ## Deferred from the Habr #1102544 review (2026-12-03; protected files, need owner approval)
