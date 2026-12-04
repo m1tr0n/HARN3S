@@ -9,8 +9,8 @@ export const ENV_DECL_BINS = new Set(["export", "local", "declare", "readonly", 
 export const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
 export const JS_EVAL_BINS = new Set(["node", "nodejs", "bun", "deno", "perl", "ruby", "tsx"]);
 export const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", ...JS_EVAL_BINS, "pwsh", "powershell", "cmd"]);
-export const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice"]);
-export const WRAPPER_VALUE_FLAGS = new Set(["sudo:-u", "sudo:-g", "env:-u", "env:-C", "nice:-n", "exec:-a"]);
+export const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice", "timeout", "stdbuf", "setsid", "ionice"]);
+export const WRAPPER_VALUE_FLAGS = new Set(["sudo:-u", "sudo:-g", "env:-u", "env:-C", "nice:-n", "exec:-a", "timeout:-s", "timeout:--signal", "timeout:-k", "timeout:--kill-after", "ionice:-c", "ionice:-n"]);
 export const DANGEROUS_ENV_VARS = new Set([
   "HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV",
   "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
@@ -249,6 +249,8 @@ export function unwrapCommandTokens(tokens) {
       if (base === "env" && (fl === "-S" || fl === "--split-string") && tokens[idx + 1]) { envSplitCmd = tokens[idx + 1]; idx += 2; }
       else idx += WRAPPER_VALUE_FLAGS.has(`${base}:${fl}`) ? 2 : 1;
     }
+    // `timeout [flags] DURATION cmd …` (audit F23): skip the duration operand too.
+    if (base === "timeout" && idx < tokens.length && /^\d/.test(tokens[idx])) idx++;
   }
   if (idx >= tokens.length) return { bin: "", rawBin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd };
   return { bin: baseBin(tokens[idx]), rawBin: tokens[idx], args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };

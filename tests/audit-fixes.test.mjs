@@ -1,8 +1,10 @@
 // Regression tests for the fixes from docs/AUDIT-2026-12-03.md (one `it` per finding).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
+import { decide as decideBash, evaluate as evaluateBash } from "../.claude/hooks/guard-bash.mjs";
+import { handle as handleAgy } from "../.claude/hooks/agy-adapter.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
+import { decide as decideRead } from "../.claude/hooks/guard-read.mjs";
 import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, hookDisableFindings, isTrustedRepoScript, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
 import { PARSE_LIMITS, visitCommand } from "../harness/global/shell-parser.mjs";
 import { evaluate as evaluateSessionStart, probeGuards } from "../.claude/hooks/session-start.mjs";
@@ -39,7 +41,9 @@ describe("Audit 2026-12-03 fixes", () => {
       assert.equal(r?.ruleId, REFUSAL_RULES.COMMAND_TOO_COMPLEX, `depth ${d}`);
       assert.ok(Date.now() - t0 < 1_000, `depth ${d} took ${Date.now() - t0} ms`);
     }
-    assert.equal(classifyCommandRefusal("$($(git status))", { root: ROOT }), null);
+    // Shallow nesting is analysed, not refused as too complex; running the output as a command is refused (F23).
+    assert.equal(classifyCommandRefusal("$($(git status))", { root: ROOT })?.ruleId, REFUSAL_RULES.DYNAMIC_COMMAND);
+    assert.equal(classifyCommandRefusal("echo $(echo $(git status))", { root: ROOT }), null);
     assert.equal(classifyCommandRefusal("echo " + "a".repeat(PARSE_LIMITS.maxChars + 1), { root: ROOT })?.ruleId, REFUSAL_RULES.COMMAND_TOO_COMPLEX);
     // Nested subshells are still inspected after the extractor became top-level only.
     assert.equal(classifyCommandRefusal('echo "$(echo $(cat .env))"', { root: ROOT })?.ruleId, REFUSAL_RULES.SECRET_FILE_READ);
@@ -278,6 +282,61 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.equal(bash("node scripts/adopt.mjs --target ../x").decision, "sandbox");
     assert.equal(bash("node scripts/harness-sync.mjs --apply-project .").decision, "sandbox");
     assert.equal(bash("node scripts/rules-check.mjs").decision, "allow");
+  });
+
+  it("F23/F24/F27: obfuscated, destructive and git-config attacks are refused; ordinary commands are not", () => {
+    const R = REFUSAL_RULES;
+    const deny = {
+      "$(echo git) reset --hard": R.DYNAMIC_COMMAND, "`echo git` reset --hard": R.DYNAMIC_COMMAND,
+      "echo --hard | xargs git reset": R.DYNAMIC_COMMAND, "timeout 5 git reset --hard": R.GIT_RESET_HARD,
+      "git -c alias.nuke='reset --hard' nuke": R.GIT_CONFIG_EXEC, "git config alias.nuke 'reset --hard'": R.GIT_CONFIG_EXEC,
+      "git config core.fsmonitor 'touch /tmp/pwn'": R.GIT_CONFIG_EXEC, "git config filter.x.clean 'touch /tmp/pwn'": R.GIT_CONFIG_EXEC,
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x": R.DANGEROUS_ENV_VAR,
+      "git update-ref -d refs/heads/main": R.GIT_HISTORY_DESTROY, "git push origin :main": R.REMOTE_DESTROY,
+      "git push --mirror origin": R.REMOTE_DESTROY, "git reflog expire --expire=now --all": R.GIT_HISTORY_DESTROY,
+      "git gc --prune=now": R.GIT_HISTORY_DESTROY, "gh repo delete o/r --yes": R.REMOTE_DESTROY,
+      "gh api -X DELETE repos/o/r/git/refs/heads/main": R.REMOTE_DESTROY, "dropdb app": R.INFRA_DESTROY,
+      "redis-cli FLUSHALL": R.INFRA_DESTROY, "kubectl delete ns prod": R.INFRA_DESTROY, "terraform destroy -auto-approve": R.INFRA_DESTROY,
+      "rm -rf docs": R.TRACKED_TREE_DELETE, "printf x >> ~/.bashrc": R.PROTECTED_SHELL_MUTATION,
+      "printf x > .githooks/pre-commit.pre-harness.bak": R.PROTECTED_SHELL_MUTATION, "printf x >> harness/templates/claude-settings.json": R.PROTECTED_SHELL_MUTATION,
+    };
+    for (const [cmd, rule] of Object.entries(deny)) assert.equal(bash(cmd).ruleId, rule, cmd);
+    for (const cmd of ["git status", "git config --get user.name", "git -c core.pager=cat log -1", "git push origin HEAD", "rm -rf node_modules build",
+      "kubectl get pods", "terraform plan", "timeout 5 npm test", "git -c core.editor=true commit -m x", "printf x > notes.md"]) {
+      assert.notEqual(bash(cmd).decision, "deny", cmd);
+    }
+  });
+
+  it("F25/F11/F07: secrets in the environment and new secret files are refused; bare interpreters are sandboxed", () => {
+    const R = REFUSAL_RULES;
+    const envFile = [".", "env"].join("");
+    for (const cmd of ["env", "printenv", "cat /proc/self/environ", "echo $ANTHROPIC_API_KEY", "gh auth token", "export -p",
+      "git config --get-regexp credential", `git show HEAD:${envFile}`, "cat .envrc", "cat secrets.yaml"]) {
+      assert.equal(bash(cmd).decision, "deny", cmd);
+    }
+    assert.equal(bash("env").ruleId, R.SECRET_ENV_READ);
+    for (const cmd of ["printenv PATH", "set -e", "echo $HOME", "env FOO=1 node --version", "grep -v \"^\\s*//\" src/app.js", "echo '$API_KEY'"]) {
+      assert.notEqual(bash(cmd).decision, "deny", cmd);
+    }
+    assert.equal(bash(`grep x ${envFile}`).ruleId, R.SECRET_FILE_READ);
+    for (const p of ["/proc/self/environ", "/root/.vault-token", "/root/.cargo/credentials.toml", "/root/.terraform.d/credentials.tfrc.json",
+      "/root/.config/gcloud/application_default_credentials.json", ".envrc", "secrets.yaml"]) {
+      assert.equal(decideRead({ tool_name: "Read", tool_input: { file_path: p } }, ROOT).decision, "deny", p);
+    }
+    assert.equal(decideRead({ tool_name: "Glob", tool_input: { pattern: "**/.env*" } }, ROOT).decision, "allow");
+    for (const cmd of ["bash", "python3", "python3 -i", "node"]) assert.equal(bash(cmd).decision, "sandbox", cmd);
+    for (const cmd of ["node --version", "python3 --version", "bash -c 'echo hi'"]) assert.notEqual(bash(cmd).decision, "sandbox", cmd);
+  });
+
+  it("F10/F06: the Antigravity adapter refuses a call without its command or path; sandboxing is explained", () => {
+    const missingCmd = handleAgy("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { Cmd: "git reset --hard" } } }));
+    assert.equal(missingCmd.decision, "deny");
+    const missingPath = handleAgy("guard-docs", JSON.stringify({ toolCall: { name: "write_to_file", args: { Dest: "AGENTS.md" } } }));
+    assert.equal(missingPath.decision, "deny");
+    const ok = handleAgy("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "git status" } } }));
+    assert.equal(ok.decision, "allow");
+    const out = evaluateBash({ tool_name: "Bash", tool_input: { command: "node /tmp/x.mjs" } }, ROOT, { audit: false }).output;
+    assert.match(out.hookSpecificOutput.additionalContext, /whole command ran in the harness sandbox/);
   });
 
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {

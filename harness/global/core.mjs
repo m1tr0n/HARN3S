@@ -69,6 +69,14 @@ export const REFUSAL_RULES = Object.freeze({
   WRITE_PROTECTED_NOT_NAMED: "WRITE_PROTECTED_NOT_NAMED",
   HOOKS_DISABLE: "HOOKS_DISABLE",
   SANDBOX_WRAP_DISABLED: "SANDBOX_WRAP_DISABLED",
+  // Audit fix 7 (F23–F25, F27).
+  DYNAMIC_COMMAND: "DYNAMIC_COMMAND",
+  GIT_CONFIG_EXEC: "GIT_CONFIG_EXEC",
+  GIT_HISTORY_DESTROY: "GIT_HISTORY_DESTROY",
+  REMOTE_DESTROY: "REMOTE_DESTROY",
+  INFRA_DESTROY: "INFRA_DESTROY",
+  TRACKED_TREE_DELETE: "TRACKED_TREE_DELETE",
+  SECRET_ENV_READ: "SECRET_ENV_READ",
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -157,7 +165,7 @@ export function loadProtectedPaths(root) {
 // --- 2. Secrets Classification ----------------------------------------------
 
 const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
-const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?)$/i;
+const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?|\.cargo\/credentials(?:\.toml)?|\.terraform\.d\/credentials\.tfrc\.json|\.config\/gcloud\/(?:application_default_credentials\.json|credentials\.db|access_tokens\.db)|proc\/(?:self|thread-self|\d+)\/environ)$/i;
 const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
 
 /** Strips Windows NTFS Alternate Data Stream suffixes (`::$DATA`, `:stream`) and trailing dots/spaces on every path segment while preserving drive letters and `.`/`..`. */
@@ -191,7 +199,8 @@ export function isSecretName(name) {
   if (!base) return false;
   if (/^\*?\.env\b/i.test(base) || /^\.env\*/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
   if (/^id_(?:\*|(?:rsa|dsa|ecdsa|ed25519)(?:\*|\..*)?)$/i.test(base) && !/\.pub$/i.test(base)) return true;
-  return /^\.(npmrc|pypirc|netrc)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base);
+  return /^\.(npmrc|pypirc|netrc|envrc|vault-token)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base) ||
+    /^secrets?\.(?:ya?ml|json|toml)$/i.test(base); // audit F25
 }
 
 const GLOB_META_RE = /[*?[\]]/;
@@ -279,7 +288,9 @@ export function extractReadCandidates(toolName, input = {}) {
   const name = String(toolName ?? ""), candidates = [];
   for (const [k, v] of Object.entries(input ?? {})) {
     if (k === "Query" || k === "query") continue;
-    if (k.toLowerCase() === "pattern" && name !== "Glob" && name !== "find_by_name" && typeof v === "string" && !/[/*\\]/.test(v)) continue;
+    // A Glob pattern lists file names, it does not read contents (audit F07: `**/.env*` was refused).
+    if (k.toLowerCase() === "pattern" && (name === "Glob" || name === "find_by_name")) continue;
+    if (k.toLowerCase() === "pattern" && typeof v === "string" && !/[/*\\]/.test(v)) continue;
     for (const item of typeof v === "string" ? [v] : Array.isArray(v) ? v : []) {
       if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
     }
@@ -374,7 +385,7 @@ function tokenTargets(token, root) {
   if (GLOB_CHARS_RE.test(norm)) {
     if (!root) return { rels: [], glob: null };
     const relGlob = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
-    return { rels: [], glob: relGlob.startsWith("..") ? null : globToRegExp(relGlob) };
+    return { rels: [], glob: relGlob.startsWith("..") ? null : globToRegExp(relGlob), globRel: relGlob };
   }
   const rels = [];
   const lexical = resolveRelToken(token, root);
@@ -388,14 +399,26 @@ function tokenTargets(token, root) {
   return { rels, glob: null };
 }
 
+/** Directories whose every file is protected: git hooks and the templates new projects are built from (audit F27). */
+export const PROTECTED_DIRS = Object.freeze([".githooks/", "harness/templates/"]);
+const protectedDirOf = (rel) => PROTECTED_DIRS.find((d) => String(rel).toLowerCase().startsWith(d)) ?? null;
+
 const findProtectedHit = (tok, protectedList, root) => {
-  const { rels, glob } = tokenTargets(tok, root);
-  if (glob) return protectedList.find((t) => glob.test(t.replace(/^\.\//, ""))) ?? null;
-  return rels.length ? protectedList.find((t) => rels.includes(t.replace(/^\.\//, "").toLowerCase())) ?? null : null;
+  const { rels, glob, globRel } = tokenTargets(tok, root);
+  const dirs = protectedList.length > 0;
+  if (glob) {
+    const literal = String(globRel ?? "").split(/[*?[]/)[0];
+    return protectedList.find((t) => glob.test(t.replace(/^\.\//, ""))) ?? (dirs && protectedDirOf(literal) ? globRel : null);
+  }
+  if (!rels.length) return null;
+  return protectedList.find((t) => rels.includes(t.replace(/^\.\//, "").toLowerCase())) ?? (dirs ? rels.find((r) => protectedDirOf(r)) ?? null : null);
 };
 
 /** Claude Code settings in the home directory that can switch hooks off (audit F21); the shell may not write them. */
-const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude.json"];
+const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude.json",
+  // Start-up files: code written here runs in every later shell or session (audit F27).
+  ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", ".config/fish/config.fish",
+  ".ssh/authorized_keys", ".ssh/config", ".gitconfig", ".config/git/config"];
 function homeHookFileHit(token) {
   const home = os.homedir().replace(/\\/g, "/");
   const raw = expandHomePath(stripNtfsArtifacts(String(token ?? "")).replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
@@ -585,12 +608,24 @@ const GIT_SIMPLE_RULES = [
   ["add", (r) => r.some((w) => /^-[a-z]*[au]/.test(w) || w === "--all" || w === "--update" || isTreeWildcard(w)), REFUSAL_RULES.GIT_MASS_STAGE, "`git add .` / `-A` / `-u` stages secrets and stray files; stage files by name"],
 ];
 
+// Git config keys whose value git runs as a program, or that redirect commands (audit F23, F27).
+const GIT_EXEC_KEY_RE = /^(?:core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|filter\.[^.]+\.(?:clean|smudge|process)|diff\.[^.]+\.(?:textconv|command)|merge\.[^.]+\.driver|alias\..+|credential\.(?:.+\.)?helper|uploadpack\.packobjectshook|pager\..+|interactive\.difffilter|init\.templatedir|include\.path|includeif\..+\.path)$/i;
+const GIT_HARMLESS_PROGRAM_RE = /^(?:true|:|cat|less|more)$/;
+const gitExecKeyRefusal = (key, value) =>
+  GIT_EXEC_KEY_RE.test(key) && !(value !== undefined && /^(?:core\.(?:pager|editor)|sequence\.editor|pager\..+)$/i.test(key) && GIT_HARMLESS_PROGRAM_RE.test(String(value).trim()))
+    ? { ruleId: REFUSAL_RULES.GIT_CONFIG_EXEC, reason: `git config key \`${key}\` makes git run a program or redirect a command; set it by hand if it is really needed` }
+    : null;
+const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "-l", "--list", "--get-urlmatch", "get", "list"]);
+const GIT_SECRET_KEY_RE = /credential|extraheader|token|password|passwd|secret/i;
+
 function checkGitCommand(parsedGit, protectedList, root) {
   for (const kv of parsedGit.overrides) {
     const eq = kv.indexOf("=");
     if (eq !== -1 && kv.slice(0, eq).trim().toLowerCase() === "core.hookspath" && kv.slice(eq + 1).trim() !== ".githooks") {
       return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "overriding `core.hooksPath` via `git -c` disables pre-commit enforcement" };
     }
+    const key = (eq === -1 ? kv : kv.slice(0, eq)).trim(), why = gitExecKeyRefusal(key, eq === -1 ? undefined : kv.slice(eq + 1));
+    if (why) return why;
   }
   const git = parsedGit.args;
   if (git.length === 0) return null;
@@ -599,6 +634,25 @@ function checkGitCommand(parsedGit, protectedList, root) {
   if (sub === "push") {
     if (restLower.includes("--no-verify")) return { ruleId: REFUSAL_RULES.GIT_PUSH_NO_VERIFY, reason: "`--no-verify` bypasses verification hooks" };
     if (restLower.some((w) => /^-[a-z]*f/.test(w) || w.startsWith("--force") || /^\+[^+]/.test(w))) return { ruleId: REFUSAL_RULES.GIT_FORCE_PUSH, reason: "a force-push rewrites shared history" };
+    // Audit F24: deleting or mirroring remote refs.
+    if (restLower.some((w) => w === "--delete" || w === "-d" || w === "--mirror" || w === "--prune" || /^:[^:]/.test(w))) {
+      return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "this push deletes or overwrites refs on the remote (`--delete`, `:branch`, `--mirror`, `--prune`)" };
+    }
+  }
+  if (sub === "update-ref" && restLower.some((w) => w === "-d" || w === "--stdin")) return { ruleId: REFUSAL_RULES.GIT_HISTORY_DESTROY, reason: "`git update-ref -d` deletes a ref without a safety check" };
+  if (sub === "reflog" && (restLower[0] === "delete" || (restLower[0] === "expire" && restLower.some((w) => /^--expire(?:-unreachable)?=(?:now|all|0)/.test(w))))) {
+    return { ruleId: REFUSAL_RULES.GIT_HISTORY_DESTROY, reason: "expiring the reflog now removes the only way back to lost commits" };
+  }
+  if (sub === "gc" && restLower.some((w) => w === "--prune=now" || w === "--prune=all")) return { ruleId: REFUSAL_RULES.GIT_HISTORY_DESTROY, reason: "`git gc --prune=now` deletes unreachable commits immediately" };
+  if (sub === "config") {
+    const reading = restLower.some((w) => GIT_CONFIG_READ_FLAGS.has(w));
+    const pos = rest.filter((w) => !w.startsWith("-") && !["set", "add", "unset"].includes(w.toLowerCase()));
+    if (reading && pos.some((w) => GIT_SECRET_KEY_RE.test(w))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "reading credential settings from git config can print tokens" };
+    if (!reading && pos.length >= 1) { const why = gitExecKeyRefusal(pos[0], pos[1]); if (why) return why; }
+  }
+  if (sub === "show" || sub === "cat-file") {
+    // `git show HEAD:.env` prints a secret file from history (audit F25).
+    if (rest.some((w) => { const i = w.indexOf(":"); return i > -1 && isSecretPath(w.slice(i + 1)); })) return { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ };
   }
   if (sub === "commit") {
     for (let i = 0; i < rest.length && rest[i] !== "--"; i++) {
@@ -717,7 +771,82 @@ function checkPsEncodedCommandRefusal(bin, args) {
 
 function checkDangerousEnv(tokens, { bin, args, argOffset }) {
   const list = [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args.filter((a) => !a.startsWith("-")) : [])];
-  for (const tok of list) { const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok); if (m && DANGEROUS_ENV_VARS.has(m[1])) return { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${m[1]}\` bypasses sandbox or preloads untrusted code` }; }
+  for (const tok of list) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok);
+    if (m && (DANGEROUS_ENV_VARS.has(m[1]) || GIT_EXEC_ENV_RE.test(m[1]))) return { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${m[1]}\` bypasses sandbox, git hooks or preloads untrusted code` };
+  }
+  return null;
+}
+// `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` inject any git config, including hooks and programs (audit F27).
+const GIT_EXEC_ENV_RE = /^GIT_(?:CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d+|VALUE_\d+)|CONFIG|SSH|EXTERNAL_DIFF|PROXY_COMMAND|EXEC_PATH|TEMPLATE_DIR)$/;
+
+// Audit F25: names of variables that hold credentials.
+const SECRET_VAR_RE = /\$\{?[A-Za-z0-9_]*(?:_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Za-z0-9_]*\}?/i;
+const ENV_DUMP_BINS = new Set(["set", "export", "declare", "typeset"]);
+const REPL_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "nodejs", "ruby", "irb", "perl", "php", "lua", "deno", "bun"]);
+const PATTERN_FIRST_BINS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk"]);
+/** Index of the pattern/program operand of grep, rg, sed or awk, or -1 when it is given by -e/-f or absent. */
+function patternOperandIndex(bin, args) {
+  if (!PATTERN_FIRST_BINS.has(bin)) return -1;
+  if (args.some((a) => a === "-e" || a === "-f" || a === "--regexp" || a === "--file" || a.startsWith("--regexp=") || a.startsWith("--expression") || a === "--file")) return -1;
+  const valueFlags = new Set(["-A", "-B", "-C", "-m", "--max-count", "-g", "--glob", "-t", "--type", "-F", "-v", "--assign"].filter((f) => !(f === "-v" && bin !== "awk" && bin !== "gawk") && !(f === "-F" && bin !== "awk" && bin !== "gawk")));
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") return i + 1 < args.length ? i + 1 : -1;
+    if (a.startsWith("-")) { if (valueFlags.has(a)) i++; continue; }
+    return i;
+  }
+  return -1;
+}
+
+/** Destructive remote, infrastructure and data commands, secret dumps and dynamic command names (audit F23–F25). */
+function checkMiscCommand({ part, tokens, unwrapped, root }) {
+  const { bin, args, rawBin } = unwrapped;
+  const lower = args.map((a) => a.toLowerCase());
+  const firstReal = tokens.find((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
+  if (/^(?:\$\(|`)/.test(String(rawBin ?? "")) || (!bin && /^(?:\$\(|`)/.test(String(firstReal ?? "")))) {
+    return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: "the command name is computed at run time (`$(…)` or backticks), so the harness cannot tell what runs; write the command out" };
+  }
+  if (!bin && !unwrapped.envSplitCmd && firstReal && baseBin(firstReal) === "env") return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "printing the whole environment exposes tokens and keys; print the one non-secret variable you need" };
+  if (bin === "printenv" && (args.filter((a) => !a.startsWith("-")).length === 0 || args.some((a) => SECRET_VAR_RE.test(`$${a}`)))) {
+    return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "printing the whole environment or a secret variable exposes tokens and keys" };
+  }
+  if (ENV_DUMP_BINS.has(bin) && (args.length === 0 || (args.every((a) => a.startsWith("-")) && args.some((a) => /^-[a-z]*[px]/.test(a)) && bin !== "set"))) {
+    return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: `\`${bin}\` without names prints every variable, tokens included` };
+  }
+  if (SECRET_VAR_RE.test(part.replace(/'[^']*'/g, "''"))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command expands a variable whose name marks it as a secret (…_KEY, …TOKEN, …SECRET, …PASSWORD)" };
+  if (bin === "gh") {
+    if (lower[0] === "auth" && (lower[1] === "token" || lower.includes("--show-token") || (lower[1] === "status" && lower.includes("-t")))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "`gh auth token` prints the GitHub token" };
+    if (lower[0] === "repo" && lower[1] === "delete") return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "`gh repo delete` deletes the repository" };
+    if (lower[0] === "api" && lower.some((a, i) => /^(?:-x|--method)=?delete$/.test(a) || ((a === "-x" || a === "--method") && lower[i + 1] === "delete") || a === "-xdelete")) {
+      return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "a DELETE through `gh api` removes data on GitHub" };
+    }
+  }
+  if (bin === "xargs" || bin === "parallel") {
+    const gi = args.findIndex((a) => baseBin(a) === "git");
+    const sub = gi > -1 ? args.slice(gi + 1).find((a) => !a.startsWith("-"))?.toLowerCase() : null;
+    if (sub && ["reset", "clean", "checkout", "restore", "push", "branch", "update-ref", "rm", "stash", "reflog", "gc", "config", "switch"].includes(sub)) {
+      return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: `\`${bin} git ${sub}\` takes its arguments from input the harness cannot see; run the git command directly` };
+    }
+  }
+  if (bin === "dropdb" || (bin === "redis-cli" && lower.some((a) => a === "flushall" || a === "flushdb")) ||
+      ((bin === "kubectl" || bin === "oc") && lower[0] === "delete" && lower.some((a) => ["ns", "namespace", "namespaces", "--all", "-a", "--all-namespaces"].includes(a))) ||
+      ((bin === "terraform" || bin === "tofu") && (lower[0] === "destroy" || (lower[0] === "apply" && lower.includes("-destroy")))) ||
+      (bin === "aws" && lower[0] === "s3" && (lower[1] === "rb" || (lower[1] === "rm" && lower.includes("--recursive")))) ||
+      (bin === "gcloud" && lower.includes("delete") && lower.some((a) => a === "projects" || a === "sql" || a === "clusters"))) {
+    return { ruleId: REFUSAL_RULES.INFRA_DESTROY, reason: "this deletes a database, cluster resource, bucket or cloud project; the owner runs it by hand" };
+  }
+  if (bin === "rm" && root && args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive")) {
+    for (const a of args.filter((x) => !x.startsWith("-"))) {
+      const rel = path.relative(path.resolve(root), path.resolve(root, a)).split(path.sep).join("/");
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      const r = spawnSync("git", ["ls-files", "-z", "--", rel], { cwd: root, encoding: "utf8", timeout: 1500, maxBuffer: 1 << 16 });
+      const inside = rel === "." ? () => true : (f) => f.toLowerCase().startsWith(`${rel.replace(/\/+$/, "").toLowerCase()}/`);
+      if (r.status === 0 && r.stdout && r.stdout.split("\0").some((f) => f && inside(f))) {
+        return { ruleId: REFUSAL_RULES.TRACKED_TREE_DELETE, reason: `\`rm -r ${a}\` deletes a directory with tracked files and any uncommitted changes in it; use \`git rm -r\` so the change is reviewable` };
+      }
+    }
+  }
   return null;
 }
 
@@ -821,13 +950,15 @@ export function classifyCommandRefusal(command, options = {}) {
           result: {
             ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION,
             reason: protHit.startsWith("~/")
-              ? `${protHit} holds Claude Code settings that can switch harness hooks off; only the owner changes it, by hand`
+              ? `${protHit} decides what runs in later sessions or shells (agent settings, shell start-up, SSH or git config); only the owner changes it, by hand`
               : `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
           },
         };
       }
       const git = normalizeGitSubcommand(unwrapped);
       if (git) { const gitRefusal = checkGitCommand(git, protectedList, root); if (gitRefusal) return { result: gitRefusal }; }
+      const miscRefusal = checkMiscCommand({ part, tokens, unwrapped, root });
+      if (miscRefusal) return { result: miscRefusal };
       const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
       if (sbxWhy) return { result: { ruleId: REFUSAL_RULES.SANDBOX_FLAGS_INVALID, reason: sbxWhy } };
       const rmWhy = checkRmCommand(bin, args);
@@ -844,9 +975,11 @@ export function classifyCommandRefusal(command, options = {}) {
       for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretPath(deobfuscatePsToken(tokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (winTokens) for (let i = 0; i < winTokens.length - 1; i++) if (winTokens[i] === "<" && isSecretPath(deobfuscatePsToken(winTokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
+      // The first operand of grep/sed/awk is a pattern or program, not a path (audit F07).
+      const patIdx = patternOperandIndex(bin, args);
       const hasSecretArg =
-        (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && isSecretArg(a))) ||
-        (winUnwrapped?.bin && !SECRET_PRINT_SAFE_BINS.has(winUnwrapped.bin) && winUnwrapped.args.some((a, i) => i !== sbxIdx && isSecretArg(a)));
+        (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a))) ||
+        (winUnwrapped?.bin && !SECRET_PRINT_SAFE_BINS.has(winUnwrapped.bin) && winUnwrapped.args.some((a, i) => i !== sbxIdx && i !== patternOperandIndex(winUnwrapped.bin, winUnwrapped.args) && isSecretArg(a)));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
@@ -913,7 +1046,7 @@ function classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot) {
       reason: `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`,
     };
   }
-  if (rel.toLowerCase() !== "docs/decisions.md" && loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase())) {
+  if (rel.toLowerCase() !== "docs/decisions.md" && (protectedDirOf(rel) || loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase()))) {
     const approval = typeof hasDecision === "function" ? hasDecision() : hasDecision;
     if (!approval) {
       return {
@@ -1144,6 +1277,10 @@ export function sandboxRequirementFor(command, options = {}) {
       if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
       if ((bin === "source" || bin === ".") && args[0] && !isTrustedRepoScript(args[0], root, cwd)) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
+      // Audit F11: a bare interpreter reads its commands from input the harness never sees.
+      if (REPL_BINS.has(bin) && args.every((a) => a === "-i" || a === "--interactive" || a === "-" || a === "-l" || a === "--login")) {
+        return { result: wrap(`an interactive '${bin}' runs commands the harness cannot inspect and requires OS sandbox confinement`, argOffset) };
+      }
       if (SCRIPT_INTERPRETER_BINS.has(bin) && tokens.some((t, i) => /^0?<$/.test(t) && tokens[i + 1] !== "/dev/null")) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
       if (bin === "eval" || isInlineEvalCommand(bin, args)) {
         const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0 || INLINE_RUNTIME_RE.test(args.join(" "));

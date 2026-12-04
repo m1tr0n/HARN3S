@@ -156,6 +156,8 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
       anomaly = safeAnomaly(root, verdict.sessionId, { hook: "guard-bash", tool: verdict.tool, decision: "sandbox", command: verdict.command });
       safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-bash", tool: verdict.tool, decision: "sandbox", ruleId: verdict.ruleId, reason: verdict.rawReason, command: verdict.command, sandboxMode: verdict.sandboxMode, durationMs: performance.now() - t0 }, root);
     }
+    // Audit F06: the model must know the whole command ran confined, or it misreads the failures.
+    const note = `The whole command ran in the harness sandbox (${verdict.rawReason}): writes outside the workspace, ~/.gitconfig and other home files are denied there, and network may be off. "Permission denied" from any part of it is the sandbox. Run the parts that need no sandbox as separate commands.`;
     return {
       status: 0,
       output: {
@@ -164,7 +166,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
           permissionDecision: "allow",
           permissionDecisionReason: verdict.reason,
           updatedInput: { ...(payload?.tool_input ?? {}), command: verdict.wrappedCommand },
-          ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
+          additionalContext: anomaly?.warning ? `${note}\n${anomaly.warning}` : note,
         },
       },
     };

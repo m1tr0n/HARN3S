@@ -125,7 +125,8 @@ export function toClaudeInput(hook, payload) {
     case "after-docs": {
       const name = payload?.toolCall?.name ?? "";
       const isWrite = name === "write_file" || name === "write_to_file" || name === "Write" || !name;
-      return { tool_name: isWrite ? "Write" : "Edit", tool_input: { file_path: targetOf(payload) }, session_id, shell: "antigravity" };
+      // Pass the new text too, so guard-docs can refuse a write that switches hooks off (audit F21).
+      return { tool_name: isWrite ? "Write" : "Edit", tool_input: { ...(payload?.toolCall?.args ?? {}), file_path: targetOf(payload) }, session_id, shell: "antigravity" };
     }
     case "handoff":
       return {
@@ -280,6 +281,13 @@ export function handle(hook, raw) {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", ...(envSub ? { actor: "sub" } : {}), reason: FAIL_CLOSED_REASON, durationMs: performance.now() - t0 }, ROOT);
       return deny(FAIL_CLOSED_REASON);
+    }
+    // Audit F10: a guarded call whose command or target cannot be found is refused, not allowed.
+    const missing = hook === "guard-bash" ? !String(commandOf(payload) ?? "").trim() : hook === "guard-docs" ? !String(targetOf(payload) ?? "").trim() : false;
+    if (missing && payload.toolCall) {
+      const why = `${FAIL_CLOSED_REASON}: the ${hook === "guard-bash" ? "command" : "target path"} field of ${payload.toolCall?.name ?? "the tool call"} was not found`;
+      safeAudit({ hook, shell: "antigravity", tool: hook, decision: "deny", ...(envSub ? { actor: "sub" } : {}), reason: why, durationMs: performance.now() - t0 }, ROOT);
+      return deny(why);
     }
   } else {
     try {

@@ -177,7 +177,7 @@ export function createUniversalChecks(root = ROOT) {
         if (!exists("docs/PROTECTED.txt")) return "missing docs/PROTECTED.txt";
         if (protectedList().length === 0) return "docs/PROTECTED.txt lists no paths (audit F32)";
         // Per-user files are protected when present but need not exist (audit F21).
-        const mayBeAbsent = new Set([".claude/settings.local.json"]);
+        const mayBeAbsent = new Set([".claude/settings.local.json", "scripts/project-rules.ts"]);
         const missing = protectedList().filter((p) => !exists(p) && !mayBeAbsent.has(p));
         return missing.length ? `listed but absent: ${missing.join(", ")}` : null;
       },

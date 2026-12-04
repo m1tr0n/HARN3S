@@ -15,6 +15,7 @@ docs/CONSTRAINTS.md
 docs/CODING-STANDARDS.md
 scripts/rules-check.mjs
 scripts/project-rules.mjs
+scripts/project-rules.ts
 docs/PROTECTED.txt
 
 # The harness itself.
