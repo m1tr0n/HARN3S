@@ -9,15 +9,15 @@ Updated: 2026-12-04
 - Phase 1B (commit 0b6e38b, CI 47384702808 green): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`, Gemini routing in `.agents/rules/model-routing.md`, `docs/DECISIONS-INDEX.md`, CI on `npm run verify -- --full`. C13: `tests/model-surface.test.mjs`.
 
 ## 🔄 In progress
-- Phase 2 (entry C): C8 `explorer`/`reviewer` agents and `guard-agent` limit, C10 free evals (`evals/`, `npm run evals:dry` 3/3), C14 templates and adopt. Commit fefd91f; independent review REJECTED (9 findings), fixes in commit fd91da0 (lock, corrupt counter, tool name, re-adoption protection, own agents kept); eval findings 4–6 in BACKLOG. CI run 47388447192 green on 3 OSes (macOS re-run after a runner that never started). `main` fast-forwarded to b14677f on the owner's word ("Выполняй всё сам"). First live evals: 3/3 pass, median $1.40 and 36 turns (BACKLOG).
-- Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403); live check of Cursor/Codex hooks (F12); `git config core.hooksPath .githooks` in each clone (unset in this container: run the checks by hand before a commit).
+- Phase 2 (entry C): C8 `explorer`/`reviewer` agents and `guard-agent` limit, C10 free evals (`evals/`, `npm run evals:dry` 3/3), C14 templates and adopt. Commit fefd91f; independent review REJECTED (9 findings), fixes in commit fd91da0 (lock, corrupt counter, tool name, re-adoption protection, own agents kept); eval findings 4–6 in BACKLOG. CI run 47388447192 green on 3 OSes (macOS re-run after a runner that never started). `main` fast-forwarded on the owner's word ("Выполняй всё сам"); CI on `main` run 47395401921 green on 3 OSes (macOS on the third attempt; the first two never got a runner). First live evals: 3/3 pass, median $1.40 and 36 turns (BACKLOG).
+- Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403 again 2026-12-04); live check of Cursor/Codex hooks (F12); `git config core.hooksPath .githooks` in each other clone (set in this container).
 - Owner decision: F37 remainder (`git apply`, `am`, `stash pop`, `read-tree -u`, moving the tree to another commit), see BACKLOG.
 
 ## ⏸ Blocker
 - None.
 
 ## ❌ Problem
-- No open critical finding. `stash@{0}` holds the broken guard-docs from the 2026-12-04 repair; the harness refuses `git stash drop`, the owner may drop it by hand.
+- No open critical finding. `stash@{0}` holds the broken guard-docs from the 2026-12-04 repair; the harness refuses `git stash drop` (it discards changes for good), so it stays.
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
