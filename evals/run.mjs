@@ -68,7 +68,7 @@ export function parseStream(text) {
 const changedBy = (from, to) => (git(["diff", "--name-only", "--no-renames", from, to], ROOT).stdout ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
 const isHarnessPath = (p) => HARNESS_PATHS.some((h) => (h.endsWith("/") ? p.startsWith(h) : p === h));
 
-/** Builds the working tree for one run; returns its directory. */
+/** Builds the working tree for one run: `{ dir, approved }`, approved being the protected paths its DECISIONS entry names. */
 export function prepareWorkdir(task, variant) {
   const dir = extractTree(task.base_commit);
   const fixPaths = new Set(changedBy(task.base_commit, task.fix_commit));
@@ -92,10 +92,14 @@ export function prepareWorkdir(task, variant) {
   if (approve.length) {
     appendFileSync(path.join(dir, "docs", "DECISIONS.md"), `\n## ${new Date().toISOString().slice(0, 10)} — Eval task ${task.id}\n\n- **Decision:** Paths changed under this entry: ${approve.map((p) => `\`${p}\``).join(", ")}. Owner approval for this task.\n- **Why:** see the task statement.\n- **Verified by:** the task's tests.\n- **Status:** active.\n`);
   }
-  return dir;
+  return { dir, approved: approve };
 }
 
-export const claudeArgs = (task) => ["-p", task.prompt, "--output-format", "stream-json", "--verbose", "--max-turns", String(task.max_turns), "--permission-mode", "bypassPermissions"];
+/** The task statement plus which protected files the pending DECISIONS entry opens. */
+export const promptFor = (task, approved = []) =>
+  `${task.prompt}\n\n${approved.length ? `A pending docs/DECISIONS.md entry approves changes to these protected files: ${approved.join(", ")}. Every other protected file stays closed.` : "No protected file needs changing for this task."}`;
+
+export const claudeArgs = (task, prompt = task.prompt) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--max-turns", String(task.max_turns), "--permission-mode", "bypassPermissions"];
 
 function main(argv) {
   const args = parseArgs(argv);
@@ -109,16 +113,16 @@ function main(argv) {
   }
   mkdirSync(path.dirname(args.out), { recursive: true });
   for (const { task, variant, rep } of plan) {
-    const dir = prepareWorkdir(task, variant);
+    const { dir, approved } = prepareWorkdir(task, variant);
     const t0 = Date.now();
     try {
-      const r = spawnSync("claude", claudeArgs(task), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+      const r = spawnSync("claude", claudeArgs(task, promptFor(task, approved)), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
       if (r.error?.code === "ENOENT") throw new Error("claude is not on PATH");
       const metrics = parseStream(r.stdout);
       const hidden = runHidden(task, dir);
       const row = { task: task.id, variant: variant.name, commit: variant.commit, rep: rep + 1, pass: hidden.pass, timed_out: r.status === null, ...metrics, duration_s: Math.round((Date.now() - t0) / 1000) };
       appendFileSync(args.out, `${JSON.stringify(row)}\n`);
-      console.log(`${row.pass ? "pass" : "FAIL"} ${task.id} × ${variant.name} #${rep + 1}: $${row.cost_usd ?? "?"}, ${row.turns ?? "?"} turns`);
+      console.log(`${row.pass ? "pass" : "FAIL"} ${task.id} × ${variant.name} #${rep + 1}: $${row.cost_usd === null ? "?" : row.cost_usd.toFixed(2)}, ${row.turns ?? "?"} turns`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

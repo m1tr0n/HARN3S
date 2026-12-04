@@ -347,3 +347,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** a wider lock timeout in core (every state file would wait longer; the guard needs a refusal, not a longer wait); overwriting the project's list from the template (drops the project's own entries).
 - **Verified by:** new unit tests in `tests/plan-opus-5-5.test.mjs`: a held lock, four unreadable counters (left as they were), three non-agent tools uncounted, and a Go project re-adopted after the phase 2 lines were removed from its list (all four restored once, the project's own entry and its own explorer agent kept); `npm test` and `npm run verify -- --full` as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-04 — The start-up self-check covers the sub-agent guard; the global harness gets no sub-agent limit
+
+- **Decision:** Path changed under this entry: `.claude/hooks/session-start.mjs`; outside the protected list `evals/` and the tests. The start-up self-check (audit F09) also runs the sub-agent guard when the project has it or its settings name it, with `HARNESS_MAX_SUBAGENTS=0` so the probe is always refused and never counts. The global harness (`npm run harness:global`) gets no sub-agent limit: it serves every project on the machine, fails open by design, and holds safety refusals only; a cost limit is a choice each adopting project makes with its own settings. Owner approval: "Делай пункты 1 и 2" (2026-12-04), item 2 naming the BACKLOG gaps.
+- **Why:** A sub-agent guard that cannot load blocks every `Agent` call without saying why; the self-check names it at session start like the other guards.
+- **Rejected alternatives:** probing with a real count (each session start would use up a slot); a global limit in the global Claude entry point (imposes one project's cost policy on all projects, and would duplicate the counter outside the guard).
+- **Verified by:** the F09 probe test in `tests/audit-fixes.test.mjs`: this repository reports no broken guard (the sub-agent probe is refused at limit 0), and a project whose settings wire the sub-agent guard without its file reports it; `npm test` and `npm run verify -- --full` as recorded in the commit.
+- **Status:** active.

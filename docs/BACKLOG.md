@@ -16,12 +16,13 @@
 - [ ] Start note with an earlier session's summary: `handoff.mjs` caps it at 9,000 chars (`START_NOTE_LIMIT`), above the plan's ~5,000; lowering it needs a DECISIONS entry (protected file).
 - [x] Phase 2 (entry C): C8 agents and sub-agent limit, C10 free evals, C14 templates.
 - [x] First live eval run (2026-12-04, owner-approved, harness at b14677f): 3/3 tasks pass, $1.10–$1.91 and 30–46 turns per task, median $1.40 and 36 turns, none capped. This is the baseline for later harness changes.
-- [ ] Evals follow-up: compare the harness on and off (`--compare`); `npm run evals:report` needs the results file as an argument and prints unrounded dollar amounts.
-- [ ] `session-start` hook probe and `install-global-harness` do not cover `guard-agent` yet.
-- [ ] Evals (review of phase 2, findings 4–6): the dry check tests the raw base tree, not the overlaid tree `run.mjs` prepares, so a later variant could leak the fix unnoticed; the approval entry covers only protected paths the reference fix changed; the c9 and f37 hidden tests call only the pure `decide()`, which the prompts do not say; `extractTree`/`runHidden` run in no CI job, so Windows and macOS are untested (tar now runs inside the target directory).
+- [ ] Evals: compare the harness on and off (`node evals/run.mjs --live --variant on=HEAD --variant off=<commit>`, then `npm run evals:report -- --compare off,on`), about $9 for one run per task. The 2026-12-04 baseline used the earlier prompts (approval stated in the task text).
+- [x] `npm run evals:report` reads the newest results file by default and rounds dollars (2026-12-04).
+- [x] The start-up self-check probes `guard-agent` (limit 0, never counts); the global harness gets no sub-agent limit by decision (2026-12-04).
+- [x] Eval review findings 4–6 (2026-12-04): the dry check also runs the hidden test on the prepared tree (base plus the current harness); the runner names the approved protected files in the prompt; the c9 and f37 prompts say the check must reach the pure `decide()`; a unit test extracts a tree and runs a hidden test on every CI OS.
 - [ ] F37 remainder (owner decision): `git apply`, `git am`, `git stash apply|pop` after `git stash store`, `git update-index --cacheinfo` with `git checkout-index`, `git read-tree -u`, and moving the tree to another commit (`git checkout <commit>`, `git switch --detach`, `git reset --keep|--merge`) can rewrite protected files. Patch-based forms turn `npm run verify` red (rules-check) until DECISIONS changes; commit moves are not caught.
 - [ ] Independent-review limits (accepted risks in `docs/AUDIT-2026-12-03.md`): `rm`/`mv`/`cp` of a protected path given relative to a `cd` target; kill the Stop hook's verify process group on timeout and give the ZCode/Antigravity Stop hooks a larger budget; C9 checks syntax only, not missing exports; plan-mode file checks on Windows (8.3 names, case) and with `CLAUDE_CONFIG_DIR`.
-- [ ] `stash@{0}` (guard-docs repair, 2026-12-04) stays: the harness refuses `git stash drop`; the owner may drop it by hand.
+- [x] `stash@{0}` (guard-docs repair, 2026-12-04): the harness refuses `git stash drop`; the stash lives only in that container's `.git` and goes with it, so nothing is left to do.
 
 ## Open after the 2026-12-03 audit (accepted risks, `docs/AUDIT-2026-12-03.md` "Принятые риски")
 - [x] F08: audit branch fast-forwarded into `main` (2026-12-04, owner-approved).

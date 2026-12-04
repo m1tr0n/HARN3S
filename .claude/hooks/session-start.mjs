@@ -2,7 +2,7 @@
 // SessionStart hook. Records baseline untracked files using atomic JSON persistence
 // and exports `evaluate(payload, root)` for zero-spawn in-process dispatch.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
@@ -44,6 +44,8 @@ const GUARD_PROBES = [
   ["guard-bash", { tool_name: "Bash", tool_input: { command: "git reset --hard" } }],
   ["guard-read", { tool_name: "Read", tool_input: { file_path: ".env" } }],
   ["guard-docs", { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }],
+  // A limit of 0 refuses without counting, so the probe never uses up a slot.
+  ["guard-agent", { tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } }, { HARNESS_MAX_SUBAGENTS: "0" }, (root) => hasAgentGuard(root)],
 ];
 /** Audit F03: `.githooks/pre-commit` does nothing unless git is pointed at it. Returns a problem or null. */
 export function hooksPathProblem(root = DEFAULT_ROOT) {
@@ -57,12 +59,19 @@ export function hooksPathProblem(root = DEFAULT_ROOT) {
   return `core.hooksPath is ${value ? `\`${value}\`` : "unset"}, not \`.githooks\``;
 }
 
+/** The sub-agent guard is probed only where the project has it or its settings name it (older adoptions have neither). */
+export function hasAgentGuard(root = DEFAULT_ROOT) {
+  if (existsSync(path.join(root, ".claude", "hooks", "guard-agent.mjs"))) return true;
+  try { return readFileSync(path.join(root, ".claude", "settings.json"), "utf8").includes("guard-agent"); } catch { return false; }
+}
+
 export function probeGuards(root = DEFAULT_ROOT) {
   const broken = [];
-  for (const [hook, payload] of GUARD_PROBES) {
+  for (const [hook, payload, env = {}, applies = () => true] of GUARD_PROBES) {
+    if (!applies(root)) continue;
     const res = spawnSync(process.execPath, [path.join(root, ".claude", "hooks", `${hook}.mjs`)], {
       cwd: root, input: JSON.stringify({ ...payload, session_id: "harness-self-check" }), encoding: "utf8", timeout: 10_000,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+      env: { ...process.env, CLAUDE_PROJECT_DIR: root, ...env },
     });
     let refused = res.status === 2;
     try { refused ||= res.status === 0 && JSON.parse(res.stdout || "{}")?.hookSpecificOutput?.permissionDecision === "deny"; } catch {}

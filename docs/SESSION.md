@@ -11,6 +11,7 @@ Updated: 2026-12-04
 ## 🔄 In progress
 - Phase 2 (entry C): C8 `explorer`/`reviewer` agents and `guard-agent` limit, C10 free evals (`evals/`, `npm run evals:dry` 3/3), C14 templates and adopt. Commit fefd91f; independent review REJECTED (9 findings), fixes in commit fd91da0 (lock, corrupt counter, tool name, re-adoption protection, own agents kept); eval findings 4–6 in BACKLOG. CI run 47388447192 green on 3 OSes (macOS re-run after a runner that never started). `main` fast-forwarded on the owner's word ("Выполняй всё сам"); CI on `main` run 47395401921 green on 3 OSes (macOS on the third attempt; the first two never got a runner). First live evals: 3/3 pass, median $1.40 and 36 turns (BACKLOG).
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset (F13 closed). `main` accepts only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
+- Phase 2 follow-ups (latest DECISIONS entry): `guard-agent` in the start-up self-check, eval dry check on the prepared tree, approved files named in eval prompts, `evals:report` defaults. Next: evals with the harness on and off (billed, owner's call).
 - Owner steps: live check of Cursor/Codex hooks (F12); `git config core.hooksPath .githooks` in each other clone (set in this container).
 - Owner decision: F37 remainder (`git apply`, `am`, `stash pop`, `read-tree -u`, moving the tree to another commit), see BACKLOG.
 
@@ -18,7 +19,7 @@ Updated: 2026-12-04
 - None.
 
 ## ❌ Problem
-- No open critical finding. `stash@{0}` holds the broken guard-docs from the 2026-12-04 repair; the harness refuses `git stash drop` (it discards changes for good), so it stays.
+- No open critical finding.
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).

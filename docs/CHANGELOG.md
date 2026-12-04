@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - phase 2 follow-ups
+### Added
+- The start-up self-check also probes `guard-agent` (with a limit of 0, so it never counts) where the project has it or its settings name it.
+- A unit test extracts a commit's tree and runs a hidden eval test in it on every CI OS.
+### Changed
+- `npm run evals:dry` also checks that the hidden test fails on the tree a run starts from (base plus the current harness), so an overlay cannot hand over the answer.
+- The eval runner tells the model exactly which protected files the pending DECISIONS entry opens; the c9 and f37 prompts say the check must reach the guard's pure `decide()`.
+- `npm run evals:report` reads the newest results file when given none and prints dollars to the cent.
+
 ## [Unreleased] - Opus 5.5 plan, phase 2
 ### Added
 - C8: Claude Code agents `.claude/agents/explorer.md` (read-only search, small model) and `.claude/agents/reviewer.md` (independent review ending with a verdict line); `.claude/hooks/guard-agent.mjs` refuses a sub-agent past `HARNESS_MAX_SUBAGENTS` (default 4) per session, counting under the state file lock and failing closed.

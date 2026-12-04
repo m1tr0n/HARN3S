@@ -150,6 +150,14 @@ describe("Audit 2026-12-03 fixes", () => {
   it("F09: session start probes the guards and warns loudly when one does not refuse", () => {
     assert.deepEqual(probeGuards(ROOT), []);
     assert.deepEqual(probeGuards("/nonexistent-harness-root"), ["guard-bash", "guard-read", "guard-docs"]);
+    const wired = mkdtempSync(path.join(os.tmpdir(), "probe-agent-"));
+    try {
+      mkdirSync(path.join(wired, ".claude"));
+      writeFileSync(path.join(wired, ".claude", "settings.json"), '{"hooks":{"PreToolUse":[{"matcher":"Agent|Task","hooks":[{"command":"node .claude/hooks/guard-agent.mjs || exit 2"}]}]}}');
+      assert.deepEqual(probeGuards(wired), ["guard-bash", "guard-read", "guard-docs", "guard-agent"], "a wired but missing sub-agent guard is reported");
+    } finally {
+      rmSync(wired, { recursive: true, force: true });
+    }
     const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: ["guard-bash"] }).output;
     assert.match(out.systemMessage, /SELF-CHECK FAILED: guard-bash/);
     assert.equal(evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [] }).output.systemMessage, undefined);

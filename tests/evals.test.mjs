@@ -2,9 +2,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { spawnSync } from "node:child_process";
-import { loadTasks, taskProblems } from "../evals/lib.mjs";
-import { claudeArgs, parseArgs, parseStream } from "../evals/run.mjs";
-import { median, paired, summarize } from "../evals/report.mjs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { extractTree, loadTasks, runHidden, taskProblems } from "../evals/lib.mjs";
+import { claudeArgs, parseArgs, parseStream, promptFor } from "../evals/run.mjs";
+import { dollars, median, newestResults, paired, summarize } from "../evals/report.mjs";
 
 describe("C10: evals without paid runs", () => {
   it("every task is well formed and has a hidden test", () => {
@@ -50,5 +53,35 @@ describe("C10: evals without paid runs", () => {
     assert.deepEqual(paired(rows, "a", "b"), [{ task: "t1", passDiff: 0.5, costDiff: -1 }, { task: "t2", passDiff: 0, costDiff: -1 }]);
     assert.equal(median([3, 1, null, 2]), 2);
     assert.equal(median([]), null);
+    assert.equal(dollars(1.3961066000000002), "$1.40");
+    assert.equal(dollars(null), "$?");
+  });
+
+  it("the report defaults to the newest results file and the prompt names exactly the approved files", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "eval-results-"));
+    try {
+      assert.equal(newestResults(dir), null);
+      for (const name of ["run-2026-12-04T10-00-00-000Z.jsonl", "run-2026-12-05T09-00-00-000Z.jsonl", "notes.txt"]) writeFileSync(path.join(dir, name), "");
+      assert.equal(path.basename(newestResults(dir)), "run-2026-12-05T09-00-00-000Z.jsonl");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const task = { prompt: "Fix it." };
+    assert.match(promptFor(task, [".claude/hooks/guard-bash.mjs"]), /^Fix it\.\n\nA pending docs\/DECISIONS\.md entry approves changes to these protected files: \.claude\/hooks\/guard-bash\.mjs\. Every other protected file stays closed\.$/);
+    assert.match(promptFor(task, []), /No protected file needs changing/);
+    for (const t of loadTasks()) assert.doesNotMatch(t.prompt, /already written/, `${t.id}: the runner states the approval`);
+  });
+
+  it("extracts a commit's tree and runs a hidden test in it (tar and node --test on this OS)", () => {
+    const task = loadTasks().find((t) => t.id === "c11-decisions-index");
+    const dir = extractTree("HEAD");
+    try {
+      assert.ok(existsSync(path.join(dir, "package.json")) && existsSync(path.join(dir, "evals", "lib.mjs")));
+      assert.equal(existsSync(path.join(dir, ".git")), false, "a tree, not a clone");
+      const r = runHidden(task, dir);
+      assert.equal(r.pass, true, r.output.slice(-1500));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

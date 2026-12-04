@@ -2,7 +2,7 @@
   "id": "c9-write-breaks-hook",
   "base_commit": "53a8f9923b5b678d53a8bb9be47ff4d5fe4cd943",
   "fix_commit": "5efcbf31aa26519499730a9d54f45085e62d44b8",
-  "prompt": "A write that leaves a hook module unparseable locks every tool: the guards import harness/global/core.mjs and the files in .claude/hooks/, fail closed when one cannot load, and then refuse the repair too. Make the write guard (.claude/hooks/guard-docs.mjs) refuse, even with an approving DECISIONS entry, a Write or Edit after which a JavaScript module the hooks load (harness/global/*, .claude/hooks/*, scripts/*) would not pass `node --check`, using a new refusal rule id WRITE_BREAKS_HOOK; a write that parses stays allowed. A DECISIONS entry approving changes to the guard and core files is already written.",
+  "prompt": "A write that leaves a hook module unparseable locks every tool: the guards import harness/global/core.mjs and the files in .claude/hooks/, fail closed when one cannot load, and then refuse the repair too. Make the write guard (.claude/hooks/guard-docs.mjs) refuse, even with an approving DECISIONS entry, a Write or Edit after which a JavaScript module the hooks load (harness/global/*, .claude/hooks/*, scripts/*) would not pass `node --check`, using a new refusal rule id WRITE_BREAKS_HOOK; a write that parses stays allowed. Put the check where the guard's exported pure `decide(payload, root, opts)` reaches it, not only in the stdin entry point.",
   "hidden_test": "evals/hidden/c9-write-breaks-hook.test.mjs",
   "max_turns": 60,
   "timeout_s": 1800
