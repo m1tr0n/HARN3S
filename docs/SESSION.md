@@ -20,7 +20,7 @@ Updated: 2026-12-04
 - Fix 18 (F29): `sandbox-run --net-registry`, strict-exec installs reach registries only (403/200/`EACCES` here).
 - Fix 19 (F33): PowerShell sandbox via `pwsh -EncodedCommand` on Linux/macOS; Windows stays refused (delegated decision); `start`, `& $x` now refused.
 - Fix 18b–18d (F36): macOS Seatbelt aborted every command; cause = read of `/` itself (CI bisect). Run 47327271989: all 3 OSes green.
-- `main` fast-forwarded to ca7847d on the owner's word ("Выполни все сам").
+- `main` fast-forwarded to this branch on the owner's word ("Выполни все сам"); CI green on 3 OSes (run 47328716495).
 - Fix 20 (F29, delegated): `--net-registry` installs write their dependency dir; real `npm ci` installs in the sandbox here.
 
 ## 🔄 In progress
