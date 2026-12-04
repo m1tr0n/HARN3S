@@ -5,7 +5,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
+import { counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
 import { REFUSAL_RULES, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
 import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
@@ -669,6 +669,32 @@ describe("C8: Claude agents and the sub-agent limit", () => {
     }
   }));
 
+  it("refuses when the counter's lock is held or the counter is unreadable, and counts only Agent and Task", () => withHarnessHome(() => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agent-ws-"));
+    try {
+      const run = (payload) => evaluateAgent(payload, dir, { audit: false, lockTimeoutMs: 50 }).output;
+      const denied = (payload, why) => assert.equal(run(payload).hookSpecificOutput?.permissionDecision, "deny", why);
+      const file = counterFile(dir, "held");
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(`${file}.lock`, "someone else\n");
+      denied(agent("held", 1), "a lock held by another call is a refusal, not an uncounted start");
+      assert.equal(existsSync(file), false, "nothing was counted without the lock");
+      for (const [session, text] of [["garbage", "garbage"], ["text", '{"started":"x"}'], ["negative", '{"started":-1}'], ["array", "[]"]]) {
+        writeFileSync(counterFile(dir, session), text);
+        denied(agent(session, 1), `counter ${text}`);
+        assert.equal(readFileSync(counterFile(dir, session), "utf8"), text, "an unreadable count is not reset");
+      }
+      for (const tool of ["TaskUpdate", "TaskCreate", "TaskOutput"]) {
+        assert.deepEqual(run({ ...agent("tools", 1), tool_name: tool }), {}, tool);
+      }
+      assert.equal(existsSync(counterFile(dir, "tools")), false, "other tools do not use up the limit");
+      assert.deepEqual(run({ ...agent("tools", 1), tool_name: "Task" }), {});
+      assert.equal(JSON.parse(readFileSync(counterFile(dir, "tools"), "utf8")).started, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
   it("reads the limit from HARNESS_MAX_SUBAGENTS and keeps the default for anything else", () => {
     assert.equal(maxSubagents({}), 4);
     assert.equal(maxSubagents({ HARNESS_MAX_SUBAGENTS: "2" }), 2);
@@ -716,6 +742,34 @@ describe("C14: an adopted project gets the phase 1 and 2 harness", () => {
         assert.doesNotMatch(readFileSync(path.join(dir, "docs", "CODING-STANDARDS.md"), "utf8"), /Live Hook Atomicity/);
         const settings = JSON.parse(readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
         assert.ok(settings.hooks.PreToolUse.some((g) => g.matcher === "Agent|Task"));
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("re-adoption protects harness files an older list lacks and keeps the project's own agents", async () => {
+    const { adoptProject } = await import("../scripts/adopt.mjs");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adopt-c14-re-"));
+    try {
+      await withHarnessHome(async () => {
+        writeFileSync(path.join(dir, "go.mod"), "module demo\n\ngo 1.22\n");
+        mkdirSync(path.join(dir, ".claude", "agents"), { recursive: true });
+        writeFileSync(path.join(dir, ".claude", "agents", "explorer.md"), "project's own explorer\n");
+        assert.equal((await adoptProject({ targetDir: dir, sourceRepo: ROOT })).ok, true);
+        assert.equal(readFileSync(path.join(dir, ".claude", "agents", "explorer.md"), "utf8"), "project's own explorer\n");
+        const prot = path.join(dir, "docs", "PROTECTED.txt");
+        const phase2 = ["scripts/verify.mjs", ".claude/hooks/guard-agent.mjs", ".claude/agents/explorer.md", ".claude/agents/reviewer.md"];
+        const older = readFileSync(prot, "utf8").split("\n").filter((l) => !phase2.includes(l.trim()));
+        mkdirSync(path.join(dir, "project"));
+        writeFileSync(path.join(dir, "project", "own-entry.txt"), "kept\n");
+        writeFileSync(prot, `${older.join("\n")}\nproject/own-entry.txt\n`);
+        const res = await adoptProject({ targetDir: dir, sourceRepo: ROOT });
+        assert.equal(res.ok, true, JSON.stringify(res.rules ?? res.reason ?? res).slice(0, 2000));
+        const listed = readFileSync(prot, "utf8").split(/\r?\n/).map((l) => l.trim());
+        for (const rel of phase2) assert.ok(listed.includes(rel), `${rel} protected again`);
+        assert.ok(listed.includes("project/own-entry.txt"), "the project's own entries stay");
+        assert.equal(listed.filter((l) => l === "scripts/verify.mjs").length, 1, "no duplicates");
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

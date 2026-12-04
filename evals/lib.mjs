@@ -39,7 +39,8 @@ export function extractTree(commit, root = ROOT) {
   const archive = spawnSync("git", ["archive", "--format=tar", commit], { cwd: root, maxBuffer: 512 * 1024 * 1024 });
   if (archive.status !== 0) throw new Error(`git archive ${commit.slice(0, 7)} failed: ${String(archive.stderr).trim() || "unknown commit (a shallow clone?)"}`);
   const dir = mkdtempSync(path.join(os.tmpdir(), "harness-eval-"));
-  const tar = spawnSync("tar", ["-x", "-f", "-", "-C", dir], { input: archive.stdout, maxBuffer: 64 * 1024 * 1024 });
+  // Run tar inside `dir` rather than pass it: GNU tar from Git for Windows reads `C:\…` as a remote host.
+  const tar = spawnSync("tar", ["-x", "-f", "-"], { cwd: dir, input: archive.stdout, maxBuffer: 64 * 1024 * 1024 });
   if (tar.status !== 0) {
     rmSync(dir, { recursive: true, force: true });
     throw new Error(`tar failed: ${String(tar.stderr).trim()}`);

@@ -24,7 +24,7 @@ const VERSION_URL = existsSync(new URL("./version.mjs", import.meta.url))
   : new URL("../harness/global/version.mjs", import.meta.url);
 const { HOME, writeAtomicText } = await import(CORE_URL);
 const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
-const { CLAUDE_AGENT_FILES = [], PROJECT_SCRIPTS, UNIVERSAL_SKILLS, resolveRepoDir } = await import(SYNC_URL);
+const { CLAUDE_AGENT_FILES = [], addMissingProtected = () => [], PROJECT_SCRIPTS, UNIVERSAL_SKILLS, resolveRepoDir } = await import(SYNC_URL);
 
 const defaultHarnessHome = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
 
@@ -364,7 +364,8 @@ export async function adoptProject({
     overwrite: true,
   });
   // Plan C8: the Claude Code agents are harness files, protected in the adopted project.
-  for (const rel of CLAUDE_AGENT_FILES) copyFileRel(path.join(srcRoot, rel), rel, { overwrite: true });
+  // A project's own agent of the same name is kept unless --force-templates.
+  for (const rel of CLAUDE_AGENT_FILES) copyFileRel(path.join(srcRoot, rel), rel, { overwrite: forceTemplates });
   copyFileRel(path.join(srcRoot, ".githooks", "pre-commit"), ".githooks/pre-commit", { overwrite: true });
   copyFileRel(path.join(srcRoot, VERSION_FILE), VERSION_FILE, { overwrite: true });
 
@@ -490,6 +491,8 @@ export async function adoptProject({
         });
       writeAtomicText(protPath, filtered.join("\n").replace(/\n*$/, "\n"), 0o644);
     }
+  } else if (addMissingProtected(target, path.join(srcRoot, "harness", "templates", "docs", "PROTECTED.txt")).length) {
+    copied.push("docs/PROTECTED.txt");
   }
 
   // 5. Re-adoption over a committed DECISIONS.md: draft the approval entry for the owner, never write it

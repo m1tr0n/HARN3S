@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Independent review of a finished diff, run once when `npm run verify` prints `review: ESCALATE`. Give it the task statement, the changed file list and the diff only — not the author's reasoning.
+description: Independent review of a finished diff, run once when `node scripts/verify.mjs` prints `review: ESCALATE`. Give it the task statement, the changed file list and the diff only — not the author's reasoning.
 tools: Read, Grep, Glob
 model: inherit
 ---

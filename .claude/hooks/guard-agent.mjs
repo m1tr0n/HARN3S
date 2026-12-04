@@ -2,11 +2,13 @@
 // PreToolUse guard for Claude Code `Agent|Task` (docs/PLAN-OPUS-5-5.md, C8). Each sub-agent re-reads
 // context and its report comes back into this one, so delegation multiplies cost; the harness caps
 // sub-agents per session at HARNESS_MAX_SUBAGENTS (default 4). The count lives in the harness state
-// directory and is checked and raised under its file lock, so parallel calls cannot overshoot.
+// directory and is checked and raised under its file lock; a lock that cannot be taken or a count
+// that cannot be read or kept is a refusal, so parallel calls cannot overshoot.
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, readJsonSafe, reasonFor, updateJsonState } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, REFUSAL_RULES, acquireLock, reasonFor, writeAtomicJson } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -41,19 +43,44 @@ export function decide(payload = {}, started = 0, max = maxSubagents()) {
   };
 }
 
+/** Tools that start a sub-agent; anything else the matcher sends is let through uncounted. */
+export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task"]);
+
+/** Reads the count: 0 when the file is absent, otherwise a whole number ≥ 0 or a thrown error. */
+function readStarted(file) {
+  if (!existsSync(file)) return { prev: {}, started: 0 };
+  const prev = JSON.parse(readFileSync(file, "utf8"));
+  const started = prev?.started ?? 0;
+  if (!prev || typeof prev !== "object" || Array.isArray(prev) || !Number.isInteger(started) || started < 0) throw new Error("bad sub-agent counter");
+  return { prev, started };
+}
+
+/** Checks and raises the count under the counter's lock; null when the count cannot be kept. */
+function countUnderLock(file, payload, max, lockTimeoutMs) {
+  const lockPath = `${file}.lock`;
+  const token = acquireLock(lockPath, lockTimeoutMs);
+  if (!token) return null;
+  try {
+    const { prev, started } = readStarted(file);
+    const verdict = decide(payload, started, max);
+    if (verdict.decision !== "allow") return verdict;
+    writeAtomicJson(file, { ...prev, started: started + 1 });
+    return readStarted(file).started === started + 1 ? verdict : null;
+  } catch {
+    return null;
+  } finally {
+    try { if (readFileSync(lockPath, "utf8").trim() === token) unlinkSync(lockPath); } catch {}
+  }
+}
+
 export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const t0 = performance.now();
   const max = opts?.max ?? maxSubagents();
+  const tool = payload?.tool_name;
+  if (tool !== undefined && !SUBAGENT_TOOLS.includes(tool)) return { status: 0, output: {} };
   let verdict;
   try {
-    const file = counterFile(root, payload?.session_id || "default");
-    updateJsonState(file, (prev) => {
-      const started = Number.isInteger(prev?.started) ? prev.started : 0;
-      verdict = decide(payload, started, max);
-      return verdict.decision === "allow" ? { ...prev, started: started + 1 } : prev;
-    });
-    // updateJsonState ignores a failed write; a count that did not stick would mean no limit.
-    if (verdict?.decision === "allow" && readJsonSafe(file, {})?.started !== verdict.started + 1) verdict = null;
+    verdict = countUnderLock(counterFile(root, payload?.session_id || "default"), payload, max, opts?.lockTimeoutMs ?? 2000);
   } catch {
     verdict = null;
   }

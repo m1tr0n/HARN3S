@@ -1013,6 +1013,25 @@ export const PROJECT_SCRIPTS = [
 /** Claude Code agents the harness ships (plan C8); protected in the adopted project too. */
 export const CLAUDE_AGENT_FILES = [".claude/agents/explorer.md", ".claude/agents/reviewer.md"];
 
+/**
+ * Re-adoption over an existing protected list: appends the paths of the template list that exist in
+ * the project and are missing from its list (a project adopted before a new guard or agent existed
+ * would leave them editable). Only adds entries, never removes the project's own; returns those added.
+ */
+export function addMissingProtected(target, templateList) {
+  const prot = path.join(target, "docs", "PROTECTED.txt");
+  if (!existsSync(prot) || !existsSync(templateList)) return [];
+  const entry = (line) => line.replace(/#.*/, "").trim();
+  const current = readFileSync(prot, "utf8");
+  const have = new Set(current.split(/\r?\n/).map(entry).filter(Boolean));
+  const add = [...new Set(readFileSync(templateList, "utf8").split(/\r?\n/).map(entry))]
+    .filter((rel) => rel && !have.has(rel) && existsSync(path.join(target, rel)));
+  if (add.length) {
+    writeAtomicText(prot, `${current.replace(/\n*$/, "\n")}# Added by harness re-adoption\n${add.join("\n")}\n`, 0o644);
+  }
+  return add;
+}
+
 const MODEL_ROUTING_FILES = [
   ".agents/rules/model-routing.md",
   ".agents/agents/flash-explorer.md",
@@ -1172,6 +1191,8 @@ export function applyHarnessToProject({
         });
       writeAtomicText(targetProt, filteredLines.join("\n").replace(/\n*$/, "\n"), 0o644);
     }
+  } else if (addMissingProtected(target, path.join(srcRoot, "harness", "templates", "docs", "PROTECTED.txt")).length) {
+    copied.push("docs/PROTECTED.txt");
   }
 
   let linkOk = true;

@@ -4,6 +4,9 @@
 ### Added
 - C8: Claude Code agents `.claude/agents/explorer.md` (read-only search, small model) and `.claude/agents/reviewer.md` (independent review ending with a verdict line); `.claude/hooks/guard-agent.mjs` refuses a sub-agent past `HARNESS_MAX_SUBAGENTS` (default 4) per session, counting under the state file lock and failing closed.
 - C10: free evals in `evals/` — three tasks replayed from this repository's own fixes, each with a hidden test that fails on the base commit and passes on the fix; `npm run evals:dry` checks that offline, `npm run evals:run` only plans unless given `--live` (billed), `npm run evals:report` summarizes pass rate and medians.
+### Fixed (independent review of phase 2)
+- `guard-agent` takes the counter's lock itself and refuses when it cannot, refuses on a counter it cannot read as a whole number, and counts only `Agent` and `Task`.
+- Re-adoption and `harness-sync --apply-project` add the harness paths a project's older protected list lacks (the new guard, agents and verify script stayed editable); adoption keeps a project's own agent of the same name unless `--force-templates`; the shipped reviewer agent names `node scripts/verify.mjs`.
 ### Changed
 - C14: `harness/templates/` follow phase 1 (host-neutral `AGENTS.md`, Claude-only `CLAUDE.md`, routing in `.agents/rules/model-routing.md`, definition-first hook edits); `adopt.mjs` and `harness-sync.mjs` install `verify.mjs`, `decisions-index.mjs` and the Claude agents and build `docs/DECISIONS-INDEX.md`.
 
