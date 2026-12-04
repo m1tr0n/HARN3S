@@ -98,7 +98,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/after-bash.mjs\"",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/after-bash.mjs\" --sensor-only",
             "timeout": 15
           }
         ]
@@ -109,9 +109,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/stop-checks.mjs\"",
-            "timeout": 45,
-            "statusMessage": "Checking CI and what the session left behind"
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/stop-checks.mjs\" --verify-timeout=280",
+            "timeout": 300,
+            "statusMessage": "Running npm run verify on what the session changed"
           },
           {
             "type": "command",

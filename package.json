@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test tests/universal-harness.test.mjs tests/audit-fixes.test.mjs",
+    "test": "node --test tests/universal-harness.test.mjs tests/audit-fixes.test.mjs tests/plan-opus-5-5.test.mjs",
     "rules:check": "node scripts/rules-check.mjs",
     "floor:check": "node scripts/floor-guard.mjs",
     "session:check": "node scripts/session-compact.mjs --check",
@@ -29,6 +29,6 @@
     "harness:privacy": "node scripts/harness-sync.mjs --privacy-check --repo .",
     "harness:consolidate": "node scripts/harness-sync.mjs --consolidate-sim --repo .",
     "harness:propose": "node scripts/harness-sync.mjs --propose-fix --repo .",
-    "verify": "npm run rules:check && npm run floor:check && npm run harness:redteam && npm test"
+    "verify": "node scripts/verify.mjs"
   }
 }

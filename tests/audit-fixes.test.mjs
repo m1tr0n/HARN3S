@@ -21,6 +21,9 @@ import { adoptProject } from "../scripts/adopt.mjs";
 import { applyHarnessToProject } from "../scripts/harness-sync.mjs";
 
 const ROOT = process.cwd();
+// A top-level protected document that no pending DECISIONS entry names: a write to it is refused
+// whatever the working tree is approving right now (an entry naming AGENTS.md would unlock that one).
+const UNAPPROVED_DOC = loadProtectedPaths(ROOT).find((p) => /^[^/]+\.md$/.test(p) && existsSync(path.join(ROOT, p)) && !decisionCoversPath(pendingDecisionText(ROOT), p));
 const bash = (command, tool = "Bash") => decideBash({ tool_name: tool, tool_input: { command } }, ROOT);
 // A path written into a shell command: Git Bash on Windows reads `\` as an escape, so commands carry `/`.
 const sh = (p) => p.replaceAll("\\", "/");
@@ -603,7 +606,7 @@ console.log(JSON.stringify({
     assert.equal(r.code, 2, "a command the harness would sandbox is refused with the sandboxed form, not run bare");
     assert.match(JSON.parse(r.out).agentMessage, /Rerun using/);
     assert.equal(run("cursor", "beforeReadFile", { file_path: path.join(ROOT, ".env") }).code, 2);
-    assert.equal(run("cursor", "preToolUse", { tool_name: "Write", tool_input: { file_path: "AGENTS.md", content: "x" } }).code, 2);
+    assert.equal(run("cursor", "preToolUse", { tool_name: "Write", tool_input: { file_path: UNAPPROVED_DOC, content: "x" } }).code, 2);
     assert.equal(run("cursor", "preToolUse", { tool_name: "WebSearch", tool_input: { query: "x" } }).code, 0);
     assert.equal(run("cursor", "beforeShellExecution", "not json").code, 2);
     assert.equal(run("cursor", "somethingNew", {}).code, 2);
@@ -728,9 +731,9 @@ console.log(JSON.stringify({
       assert.equal(JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision, "deny", `guard-bash via symlink: ${r.stdout}${r.stderr}`);
       r = run(".claude/hooks/guard-read.mjs", JSON.stringify({ tool_name: "Read", tool_input: { file_path: ".env" } }));
       assert.match(r.stdout, /deny/, `guard-read via symlink: ${r.stdout}${r.stderr}`);
-      r = run(".claude/hooks/guard-docs.mjs", JSON.stringify({ tool_name: "Write", tool_input: { file_path: "AGENTS.md", content: "x" } }));
+      r = run(".claude/hooks/guard-docs.mjs", JSON.stringify({ tool_name: "Write", tool_input: { file_path: UNAPPROVED_DOC, content: "x" } }));
       assert.equal(r.status, 2, `guard-docs via symlink: ${r.stdout}${r.stderr}`);
-      assert.match(r.stderr, /AGENTS\.md is protected/);
+      assert.ok(r.stderr.includes(`${UNAPPROVED_DOC} is protected`), r.stderr);
       r = run(".claude/hooks/agy-adapter.mjs", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "git reset --hard" } } }), ["guard-bash"]);
       assert.equal(JSON.parse(r.stdout).decision, "deny", `agy-adapter via symlink: ${r.stdout}${r.stderr}`);
       r = run(".claude/hooks/host-adapter.mjs", JSON.stringify({ command: "git reset --hard" }), ["cursor", "beforeShellExecution"]);

@@ -1,0 +1,574 @@
+// Tests for the harness changes of docs/PLAN-OPUS-5-5.md (one `describe` per change id).
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { REFUSAL_RULES, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
+import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
+import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
+import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
+import { evaluate as evaluateAfterBash } from "../.claude/hooks/after-bash.mjs";
+import { blockerOf, evaluate as evaluateStop } from "../.claude/hooks/stop-checks.mjs";
+import { evaluate as evaluateStart } from "../.claude/hooks/session-start.mjs";
+import { sessionFileNote } from "../.claude/hooks/handoff.mjs";
+import { CHECKS, changedPaths, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
+
+const ROOT = process.cwd();
+
+/** A committed git repository in a temp directory; `g(...)` runs git there. */
+function tempRepo(files) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "verify-repo-"));
+  const g = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", ...args], { cwd: dir, stdio: "pipe" }).toString();
+  g("init", "-q");
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    writeFileSync(path.join(dir, rel), text);
+  }
+  g("add", "-A");
+  g("commit", "-q", "-m", "init");
+  return { dir, g };
+}
+
+/** Runs `fn` with the harness state directory in a temp home. */
+async function withHarnessHome(fn) {
+  const before = process.env.AGENT_HARNESS_HOME;
+  const home = mkdtempSync(path.join(os.tmpdir(), "harness-home-"));
+  process.env.AGENT_HARNESS_HOME = home;
+  try {
+    return await fn(home);
+  } finally {
+    if (before === undefined) delete process.env.AGENT_HARNESS_HOME;
+    else process.env.AGENT_HARNESS_HOME = before;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function withHome(fn) {
+  const home = mkdtempSync(path.join(os.tmpdir(), "plan-home-"));
+  try {
+    return fn(home);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+describe("C0: the host plan file in plan mode", () => {
+  it("is a direct <name>.md child of the plans directory and nothing else", () => {
+    withHome((home) => {
+      const plans = path.join(home, ".claude", "plans");
+      mkdirSync(plans, { recursive: true });
+      const env = {};
+      assert.equal(isHostPlanFile(path.join(plans, "cosmic-finding-dawn.md"), { home, env }), true);
+      assert.equal(isHostPlanFile(path.join(plans, "cosmic-finding-dawn-agent-a1b2.md"), { home, env }), true);
+      for (const p of [
+        path.join(plans, "sub", "x.md"),
+        path.join(plans, "x.txt"),
+        path.join(plans, ".hidden.md"),
+        path.join(home, ".claude", "settings.json"),
+        path.join(home, ".claude", "x.md"),
+        path.join(home, ".bashrc"),
+      ]) {
+        assert.equal(isHostPlanFile(p, { home, env }), false, p);
+      }
+      // $CLAUDE_CONFIG_DIR adds its own plans directory.
+      const cfg = path.join(home, "cfg");
+      mkdirSync(path.join(cfg, "plans"), { recursive: true });
+      assert.equal(isHostPlanFile(path.join(cfg, "plans", "p.md"), { home, env: { CLAUDE_CONFIG_DIR: cfg } }), true);
+      assert.equal(isHostPlanFile(path.join(cfg, "plans", "p.md"), { home, env }), false);
+    });
+  });
+
+  it("is refused when a symlink or a hard link leads elsewhere", () => {
+    withHome((home) => {
+      const elsewhere = path.join(home, "elsewhere");
+      mkdirSync(elsewhere);
+      writeFileSync(path.join(elsewhere, "target.md"), "x");
+      mkdirSync(path.join(home, ".claude"));
+      // A linked plans directory (a junction on Windows needs no privilege).
+      symlinkSync(elsewhere, path.join(home, ".claude", "plans"), "junction");
+      assert.equal(isHostPlanFile(path.join(home, ".claude", "plans", "p.md"), { home, env: {} }), false);
+    });
+    withHome((home) => {
+      const plans = path.join(home, ".claude", "plans");
+      mkdirSync(plans, { recursive: true });
+      writeFileSync(path.join(home, "target.md"), "x");
+      linkSync(path.join(home, "target.md"), path.join(plans, "hard.md"));
+      assert.equal(isHostPlanFile(path.join(plans, "hard.md"), { home, env: {} }), false, "hard link");
+      let fileLink = true;
+      try {
+        symlinkSync(path.join(home, "target.md"), path.join(plans, "soft.md"), "file");
+      } catch {
+        fileLink = false; // Windows without the symlink privilege
+      }
+      if (fileLink) assert.equal(isHostPlanFile(path.join(plans, "soft.md"), { home, env: {} }), false, "file symlink");
+    });
+  });
+
+  it("classifyWriteRefusal allows the plan file only when planMode is exactly true", () => {
+    withHome((home) => {
+      mkdirSync(path.join(home, ".claude", "plans"), { recursive: true });
+      const plan = path.join(home, ".claude", "plans", "p.md");
+      assert.equal(classifyWriteRefusal(plan, ROOT, { home, env: {} })?.ruleId, REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE);
+      assert.equal(classifyWriteRefusal(plan, ROOT, { planMode: "plan", home, env: {} })?.ruleId, REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE);
+      assert.equal(classifyWriteRefusal(plan, ROOT, { planMode: true, home, env: {} }), null);
+      for (const p of [path.join(home, ".claude", "settings.json"), path.join(home, ".bashrc"), path.join(home, ".claude", "plans", "run.sh")]) {
+        assert.equal(classifyWriteRefusal(p, ROOT, { planMode: true, home, env: {} })?.ruleId, REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE, p);
+      }
+    });
+  });
+
+  it("guard-docs takes plan mode from the hook payload", () => {
+    const plan = path.join(os.homedir(), ".claude", "plans", "harness-test-plan.md");
+    const write = (extra) => decideDocs({ tool_name: "Write", tool_input: { file_path: plan, content: "# plan" }, ...extra }, ROOT);
+    assert.equal(write({}).decision, "deny");
+    assert.equal(write({ permission_mode: "default" }).decision, "deny");
+    assert.equal(write({ permission_mode: "plan" }).decision, "allow");
+    const settings = path.join(os.homedir(), ".claude", "settings.json");
+    assert.equal(decideDocs({ tool_name: "Write", permission_mode: "plan", tool_input: { file_path: settings, content: "{}" } }, ROOT).decision, "deny");
+  });
+});
+
+describe("C6: npm run verify", () => {
+  it("picks the check level from the changed path", () => {
+    for (const p of ["docs/SESSION.md", "README.md", ".agents/rules/model-routing.md", "docs/DECISIONS.md"]) assert.equal(levelOf(p), 0, p);
+    for (const p of ["tests/x.test.mjs", "package.json", "scripts/adopt.mjs", ".gitignore", "evals/run.mjs"]) assert.equal(levelOf(p), 1, p);
+    for (const p of ["harness/global/core.mjs", ".claude/hooks/after-bash.mjs", ".claude/settings.json", "docs/PROTECTED.txt", "scripts/sandbox-run.mjs", "scripts/verify.mjs", "benchmarks/audit-2026-12-03/redteam.mjs", ".githooks/pre-commit"]) {
+      assert.equal(levelOf(p), 2, p);
+    }
+  });
+
+  it("trusts only protected harness scripts; other checks run in the sandbox under strict exec", () => {
+    const listed = new Set(readFileSync(path.join(ROOT, "docs", "PROTECTED.txt"), "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
+    for (const c of CHECKS.filter((c) => c.trusted === true)) assert.ok(listed.has(c.script), `${c.script} is trusted but not protected`);
+    assert.deepEqual(CHECKS.filter((c) => c.trusted !== true).map((c) => c.name), ["tests", "probes"]);
+  });
+
+  it("rejects bad arguments with a usage error", () => {
+    assert.ok(parseArgs(["--base"]).error);
+    assert.ok(parseArgs(["--base", "--full"]).error);
+    assert.ok(parseArgs(["--fast"]).error);
+    assert.deepEqual(parseArgs(["--full", "--json", "--no-cache"]), { full: true, base: "HEAD", cache: false, json: true });
+    assert.equal(parseArgs(["--base", "main"]).base, "main");
+  });
+
+  it("keys the tree by content: an edit changes the key, a commit keeps it", () => {
+    const { dir, g } = tempRepo({ "a.txt": "one\n", "src/b.mjs": "export {};\n" });
+    try {
+      const k0 = treeKey(dir);
+      assert.match(k0, /^[0-9a-f]{16}$/);
+      writeFileSync(path.join(dir, "a.txt"), "two\n");
+      const k1 = treeKey(dir);
+      assert.notEqual(k1, k0);
+      g("add", "a.txt");
+      g("commit", "-q", "-m", "edit");
+      assert.equal(treeKey(dir), k1, "committing the same content keeps the key");
+      writeFileSync(path.join(dir, "new.md"), "x\n");
+      const k2 = treeKey(dir);
+      assert.notEqual(k2, k1, "an untracked file counts");
+      rmSync(path.join(dir, "new.md"));
+      rmSync(path.join(dir, "src", "b.mjs"));
+      assert.notEqual(treeKey(dir), k1, "a deleted file counts");
+      g("checkout", "--", "src/b.mjs");
+      assert.equal(treeKey(dir), k1);
+      assert.deepEqual(changedPaths(dir, "HEAD"), []);
+      writeFileSync(path.join(dir, "c.md"), "x\n");
+      assert.deepEqual(changedPaths(dir, "HEAD~1"), ["a.txt", "c.md"]);
+      g("mv", "src/b.mjs", "b.md");
+      assert.deepEqual(changedPaths(dir, "HEAD"), ["b.md", "c.md", "src/b.mjs"], "a rename lists the old path too");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shows the failing TAP blocks of a test run, otherwise the last lines", () => {
+    const tap = ["TAP version 13", "ok 1 - fine", "not ok 2 - broken", "  ---", "  error: 'Expected values to be strictly equal'", "  ...", "# pass 1", "# fail 1"].join("\n");
+    const ex = failureExcerpt(tap);
+    assert.match(ex, /not ok 2 - broken/);
+    assert.match(ex, /strictly equal/);
+    assert.doesNotMatch(ex, /ok 1 - fine/);
+    assert.equal(failureExcerpt("a\nb\nc", 2), "b\nc");
+  });
+
+  it("runs the checks for the change, caches a green tree, and records a red one", async () => {
+    const { dir } = tempRepo({
+      "package.json": JSON.stringify({ scripts: { test: "node t.mjs" } }),
+      "t.mjs": 'import { existsSync } from "node:fs";\nprocess.exit(existsSync("FAIL") ? 1 : 0);\n',
+      "scripts/rules-check.mjs": 'console.log("rules ok");\n',
+      "README.md": "# r\n",
+    });
+    try {
+      await withHarnessHome(async () => {
+        writeFileSync(path.join(dir, "README.md"), "# r2\n");
+        const docs = await runVerify(dir);
+        assert.equal(docs.profile, "docs");
+        assert.deepEqual(docs.checks.map((c) => c.name), ["rules"]);
+        assert.equal(docs.green, true);
+
+        writeFileSync(path.join(dir, "a.mjs"), "export {};\n");
+        const code = await runVerify(dir);
+        assert.equal(code.profile, "code");
+        assert.deepEqual(code.checks.map((c) => c.name), ["rules", "tests"]);
+        assert.equal(code.green, true);
+        assert.equal(code.cached, false);
+        const again = await runVerify(dir);
+        assert.equal(again.cached, true, "the same tree is not checked twice");
+        assert.equal((await runVerify(dir, { cache: false })).cached, false);
+
+        writeFileSync(path.join(dir, "FAIL"), "");
+        const red = await runVerify(dir);
+        assert.equal(red.green, false);
+        assert.deepEqual(red.failed, ["tests"]);
+        assert.match(formatResult(red), /^VERIFY RED: tests$/m);
+        const state = readVerifyState(dir);
+        assert.equal(state.last.green, false);
+        assert.equal(state.green.key, code.key, "a red run keeps the last green record");
+        assert.match(formatResult(code), /^VERIFY GREEN [0-9a-f]{16} \(code\)$/m);
+        assert.equal(state.green.head, null, "a narrower green run sets no base for the Stop hook");
+
+        rmSync(path.join(dir, "FAIL"));
+        const full = await runVerify(dir, { full: true });
+        assert.equal(full.green, true);
+        const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir }).toString().trim();
+        assert.equal(readVerifyState(dir).green.head, head, "a full green run is the base");
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qam", "next"], { cwd: dir });
+        writeFileSync(path.join(dir, "README.md"), "# r3\n");
+        assert.equal((await runVerify(dir)).green, true);
+        assert.equal(readVerifyState(dir).green.head, head, "a docs run after a commit keeps the earlier base");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("C9: a write that would break a hook-loaded file is refused", () => {
+  const approved = (rel) => ({ hasDecision: `\`${rel}\`` });
+  const write = (rel, input) => decideDocs({ tool_name: input.content !== undefined ? "Write" : "Edit", tool_input: { file_path: rel, ...input } }, ROOT, approved(rel));
+
+  it("refuses module text that does not parse and allows text that does", () => {
+    const bad = write(".claude/hooks/after-bash.mjs", { content: "export const x = ;\n" });
+    assert.equal(bad.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.match(bad.reason, /after-bash\.mjs:1: SyntaxError/);
+    assert.equal(write(".claude/hooks/after-bash.mjs", { content: "export const x = 1;\n" }).decision, "allow");
+    const edit = write("harness/global/core.mjs", { old_string: "export const REFUSAL_RULES = Object.freeze({", new_string: "export const REFUSAL_RULES = Object.freeze({{" });
+    assert.equal(edit.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+  });
+
+  it("refuses hook-control JSON that does not parse and leaves other files alone", () => {
+    assert.equal(write(".claude/settings.json", { content: '{"hooks": }' }).ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.equal(write(".claude/settings.json", { content: '{"hooks": {}}' }).decision, "allow");
+    assert.equal(write("docs/notes.md", { content: "export const x = ;" }).decision, "allow");
+    assert.equal(write("tests/broken.test.mjs", { content: "export const x = ;" }).decision, "allow", "tests do not load as hooks");
+  });
+
+  it("computes the text an Edit or MultiEdit would leave", () => {
+    const abs = path.join(ROOT, "package.json");
+    const text = prospectiveWriteText(abs, { old_string: '"private": true', new_string: '"private": false' });
+    assert.match(text, /"private": false/);
+    assert.equal(prospectiveWriteText(abs, { old_string: "no such text anywhere", new_string: "x" }), null);
+    const multi = prospectiveWriteText(abs, { edits: [{ old_string: '"private": true', new_string: '"private": 1' }, { old_string: '"private": 1', new_string: '"private": 2' }] });
+    assert.match(multi, /"private": 2/);
+    assert.equal(prospectiveWriteText(abs, { content: "whole" }), "whole");
+  });
+});
+
+describe("F37: git commands that name a protected path", () => {
+  const bash = (command) => decideBash({ tool_name: "Bash", tool_input: { command } }, ROOT);
+
+  it("refuses stash, rm, mv and checkout-index on a protected path", () => {
+    for (const [command, rule] of [
+      ["git stash push -- AGENTS.md", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git stash -- harness/global/core.mjs", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git stash push -m wip -- .claude/hooks/guard-docs.mjs", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git stash push docs/PROTECTED.txt", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git rm AGENTS.md", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git rm --cached AGENTS.md", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git mv AGENTS.md notes.md", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git checkout-index -f AGENTS.md", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      ["git checkout-index -a -f", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      ["git checkout-index -af", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      // A pathspec that covers protected files: a directory above them, the whole tree, a glob, magic.
+      ["git rm -r .claude/hooks", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git rm -r --cached .", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ['git rm "*.mjs"', REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git mv .claude/hooks hooks-old", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git stash push -- .claude", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ['git stash push -- ":/"', REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git restore .claude", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git restore -s HEAD~3 -- harness", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git checkout HEAD~1 -- docs", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      // Paths the guard cannot see.
+      ["git rm --pathspec-from-file=list.txt", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git stash push --pathspec-from-file list.txt", REFUSAL_RULES.GIT_RESTORE_PROTECTED],
+      ["git checkout-index -f --stdin", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      // Spellings of the same (independent review): escapes, another directory, abbreviated options.
+      ["git rm .claude/hooks/guard\\-bash.mjs", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git -C .claude rm hooks/guard-bash.mjs", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["cd .claude && git rm -r hooks", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git checkout-index -f --prefix=.claude/ hooks/guard-bash.mjs", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      ["git rm --pathspec-fr=list.txt", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git checkout-index --al --for", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      ["git checkout-index --force --std", REFUSAL_RULES.GIT_CHECKOUT_PROTECTED],
+      ["git update-index --assume-unchanged harness/global/core.mjs", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+      ["git update-index --skip-worktree docs/PROTECTED.txt", REFUSAL_RULES.PROTECTED_SHELL_MUTATION],
+    ]) {
+      assert.equal(bash(command).ruleId, rule, command);
+    }
+  });
+
+  it("leaves the ordinary forms alone", () => {
+    for (const command of [
+      "git stash", "git stash push", "git stash push -- tests/x.mjs", "git stash list", "git stash show -p", "git stash save wip", "git rm tests/old.mjs", "git mv a.md b.md", "git checkout-index -a",
+      "git rm -r tests/old", 'git rm "tests/*.mjs"', "git mv src lib", "git stash push -- tests", 'git stash push -- ":!docs"', "git checkout main", "git restore src/a.mjs", "git restore --staged .claude",
+    ]) {
+      assert.notEqual(bash(command).decision, "deny", command);
+    }
+    for (const command of ["git update-index --refresh", "git restore --staged AGENTS.md"]) assert.notEqual(bash(command).decision, "deny", command);
+  });
+
+  it("refuses shell writes into the harness state (sensor and Stop records)", () => withHarnessHome((home) => {
+    const file = path.join(home, "state", "k", "stop-state-s.json").replace(/\\/g, "/");
+    for (const command of [`echo {} > ${file}`, `rm -rf ${home.replace(/\\/g, "/")}`]) assert.equal(bash(command).decision, "deny", command);
+  }));
+});
+
+/** Runs `fn(dir)` in a fresh workspace directory with its own harness state. */
+async function inWorkspace(fn) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sensor-ws-"));
+  try {
+    return await withHarnessHome(() => fn(dir));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A 16-hex digest for the sensors. */
+const D = (n) => n.toString(16).padStart(16, "0");
+
+describe("C4: the session sensors state a fact once", () => {
+  it("trips on the third refusal in a row, once, and an allowed call starts the count over", () => inWorkspace((dir) => {
+    const deny = () => trackSessionAnomaly(dir, "s", { hook: "guard-bash", tool: "Bash", decision: "deny", command: "git reset --hard" });
+    assert.equal(deny().warning, null);
+    assert.equal(deny().warning, null);
+    assert.match(deny().warning ?? "", /^Three tool calls in a row were refused\./);
+    assert.equal(deny().warning, null, "stated once");
+    trackSessionAnomaly(dir, "s", { hook: "guard-bash", tool: "Bash", decision: "allow", command: "git status" });
+    assert.equal(deny().consecutiveDenials, 1);
+  }));
+
+  it("trips on the second return of a file to earlier content, not on ordinary edits", () => inWorkspace((dir) => {
+    const write = (n, file = "src/a.mjs") => trackSessionAnomaly(dir, "s", { hook: "after-docs", tool: "Edit", targetRel: file, isEdit: true, contentDigest: D(n) });
+    for (const n of [1, 2, 3, 3, 4, 5, 6, 7, 8]) assert.equal(write(n, "src/b.mjs").warning, null, "new content, or the same content again");
+    for (const n of [1, 2, 3]) assert.equal(write(n).warning, null);
+    assert.equal(write(1).warning, null, "one return can be a deliberate revert");
+    const second = write(2);
+    assert.equal(second.warning, "src/a.mjs is back to content it had 3 edits ago, its second return to earlier content (edit 5). No green `npm run verify` recorded yet.");
+    assert.equal(second.interventionType, "HOT");
+    assert.equal(write(3).warning, null, "stated once");
+  }));
+
+  it("trips when a command prints the same output three times with no edit between", () => inWorkspace((dir) => {
+    const run = (n, command = "npm test") => trackSessionAnomaly(dir, "s", { hook: "after-bash", tool: "Bash", command, outputDigest: D(n) });
+    assert.equal(run(1).warning, null);
+    assert.equal(run(1).warning, null);
+    assert.equal(run(1).warning, "`npm test` printed the same output three times in a row with no edit between; running it again will not change it.");
+    assert.equal(run(1).warning, null, "stated once");
+    assert.equal(run(2).repeatedCmdStreak, 1, "new output starts over");
+    run(2);
+    trackSessionAnomaly(dir, "s", { hook: "after-docs", tool: "Edit", targetRel: "src/a.mjs", isEdit: true, contentDigest: D(9) });
+    assert.equal(run(2).repeatedCmdStreak, 1, "after an edit the same output is news");
+    assert.equal(run(2, "npm run lint").repeatedCmdStreak, 1, "another command starts over");
+  }));
+
+  it("starts over after a new green npm run verify, and names it", () => inWorkspace((dir) => {
+    const deny = () => trackSessionAnomaly(dir, "s", { hook: "guard-bash", tool: "Bash", decision: "deny", command: "git reset --hard" });
+    deny();
+    deny();
+    const stateDir = resolveStateDir(dir);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path.join(stateDir, "verify-state.json"), JSON.stringify({ green: { key: D(1), level: 1, at: "2026-12-04T10:00:00.000Z" } }));
+    assert.equal(deny().consecutiveDenials, 1, "the green run cleared the count");
+    const write = (n) => trackSessionAnomaly(dir, "s", { hook: "after-docs", tool: "Edit", targetRel: "a.mjs", isEdit: true, contentDigest: D(n) });
+    for (const n of [1, 2, 1]) write(n);
+    assert.match(write(2).warning ?? "", /Last green `npm run verify`: 2026-12-04 10:00 UTC\.$/);
+  }));
+});
+
+describe("C5: after-bash in Claude Code only feeds the sensors", () => {
+  it("keeps large output on disk only without --sensor-only", () => inWorkspace((dir) => {
+    const payload = { session_id: "s", tool_name: "Bash", tool_input: { command: "cat big.log" }, tool_response: { stdout: "x".repeat(9000) } };
+    assert.deepEqual(evaluateAfterBash(payload, dir, { sensorOnly: true }).output, {});
+    const note = evaluateAfterBash(payload, dir).output.hookSpecificOutput?.additionalContext ?? "";
+    assert.match(note, /^That command returned ~9 KB/);
+    assert.match(note, /`\.claude\/hooks\/\.observations\/[^`]+\.txt`/);
+  }));
+
+  it("Claude Code settings pass --sensor-only to after-bash and give the Stop hook time to verify", () => {
+    for (const rel of [".claude/settings.json", "harness/templates/claude-settings.json"]) {
+      const hooks = JSON.parse(readFileSync(path.join(ROOT, rel), "utf8")).hooks;
+      const after = hooks.PostToolUse.flatMap((g) => g.hooks).find((h) => h.command.includes("after-bash.mjs"));
+      assert.match(after.command, / --sensor-only$/, rel);
+      const stop = hooks.Stop.flatMap((g) => g.hooks).find((h) => h.command.includes("stop-checks.mjs"));
+      assert.match(stop.command, / --verify-timeout=280$/, rel);
+      assert.ok(stop.timeout >= 290, `${rel}: the hook outlives its verify budget`);
+    }
+  });
+});
+
+describe("C7: the Stop hook runs verify on a tree the session changed", () => {
+  // Stands in for scripts/verify.mjs: a plan line, then whatever verify-out.json holds.
+  const STUB = [
+    'import { readFileSync } from "node:fs";',
+    'const out = readFileSync(new URL("../verify-out.json", import.meta.url), "utf8").trim();',
+    'if (out === "hang") setTimeout(() => {}, 30_000);',
+    "else process.stdout.write(`verify: plan\\n${out}\\n`);",
+    "",
+  ].join("\n");
+  const RED = JSON.stringify({
+    green: false,
+    failed: ["tests"],
+    checks: [{ name: "rules", ok: true, excerpt: "" }, { name: "tests", ok: false, excerpt: "not ok 3 - adds numbers\n  error: 'Expected 2, got 3'" }],
+  });
+  const GREEN = JSON.stringify({ green: true, failed: [], checks: [{ name: "tests", ok: true, excerpt: "" }] });
+  const SESSION = "# Session State\n\n## ⏸ Blocker\n- None.\n\n## ❌ Problem\n- None.\n";
+  const BLOCKER = SESSION.replace("- None.\n\n## ❌", "- The suite needs the owner's API key; owner: add it to the environment.\n\n## ❌");
+
+  async function inRepo(fn) {
+    const repo = tempRepo({ "scripts/verify.mjs": STUB, "docs/PROTECTED.txt": "scripts/verify.mjs\n", "verify-out.json": GREEN, "docs/SESSION.md": SESSION, "src/a.mjs": "export const a = 1;\n" });
+    try {
+      return await withHarnessHome(() => fn({
+        ...repo,
+        verifyPrints: (text) => writeFileSync(path.join(repo.dir, "verify-out.json"), text),
+        stop: (extra = {}, opts = {}) => evaluateStop({ session_id: "s", ...extra }, repo.dir, { audit: false, ...opts }).output,
+      }));
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
+  }
+
+  it("blocks on a red run with the failing excerpt, and lets a repeated failure end the turn", () => inRepo(({ verifyPrints, stop }) => {
+    assert.deepEqual(stop(), {}, "green: the turn ends quietly");
+    verifyPrints(RED);
+    const red = stop();
+    assert.equal(red.decision, "block");
+    assert.match(red.reason, /^VERIFY RED: tests \(npm run verify -- --full\)\.\n\[tests\]\nnot ok 3 - adds numbers/, "no full green run on record: everything");
+    assert.doesNotMatch(red.reason, /\[rules\]/, "only the failing checks");
+    assert.match(red.reason, /under "⏸ Blocker" in docs\/SESSION\.md; the turn may then end\.$/);
+    const looped = stop({ stop_hook_active: true });
+    assert.equal(looped.decision, undefined);
+    assert.match(looped.systemMessage ?? "", /LOOP DETECTOR/);
+    verifyPrints(RED.replace("got 3", "got 4"));
+    assert.equal(stop({ stop_hook_active: true }).decision, undefined, "other numbers in the excerpt are the same failure");
+    assert.equal(stop().decision, "block", "a fresh stop (new owner turn) enforces the gate again");
+  }));
+
+  it("lets the turn end red once the session records a blocker, but not for a committed one or a Floor Guard failure", () => inRepo(({ dir, g, verifyPrints, stop }) => {
+    verifyPrints(RED);
+    writeFileSync(path.join(dir, "docs", "SESSION.md"), BLOCKER);
+    const out = stop();
+    assert.equal(out.decision, undefined);
+    assert.match(out.systemMessage ?? "", /VERIFY RED: tests/);
+    assert.match(out.systemMessage ?? "", /A blocker is recorded under ⏸ Blocker/);
+    g("commit", "-qam", "blocker");
+    assert.equal(stop().decision, "block", "a blocker that is already committed is not this session's");
+    writeFileSync(path.join(dir, "docs", "SESSION.md"), BLOCKER.replace("owner:", "owner, please:"));
+    mkdirSync(path.join(dir, "tests"), { recursive: true });
+    writeFileSync(path.join(dir, "tests", "a.test.mjs"), `it.${"skip"}("x", () => {});\n`);
+    const floor = stop();
+    assert.equal(floor.decision, "block", "a blocker never excuses test erosion");
+    assert.match(floor.reason, /Floor Guard failed/);
+  }));
+
+  it("skips a tree the session did not change, and ends unverified when verify gives no answer", () => inRepo(({ dir, verifyPrints, stop }) => {
+    verifyPrints(RED);
+    evaluateStart({ session_id: "s", source: "startup" }, dir, { audit: false, startKey: treeKey(dir) });
+    assert.deepEqual(stop(), {}, "nothing changed since the session started");
+    writeFileSync(path.join(dir, "src", "a.mjs"), "export const a = 2;\n");
+    assert.equal(stop().decision, "block");
+    assert.deepEqual(stop({}, { verify: false }), {});
+    verifyPrints("not json");
+    const none = stop();
+    assert.equal(none.decision, undefined);
+    assert.match(none.systemMessage ?? "", /npm run verify printed no result \(exit 0\); the turn ends unverified\./);
+    verifyPrints("hang");
+    const slow = stop({}, { verifyTimeoutMs: 1000 });
+    assert.equal(slow.decision, undefined);
+    assert.match(slow.systemMessage ?? "", /did not finish within 1 s; the turn ends unverified\./);
+  }));
+
+  it("treats temp paths and hashes as the same failure, and stops blocking after three red stops in a row", () => inRepo(({ verifyPrints, stop }) => {
+    const red = (text) => verifyPrints(JSON.stringify({ green: false, failed: ["tests"], checks: [{ name: "tests", ok: false, excerpt: text }] }));
+    red("ENOENT /tmp/verify-repo-a1B2c3/x.json at deadbeef01");
+    assert.equal(stop().decision, "block");
+    red("ENOENT /tmp/verify-repo-Zz9Yy8/x.json at 0badc0ffee");
+    assert.equal(stop({ stop_hook_active: true }).decision, undefined, "the same failure in another temp dir");
+    for (const [i, word] of ["alpha", "beta", "gamma"].entries()) {
+      red(`not ok - ${word} differs`);
+      assert.equal(stop(i === 0 ? {} : { stop_hook_active: true }).decision, "block", word);
+    }
+    red("not ok - delta differs");
+    const capped = stop({ stop_hook_active: true });
+    assert.equal(capped.decision, undefined, "a failure that changes its text every run still ends");
+    assert.match(capped.systemMessage ?? "", /Verify stayed red for 3 stops in a row/);
+    red("not ok - epsilon differs");
+    assert.equal(stop().decision, "block", "a fresh stop starts the count over");
+  }));
+
+  it("runs only a verify.mjs the project protects", () => inRepo(({ dir, g, verifyPrints, stop }) => {
+    verifyPrints(RED);
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\n");
+    g("commit", "-qam", "unprotect");
+    assert.deepEqual(stop(), {}, "an unprotected scripts/verify.mjs is the agent's own code: not run outside the sandbox");
+  }));
+
+  it("reads the ⏸ Blocker section, with None as empty", () => {
+    assert.equal(blockerOf(SESSION), "");
+    assert.equal(blockerOf("## Blocker\nnone\n"), "");
+    assert.equal(blockerOf("## ⏸ Blocker\n- CI needs a key (owner: add it)\n## Next\n- y\n"), "- CI needs a key (owner: add it)");
+    assert.equal(blockerOf("# S\n## ✅ Done\n- x\n"), "");
+  });
+});
+
+describe("C7/C12: session start", () => {
+  it("keeps the tree key across resume and compaction and takes a new one for a new session", async () => {
+    const { dir } = tempRepo({ "a.txt": "x\n" });
+    try {
+      await withHarnessHome(() => {
+        const start = (source, startKey) => evaluateStart({ session_id: "s", source }, dir, { audit: false, startKey });
+        const key = () => readJsonSafe(path.join(resolveStateDir(dir), "stop-state-s.json"), {}).startKey;
+        start("startup", D(1));
+        assert.equal(key(), D(1));
+        start("compact", D(2));
+        start("resume", D(3));
+        assert.equal(key(), D(1), "the same session keeps its start");
+        start("clear", D(4));
+        assert.equal(key(), D(4));
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("puts docs/SESSION.md into the start note, with secrets redacted and a length cap", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "session-note-"));
+    try {
+      mkdirSync(path.join(dir, "docs"));
+      const file = path.join(dir, "docs", "SESSION.md");
+      writeFileSync(file, `# Session State\r\n\r\n## ✅ Done\r\n- shipped\r\n- token ghp_${"a".repeat(36)}\r\n`);
+      const note = sessionFileNote(dir);
+      assert.match(note, /^docs\/SESSION\.md, the live handoff \(already loaded; no need to read it again\):\n# Session State\n\n## ✅ Done\n- shipped\n/);
+      assert.doesNotMatch(note, /ghp_a/);
+      assert.match(note, /\[REDACTED\]/);
+      writeFileSync(file, "x".repeat(6000));
+      const cut = sessionFileNote(dir);
+      assert.match(cut, /… \(cut; the rest is in the file\)$/);
+      assert.ok(cut.length < 4650, `${cut.length} chars`);
+      rmSync(file);
+      assert.equal(sessionFileNote(dir), "");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

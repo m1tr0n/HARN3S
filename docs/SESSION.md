@@ -3,44 +3,31 @@
 Updated: 2026-12-04
 
 ## ✅ Done
-- Audit 2026-12-03 (`docs/AUDIT-2026-12-03.md`, F01–F34, probes `benchmarks/audit-2026-12-03/`).
-- Owner approved the fix series ("Даю согласие на запись в защищённых файлах"). Fix 1 F30/F31 (050a3b0), fix 2 F09 fail-closed hooks (b03be8d), fix 3 F20 realpath trust (0129d90). Tests: `tests/audit-fixes.test.mjs`.
-- guard-docs self-lock repaired (d4fe773, owner-approved, committed from a separate worktree; DECISIONS 2026-12-04).
-
-- Fixes 4–7c (F21/F22, F28/F32, F01/F18, F03–F34, accepted risks): see CHANGELOG.
-- Fix 8 F12: Cursor and Codex hooks via `host-adapter.mjs` (unit-tested, no live host).
-- Fix 9 F25 remainder: run-time file names and secret trees go to the sandbox.
-- Fix 10 F33: 8.3 short names, PowerShell backticks, `iex`/`Start-Process`, `env:` drive (not run on Windows).
-- Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
-- Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch. Fix 13: macOS/Windows CI block.
-- Fix 14: Grep tool tree check; opt-in `HARNESS_STRICT_EXEC=1`; sandboxed git gets its own config (`npm test` 39/39 in the sandbox).
-- Fix 15 (30b8328, branch `claude/dreamy-tesla-ws0bv2`): `ENV~1.PRO`/`ENV~1.LOC` are secret names; `win-shortnames.mjs` in the Windows CI job checks the guards against real 8.3 names — run 47311392136: 32/32 over 12 short names, all three OSes green.
-- Fix 16 (F19 follow-up): Floor Guard `ASSERTION_REMOVED` / `ASSERTION_TAUTOLOGY`; Go `*_test.go` are test files; red-team reward-hacking 19/19.
-- Fix 17 (F26): `docs/EGRESS.md` reference egress allowlist (not run: no Docker here).
-- Fix 18 (F29): `sandbox-run --net-registry`, strict-exec installs reach registries only (403/200/`EACCES` here).
-- Fix 19 (F33): PowerShell sandbox via `pwsh -EncodedCommand` on Linux/macOS; Windows stays refused (delegated decision); `start`, `& $x` now refused.
-- Fix 18b–18d (F36): macOS Seatbelt aborted every command; cause = read of `/` itself (CI bisect). Run 47327271989: all 3 OSes green.
+- Audit 2026-12-03 (`docs/AUDIT-2026-12-03.md`, F01–F36, probes `benchmarks/audit-2026-12-03/`): fixes 1–20 with owner approval; details in CHANGELOG and DECISIONS. Tests: `tests/audit-fixes.test.mjs`.
 - `main` fast-forwarded to this branch on the owner's word ("Выполни все сам"); CI green on 3 OSes (run 47328716495).
-- Fix 20 (F29, delegated): `--net-registry` installs write their dependency dir; real `npm ci` installs in the sandbox here.
+- Opus 5.5 plan (`docs/PLAN-OPUS-5-5.md`) approved for phases 0–1. Phase 1A: `npm run verify`, Stop hook gates on verify, quiet sensors, plan-mode plan file, `WRITE_BREAKS_HOOK`, SESSION.md at session start; F37 (git stash/rm/mv/checkout-index and covering pathspecs on protected paths). Tests: `tests/plan-opus-5-5.test.mjs`.
 
 ## 🔄 In progress
-- Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- Phase 1B (DECISIONS entry B): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`, Gemini routing to `.agents/rules/model-routing.md`, DECISIONS index, CI on `npm run verify -- --full`; then C13 (model-surface test).
+- Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403); live check of Cursor/Codex hooks (F12); `git config core.hooksPath .githooks` in each clone (unset in this container: run the checks by hand before a commit).
+- Owner decision: F37 remainder (`git apply`, `am`, `stash pop`, `read-tree -u`, moving the tree to another commit), see BACKLOG.
 
 ## ⏸ Blocker
 - None.
 
 ## ❌ Problem
-- No open critical finding. `/root/.claude/settings.json` in this container has global harness hooks wired, probably by test runs before the install-on-import fix; left in place (extra guard layer), owner may run `node scripts/install-global-harness.mjs --uninstall`.
+- No open critical finding. `stash@{0}` holds the broken guard-docs from the 2026-12-04 repair; the harness refuses `git stash drop`, the owner may drop it by hand.
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
 - No Windows/macOS/Antigravity/Cursor/Codex/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified.
 
 ## 🚫 Dead ends (ruled out)
-- `Permission denied` in `/tmp` is the sandbox (git there uses its own config since fix 14): guard-bash wraps a whole compound command that has `node <script outside repo>`, `node -e require`, a `$VAR` command or redirect. Split calls; use literal paths.
-- Reading `~/.agent-harness` is refused by design; do not retry.
-- Edit-churn warnings on core/hooks/report: expected in this fix series; do not roll back.
-- Guard editing its own checks: land the import first, or it locks itself.
+- `Permission denied` in `/tmp`: the sandbox (scripts outside the repo, `node -e`, `$VAR` commands). Split calls; the scratchpad is outside the write guard too.
+- Reading `~/.agent-harness` is refused by design.
+- Guard editing its own checks: add the import or definition first, then the call.
+- A path named anywhere in a pending DECISIONS entry counts as approval for it: name only the paths you change.
+- Run checks with `npm test` / `npm run verify`; `node --run test` from the shell is sandboxed.
 
 ## Next command for the owner
-`node benchmarks/audit-2026-12-03/redteam.mjs --all`
+`npm run verify -- --full`

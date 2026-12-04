@@ -7,6 +7,15 @@
 ## Upcoming
 - [ ] Tailor `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `scripts/project-rules.mjs` to domain invariants.
 
+## Opus 5.5 plan (`docs/PLAN-OPUS-5-5.md`)
+- [x] Phase 1A: `npm run verify`, Stop gate on verify, quiet sensors, plan-mode plan file, `WRITE_BREAKS_HOOK`, SESSION.md at session start (DECISIONS 2026-12-04).
+- [ ] Phase 1B (entry B): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`; Gemini routing to `.agents/rules/model-routing.md`; DECISIONS index; CI runs `npm run verify -- --full`.
+- [ ] C13: model-surface test with message budgets.
+- [ ] Phase 2 (proposal for the owner): C8, C10, C14.
+- [ ] F37 remainder (owner decision): `git apply`, `git am`, `git stash apply|pop` after `git stash store`, `git update-index --cacheinfo` with `git checkout-index`, `git read-tree -u`, and moving the tree to another commit (`git checkout <commit>`, `git switch --detach`, `git reset --keep|--merge`) can rewrite protected files. Patch-based forms turn `npm run verify` red (rules-check) until DECISIONS changes; commit moves are not caught.
+- [ ] Independent-review limits (accepted risks in `docs/AUDIT-2026-12-03.md`): `rm`/`mv`/`cp` of a protected path given relative to a `cd` target; kill the Stop hook's verify process group on timeout and give the ZCode/Antigravity Stop hooks a larger budget; C9 checks syntax only, not missing exports; plan-mode file checks on Windows (8.3 names, case) and with `CLAUDE_CONFIG_DIR`.
+- [ ] `stash@{0}` (guard-docs repair, 2026-12-04) stays: the harness refuses `git stash drop`; the owner may drop it by hand.
+
 ## Open after the 2026-12-03 audit (accepted risks, `docs/AUDIT-2026-12-03.md` "Принятые риски")
 - [x] F08: audit branch fast-forwarded into `main` (2026-12-04, owner-approved).
 - [ ] F13: ruleset with `verify (ubuntu-latest)` required and no force-push/deletion of `main` — needs GitHub Pro or a public repository (API answered 403, 2026-12-04).

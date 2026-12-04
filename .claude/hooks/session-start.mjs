@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
-import { hookDisableFindings, updateJsonState } from "../../harness/global/core.mjs";
+import { hookDisableFindings, loadProtectedPaths, updateJsonState } from "../../harness/global/core.mjs";
 
 let recoverOrphanedVaults = null;
 try {
@@ -84,11 +84,11 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     .map((l) => l.slice(3).trim())
     .filter(Boolean);
 
-  updateJsonState(stateFile, (prev) => ({
-    ...prev,
-    untrackedAtStart,
-    startedAt: Date.now(),
-  }));
+  // A resumed or compacted session keeps its start marks, so the Stop hook still sees every change it made.
+  const continuing = payload?.source === "resume" || payload?.source === "compact";
+  updateJsonState(stateFile, (prev) => (continuing && prev?.startedAt
+    ? { ...prev, startKey: prev.startKey ?? opts?.startKey ?? null }
+    : { ...prev, untrackedAtStart, startedAt: Date.now(), startKey: opts?.startKey ?? null }));
 
   const branch = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], root) ?? "main";
   const dirty = lines.length;
@@ -149,8 +149,18 @@ async function main() {
   if (process.env.RULES_BASE_REF) hookDisable.push("environment: RULES_BASE_REF is set");
   let hooksPathWarning = null;
   try { hooksPathWarning = hooksPathProblem(DEFAULT_ROOT); } catch { hooksPathWarning = null; }
+  // The tree as the session found it, so the Stop hook verifies only a session that changed something (plan C7).
+  let startKey = null;
+  try {
+    // Imported unsandboxed: only a verify.mjs the project protects (docs/PROTECTED.txt).
+    if (!loadProtectedPaths(DEFAULT_ROOT).includes("scripts/verify.mjs")) throw new Error("verify.mjs not protected");
+    const { treeKey } = await import(pathToFileURL(path.join(DEFAULT_ROOT, "scripts", "verify.mjs")).href);
+    startKey = treeKey(DEFAULT_ROOT);
+  } catch {
+    startKey = null;
+  }
   const { output } = evaluate(payload, DEFAULT_ROOT, {
-    brokenGuards, hookDisable, hooksPathWarning, ...(apiHealth !== undefined ? { apiHealth } : {}),
+    brokenGuards, hookDisable, hooksPathWarning, startKey, ...(apiHealth !== undefined ? { apiHealth } : {}),
   });
   process.stdout.write(JSON.stringify(output));
 }

@@ -83,6 +83,8 @@ function resolvePointerPaths(root = ROOT, sessionId = null) {
 const TAIL_BYTES = 4 * 1024 * 1024; // transcripts run to tens of MB; the end is what matters
 const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // older than this, SESSION.md is the better guide
 const NOTE_LIMIT = 2800;
+const SESSION_LIMIT = 4500; // docs/SESSION.md is kept under 4,000 characters (session-compact)
+const START_NOTE_LIMIT = 9000; // Claude Code cuts hook context at 10,000 characters
 
 const clip = (text, n) => {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();
@@ -288,17 +290,16 @@ function antigravityPlans(dir) {
   return plans;
 }
 
-/** Extracts substantive `## 🚫 Dead ends (ruled out)` entries from `docs/SESSION.md` (Pattern 19). */
-function extractSessionDeadEnds(root = ROOT) {
-  const sessionFile = path.join(root, "docs", "SESSION.md");
-  if (!existsSync(sessionFile)) return "";
+/**
+ * `docs/SESSION.md` for the start of a session (plan C12): the whole live handoff, so the agent
+ * need not read it first. Secrets are redacted; a file over SESSION_LIMIT characters is cut.
+ */
+export function sessionFileNote(root = ROOT) {
   try {
-    const raw = readFileSync(sessionFile, "utf8");
-    const m = raw.match(/(?:^|\r?\n)## 🚫 Dead ends \(ruled out\)\r?\n([\s\S]*?)(?=\r?\n## |$)/);
-    if (!m) return "";
-    const body = m[1].trim();
-    if (!body || /^(?:-\s*)?none\.?$/i.test(body)) return "";
-    return clipMarkdown(redactSecrets(body), 400, false);
+    const text = redactSecrets(readFileSync(path.join(root, "docs", "SESSION.md"), "utf8").replace(/\r\n/g, "\n").trim());
+    if (!text) return "";
+    const body = text.length > SESSION_LIMIT ? `${text.slice(0, SESSION_LIMIT - 1)}… (cut; the rest is in the file)` : text;
+    return `docs/SESSION.md, the live handoff (already loaded; no need to read it again):\n${body}`;
   } catch {
     return "";
   }
@@ -526,14 +527,14 @@ export function handle(input, now = Date.now(), root = ROOT, opts = {}) {
       }
       note = buildNote({ ...prev, plans }, parsed, now, root);
     }
-    const sessionDeadEnds = extractSessionDeadEnds(root);
+    const sessionNote = sessionFileNote(root);
     const parts = [];
+    if (sessionNote) parts.push(sessionNote);
     if (checkpoint) parts.push(formatCheckpointSection(checkpoint));
-    if (sessionDeadEnds) parts.push(`Dead ends in SESSION.md (ruled out — do not retry):\n${sessionDeadEnds}`);
     if (note) parts.push(note);
     if (parts.length > 0) {
       const combined = parts.join("\n---\n");
-      note = combined.length > NOTE_LIMIT ? combined.slice(0, NOTE_LIMIT - 1) + "…" : combined;
+      note = combined.length > START_NOTE_LIMIT ? combined.slice(0, START_NOTE_LIMIT - 1) + "…" : combined;
     }
   }
   if (event === "SessionStart" || event === "Stop") {

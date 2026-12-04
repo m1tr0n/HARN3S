@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased] - Opus 5.5 plan, phase 1A (`docs/PLAN-OPUS-5-5.md`)
+### Added
+- `npm run verify` (`scripts/verify.mjs`): picks the checks from the paths changed since a base commit (documents: rules and session budget; code: also Floor Guard and tests; guards and hook wiring: also the red-team corpus and audit probes), caches a green tree by content hash outside the workspace, ends with `VERIFY GREEN <key>` and the critic-gate route or `VERIFY RED: <checks>`. Under `HARNESS_STRICT_EXEC=1` only the four protected harness scripts run outside the OS sandbox.
+- Stop hook runs `verify` when the session changed the tree; it blocks once per failure with the failing excerpt and lets the turn end when the same failure repeats, after three red stops in a row, or when a blocker is written under `⏸ Blocker` in `docs/SESSION.md` (never for Floor Guard). It diffs from the commit of the last full green run (`--full` without one) and runs only a `scripts/verify.mjs` that `docs/PROTECTED.txt` lists. Claude Code gives it 300 s (`--verify-timeout=280`); other hosts 40 s.
+- In Claude Code plan mode the write guard allows the host's own plan file (`~/.claude/plans/<name>.md`, no symlink or hard link).
+- `WRITE_BREAKS_HOOK`: a write after which a module the hooks load would not pass `node --check`, or a hook-control JSON file would not parse, is refused (a broken guard fails closed and refuses its own repair).
+- SessionStart puts the whole `docs/SESSION.md` into the context.
+### Changed
+- Session sensors state a fact once: three refusals in a row, a file's second return to earlier content, the same command with the same output three times with no edit between; a new green `verify` resets them. The per-edit churn warning and the COLD roll-back order are gone.
+- In Claude Code `after-bash` only feeds the sensors (`--sensor-only`); the host keeps large output itself.
+### Security
+- F37: guard-bash refuses `git stash push`, `git rm`, `git mv` and `git checkout-index -f` on a protected path, any pathspec that covers protected files (`git rm -r .claude/hooks`, `git restore .claude`, globs, `:/`), paths read from a file (`--pathspec-from-file`, `checkout-index -f --stdin`), other spellings of the same paths (backslash escapes, `git -C`, `cd … &&`, `checkout-index --prefix=`, abbreviated options), and `git update-index --assume-unchanged|--skip-worktree`. Deleting the hook files used to switch every guard off.
+- The shell guard refuses writes into the harness state directory (Stop and verify records).
+
 ## [Unreleased] - audit fixes (`docs/AUDIT-2026-12-03.md`)
 ### Security
 - F30/F31: guard-bash refuses a command it cannot inspect completely (`COMMAND_TOO_COMPLEX`: more than 150 parts, nesting deeper than 32, longer than 64 KiB, analysis over 2 s). Before, 200 × `true &&` hid any command. Deep `$( )` nesting is checked in milliseconds instead of seconds.

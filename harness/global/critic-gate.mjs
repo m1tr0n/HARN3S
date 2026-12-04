@@ -58,6 +58,7 @@ const SECURITY_PREFIXES = [
   "harness/global/",
   "scripts/sandbox-run.mjs",
   "scripts/floor-guard.mjs",
+  "scripts/verify.mjs",
   "scripts/rules-check.mjs",
   "scripts/rules-check.ts",
   "scripts/install-global-harness.mjs",

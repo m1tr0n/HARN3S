@@ -5,7 +5,7 @@
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, classifyWriteContent, classifyWriteRefusal, pendingDecisionText } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, REFUSAL_RULES, classifyWriteContent, classifyWriteRefusal, classifyWriteSyntax, pendingDecisionText } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -64,7 +64,9 @@ export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   let refusal;
   try {
     const hasDecision = opts?.hasDecision !== undefined ? opts.hasDecision : () => decisionsEntryAdded(root);
-    refusal = classifyWriteRefusal(target, root, { hasDecision }) || classifyWriteContent(target, root, newTextsOf(input));
+    const planMode = payload?.permission_mode === "plan";
+    refusal = classifyWriteRefusal(target, root, { hasDecision, planMode }) || classifyWriteContent(target, root, newTextsOf(input)) ||
+      classifyWriteSyntax(target, root, input);
   } catch {
     return {
       decision: "deny",

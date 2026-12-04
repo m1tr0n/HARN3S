@@ -48,6 +48,7 @@ scripts/harness-metrics.mjs
 scripts/ab-benchmark.mjs
 scripts/harness-incident.mjs
 scripts/harness-sync.mjs
+scripts/verify.mjs
 scripts/bootstrap.mjs
 scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs

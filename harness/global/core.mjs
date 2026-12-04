@@ -6,7 +6,7 @@
 //   4. Command refusal engine, file-write perimeter guard, and selective OS-sandbox router.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,6 +78,8 @@ export const REFUSAL_RULES = Object.freeze({
   TRACKED_TREE_DELETE: "TRACKED_TREE_DELETE",
   GIT_PUSH_UNKNOWN_REMOTE: "GIT_PUSH_UNKNOWN_REMOTE",
   SECRET_ENV_READ: "SECRET_ENV_READ",
+  // Plan C9 (docs/PLAN-OPUS-5-5.md).
+  WRITE_BREAKS_HOOK: "WRITE_BREAKS_HOOK",
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -466,6 +468,50 @@ const findProtectedHit = (tok, protectedList, root) => {
     rels.map((r) => expandShortRel(r, listed)[0]).find(Boolean) ?? null; // audit F33: `AGENTS~1.MD`
 };
 
+/** Whether `word` is the long option `--<name>` as git reads it: any prefix of `name` of at least `min` letters, `=value` allowed. */
+const isLongOpt = (word, name, min = 2) => {
+  const w = String(word ?? "").toLowerCase();
+  if (!w.startsWith("--")) return false;
+  const body = w.slice(2).split("=")[0];
+  return body.length >= Math.min(min, name.length) && name.startsWith(body);
+};
+
+/**
+ * A protected path that a git pathspec names or covers (audit F37): the path itself, a directory
+ * above it (`.claude/hooks`, `.`), a glob whose fixed prefix leads to it (`.claude/*`, `*.mjs`), or
+ * pathspec magic that can name the whole tree (`:/`, `:(top)`). Exclusions (`:!x`) only subtract.
+ */
+const protectedPathspecHit = (tok, protectedList, root) => {
+  // git unescapes `\x` in a pathspec on POSIX (`guard\-bash.mjs` names guard-bash.mjs); on Windows `\` separates.
+  const spec = process.platform === "win32" ? String(tok ?? "") : String(tok ?? "").replace(/\\(.)/g, "$1");
+  if (/^:(?:[!^]|\(exclude\))/i.test(spec)) return null;
+  const listed = [...protectedList.map((p) => p.replace(/^\.\//, "")), ...PROTECTED_DIRS];
+  if (spec.startsWith(":")) return listed[0] ?? null; // before stripNtfsArtifacts, which reads `:/` as a stream name
+  const raw = stripNtfsArtifacts(spec).replace(/\\/g, "/");
+  if (!raw || raw.startsWith("-")) return null;
+  const hit = findProtectedHit(raw, protectedList, root);
+  if (hit) return hit;
+  // `git -C <dir>` and `cd <dir> &&` resolve the pathspec elsewhere: a relative path that ends a
+  // protected path, or names a directory segment of one, counts wherever it is resolved.
+  const tail = raw.replace(/^(?:\.{1,2}\/)+/, "").replace(/\/+$/, "").toLowerCase();
+  if (tail && !path.isAbsolute(tail) && !GLOB_CHARS_RE.test(tail)) {
+    const segHit = listed.find((p) => { const q = `/${p.toLowerCase().replace(/\/+$/, "")}`; return q.endsWith(`/${tail}`) || q.includes(`/${tail}/`); });
+    if (segHit) return segHit;
+  }
+  if (!root) return null;
+  const fixed = GLOB_CHARS_RE.test(raw) ? raw.split(/[*?[]/)[0] : raw;
+  const rels = new Set([path.relative(root, path.resolve(root, fixed)).split(path.sep).join("/")]);
+  try { rels.add(path.relative(realpathThroughAncestor(root), realpathThroughAncestor(path.resolve(root, fixed))).split(path.sep).join("/")); } catch {}
+  for (const rel of rels) {
+    if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    const r = rel.replace(/\/+$/, "").toLowerCase();
+    const isPrefix = GLOB_CHARS_RE.test(raw) && !fixed.endsWith("/");
+    const found = listed.find((p) => r === "" || p.toLowerCase().startsWith(isPrefix ? r : `${r}/`));
+    if (found) return found;
+  }
+  return null;
+};
+
 /** Claude Code settings in the home directory that can switch hooks off (audit F21); the shell may not write them. */
 const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude.json",
   // Start-up files: code written here runs in every later shell or session (audit F27).
@@ -476,6 +522,9 @@ function homeHookFileHit(token) {
   const raw = expandHomePath(stripNtfsArtifacts(String(token ?? "")).replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
   if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
   const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
+  // The harness state (verify cache, Stop start mark, sensors) is outside the workspace so the agent cannot forge it.
+  const state = path.resolve(process.env.AGENT_HARNESS_HOME || path.join(home, ".agent-harness")).replace(/\\/g, "/").toLowerCase();
+  if (abs === state || abs.startsWith(`${state}/`)) return "~/.agent-harness/";
   const f = HOME_HOOK_FILES.find((p) => abs === path.join(home, p).replace(/\\/g, "/").toLowerCase());
   return f ? `~/${f}` : null;
 }
@@ -762,6 +811,11 @@ function checkGitCommand(parsedGit, protectedList, root) {
       if (kIdx !== -1 && pos.length > kIdx + 1 && pos[kIdx + 1] !== ".githooks") return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "changing `core.hooksPath` away from `.githooks` disables pre-commit enforcement" };
     }
   }
+  // Audit F37: paths read from a file cannot be checked against docs/PROTECTED.txt.
+  const fromFileRule = { rm: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, stash: REFUSAL_RULES.GIT_RESTORE_PROTECTED, restore: REFUSAL_RULES.GIT_RESTORE_PROTECTED, checkout: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED }[sub];
+  if (fromFileRule && restLower.some((w) => isLongOpt(w, "pathspec-from-file", 9))) {
+    return { ruleId: fromFileRule, reason: `\`git ${sub} --pathspec-from-file\` takes its paths from a file the guard cannot check against docs/PROTECTED.txt; name the paths on the command line` };
+  }
   if (sub === "checkout" || sub === "switch") {
     const isCo = sub === "checkout", vFlags = isCo ? GIT_FLAGS.checkout : GIT_FLAGS.switch, crRe = isCo ? /^-[bB]./ : /^-[cC]./;
     const crFlags = isCo ? new Set(["-b", "-B", "--orphan"]) : new Set(["-c", "-C", "--orphan"]);
@@ -777,15 +831,51 @@ function checkGitCommand(parsedGit, protectedList, root) {
       }
       if (!isCo || (!afterDD && a.startsWith("-"))) continue;
       if (isTreeWildcard(a) && (afterDD || !sawCreate)) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_FORCE, reason: "`git checkout .` discards all uncommitted working-tree changes" };
-      if (!sawCreate || afterDD) { const hit = findProtectedHit(a, protectedList, root); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance` }; }
+      if (!sawCreate || afterDD) { const hit = protectedPathspecHit(a, protectedList, root); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance (to change branches, use \`git switch\`)` }; }
     }
   }
-  if (sub === "restore" && (!(restLower.includes("--staged") || rest.includes("-S")) || restLower.includes("--worktree") || rest.includes("-W"))) {
+  const shortHas = (ch) => rest.some((w) => /^-[A-Za-z]+$/.test(w) && w.includes(ch));
+  if (sub === "restore" && (!(restLower.some((w) => isLongOpt(w, "staged", 3)) || shortHas("S")) || restLower.some((w) => isLongOpt(w, "worktree")) || shortHas("W"))) {
     for (const a of rest) {
       if (a.startsWith("--source=") || a.startsWith("-s") || a === "--" || a.startsWith("-")) continue;
       if (isTreeWildcard(a)) return { ruleId: REFUSAL_RULES.GIT_RESTORE_WORKTREE, reason: "`git restore .` discards uncommitted working-tree changes" };
-      const hit = findProtectedHit(a, protectedList, root);
+      const hit = protectedPathspecHit(a, protectedList, root);
       if (hit) return { ruleId: REFUSAL_RULES.GIT_RESTORE_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); restoring it from shell bypasses DECISIONS governance` };
+    }
+  }
+  // Audit F37: index flags that hide working-tree edits from `git diff`/`status`, so from `npm run verify` and the Stop hook.
+  if (sub === "update-index" && restLower.some((w) => isLongOpt(w, "assume-unchanged", 3) || isLongOpt(w, "skip-worktree", 3))) {
+    return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: "`git update-index --assume-unchanged/--skip-worktree` hides edits from git, so from the checks that decide a change is done" };
+  }
+  // Audit F37: stash, rm, mv and checkout-index reset, delete, rename or rewrite the paths they name.
+  if (sub === "stash" || sub === "rm" || sub === "mv" || sub === "checkout-index") {
+    const shortFlags = (ch) => restLower.some((w) => /^-[a-z]+$/.test(w) && w.includes(ch));
+    const force = restLower.some((w) => isLongOpt(w, "force")) || shortFlags("f");
+    if (sub === "checkout-index" && force && (restLower.some((w) => isLongOpt(w, "all") || isLongOpt(w, "stdin", 3)) || shortFlags("a"))) {
+      return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: "`git checkout-index -f` with `-a` or `--stdin` rewrites tracked files the guard cannot check, protected ones included" };
+    }
+    let ops = [];
+    if (sub === "stash") {
+      const args = rest[0] === "push" ? rest.slice(1) : rest.length === 0 || rest[0].startsWith("-") ? rest : [];
+      for (let i = 0, afterDD = false; i < args.length; i++) {
+        const a = args[i];
+        if (afterDD) ops.push(a);
+        else if (a === "--") afterDD = true;
+        else if (a === "-m" || a === "--message") i++;
+        else if (!a.startsWith("-")) ops.push(a);
+      }
+    } else {
+      ops = rest.filter((a) => a !== "--" && !a.startsWith("-"));
+    }
+    // `checkout-index --prefix=<dir>/` writes <dir>/<path>: the target is prefix and path together.
+    const prefix = sub === "checkout-index" ? rest.find((w) => w.includes("=") && isLongOpt(w, "prefix"))?.split("=").slice(1).join("=") : "";
+    if (prefix) ops = ops.map((a) => `${prefix}${a}`);
+    for (const a of ops) {
+      const hit = protectedPathspecHit(a, protectedList, root);
+      if (!hit) continue;
+      if (sub === "stash") return { ruleId: REFUSAL_RULES.GIT_RESTORE_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); stashing it from shell resets it, bypassing DECISIONS governance` };
+      if (sub === "checkout-index") return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); rewriting it from the index bypasses DECISIONS governance` };
+      return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: `${hit} is protected (docs/PROTECTED.txt); \`git ${sub}\` deletes or renames it from shell, bypassing DECISIONS governance` };
     }
   }
   return null;
@@ -1099,11 +1189,38 @@ export function refusalFor(command, options = {}) {
 }
 
 /**
+ * Whether `absTarget` is Claude Code's own plan file: `<name>.md` directly in `plans/` of the host
+ * config directory (`~/.claude`, or `$CLAUDE_CONFIG_DIR` when set), where neither `plans` nor the
+ * file is a symlink, the file has one link, and the name is not a secret. The write guard allows it
+ * in plan mode only (plan finding P8).
+ */
+export function isHostPlanFile(absTarget, { home = os.homedir(), env = process.env } = {}) {
+  const abs = path.resolve(String(absTarget ?? ""));
+  const name = path.basename(abs);
+  if (!/^[\w-][\w.-]*\.md$/i.test(name) || isSecretPath(abs)) return false;
+  const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const configDirs = [path.join(path.resolve(String(home)), ".claude")];
+  if (env?.CLAUDE_CONFIG_DIR) configDirs.push(path.resolve(String(env.CLAUDE_CONFIG_DIR)));
+  for (const configDir of configDirs) {
+    if (!same(path.dirname(abs), path.join(configDir, "plans"))) continue;
+    try {
+      if (!same(realpathThroughAncestor(abs), path.join(realpathThroughAncestor(configDir), "plans", name))) continue;
+      let st = null;
+      try { st = lstatSync(abs); } catch {}
+      if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink > 1)) continue;
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+/**
  * File-write perimeter guard returning `{ ruleId, reason }` or null.
  * Allows Antigravity brain artifacts inside `~/.gemini/antigravity/brain/` (excluding secrets) and
  * blocks out-of-workspace writes, `.git` hooks/config/info, secret files, and unapproved `PROTECTED.txt` edits.
+ * With `planMode: true` (Claude Code plan mode) the host's own plan file is allowed (`isHostPlanFile`).
  */
-export function classifyWriteRefusal(target, root, { hasDecision = false } = {}) {
+export function classifyWriteRefusal(target, root, { hasDecision = false, planMode = false, home = undefined, env = undefined } = {}) {
   if (!target) return null;
   const cleanTarget = stripNtfsArtifacts(target);
   if (!cleanTarget) return null;
@@ -1118,6 +1235,7 @@ export function classifyWriteRefusal(target, root, { hasDecision = false } = {})
   try { realRelRaw = path.relative(realpathThroughAncestor(baseRoot), realpathThroughAncestor(absTarget)); } catch {}
   const lexRel = relRaw.split(path.sep).join("/"), realRel = realRelRaw.split(path.sep).join("/");
   if (outside(lexRel, relRaw) || outside(realRel, realRelRaw)) {
+    if (planMode === true && outside(realRel, realRelRaw) && isHostPlanFile(absTarget, { home, env })) return null;
     return {
       ruleId: REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE,
       reason: `Blocked: ${target} is outside the workspace root (${baseRoot})${outside(lexRel, relRaw) ? "" : " through a symlink"}; modifying host or global harness files is refused.`,
@@ -1211,6 +1329,72 @@ export function classifyWriteContent(target, root, texts = []) {
   if (!rel) return null;
   const hit = texts.map((t) => String(t ?? "")).join("\n").match(HOOK_DISABLE_RE);
   return hit ? { ruleId: REFUSAL_RULES.HOOKS_DISABLE, reason: `Blocked: writing \`${hit[0]}\` into ${rel} would switch harness guards off; only the owner may do that, by hand` } : null;
+}
+
+const LIVE_MODULE_RE = /^(?:harness\/global|\.claude\/hooks|scripts)\/[^/]+\.(?:mjs|js|cjs)$/i;
+
+/** Text a Write, Edit or MultiEdit call would leave in `abs`, or null when it cannot be known. */
+export function prospectiveWriteText(abs, input = {}) {
+  if (typeof input?.content === "string") return input.content;
+  const edits = Array.isArray(input?.edits) ? input.edits : [input];
+  let text;
+  try { text = readFileSync(abs, "utf8"); } catch { return null; }
+  for (const e of edits) {
+    const oldS = e?.old_string, newS = e?.new_string;
+    if (typeof oldS !== "string" || typeof newS !== "string" || oldS === "") return null;
+    if (e?.replace_all === true) {
+      text = text.split(oldS).join(newS);
+      continue;
+    }
+    const i = text.indexOf(oldS);
+    if (i < 0 || text.indexOf(oldS, i + 1) >= 0) return null; // the edit tool rejects it itself
+    text = text.slice(0, i) + newS + text.slice(i + oldS.length);
+  }
+  return text;
+}
+
+/**
+ * Refuses a write after which a module the hooks load would not parse (`node --check`), or a
+ * hook-control JSON file would not be JSON. The hooks fail closed, so such a file refuses every
+ * later tool call and the agent can no longer repair it (plan C9). Unknown results allow.
+ */
+export function classifyWriteSyntax(target, root, input = {}) {
+  const baseRoot = root ? path.resolve(root) : process.cwd();
+  const abs = path.resolve(baseRoot, stripNtfsArtifacts(String(target ?? "")).replace(/\\/g, "/"));
+  const rel = path.relative(baseRoot, abs).split(path.sep).join("/");
+  let realRel = rel; // a symlinked alias of a hook file is the hook file
+  try { realRel = path.relative(realpathThroughAncestor(baseRoot), realpathThroughAncestor(abs)).split(path.sep).join("/"); } catch {}
+  const isModule = LIVE_MODULE_RE.test(rel) || LIVE_MODULE_RE.test(realRel);
+  if (!isModule && ![rel, realRel].some((r) => HOOK_CONTROL_FILE_RE.test(r) && /\.json$/i.test(r))) return null;
+  const text = prospectiveWriteText(abs, input);
+  if (text === null) return null;
+  let detail = "";
+  if (!isModule) {
+    try { JSON.parse(text); return null; } catch (err) { detail = err instanceof Error ? err.message : String(err); }
+  } else {
+    let dir = "";
+    try {
+      dir = mkdtempSync(path.join(os.tmpdir(), "harness-check-"));
+      const file = path.join(dir, path.basename(abs));
+      writeFileSync(file, text);
+      const r = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", timeout: 10_000 });
+      if (r.status === 0 || r.status === null) return null; // a timeout or a signal is no verdict
+      const lines = String(r.stderr ?? "").split(/\r?\n/);
+      const where = (lines.find((l) => l.startsWith(file)) ?? "").replace(file, rel);
+      const what = (lines.find((l) => /^\w*Error\b/.test(l.trim())) ?? "syntax error").trim();
+      detail = where ? `${where}: ${what}` : what;
+    } catch {
+      return null;
+    } finally {
+      if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
+  }
+  return {
+    ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK,
+    reason: `Blocked: after this write ${rel} would not parse (${detail.slice(0, 200)}). ${isModule
+      ? "The hooks load it and fail closed, so a broken copy would refuse every later tool call"
+      : "A hook-control file that does not parse can switch the guards off"}; fix the new text and retry.`,
+  };
 }
 
 /** Claude Code settings files that are in effect for `root`, for the session-start check. */

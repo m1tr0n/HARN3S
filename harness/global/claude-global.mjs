@@ -29,6 +29,7 @@ import {
   classifyCommandRefusal,
   classifyWriteContent,
   classifyWriteRefusal,
+  classifyWriteSyntax,
   extractReadCandidates,
   gitLine,
   handoff,
@@ -238,8 +239,8 @@ export function handle(hook, input) {
       const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
-      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => pendingDecisionText(root) }) ||
-        classifyWriteContent(target, root, newTextsOf(inputObj));
+      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => pendingDecisionText(root), planMode: input?.permission_mode === "plan" }) ||
+        classifyWriteContent(target, root, newTextsOf(inputObj)) || classifyWriteSyntax(target, root, inputObj);
       if (refusal) {
         const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, reason: refusal.reason, targetRel: target, durationMs: performance.now() - t0 }, root);

@@ -1,7 +1,7 @@
 // Tamper-resistant out-of-workspace hook audit telemetry and session anomaly tracking.
 // Shared between global hooks (~/.agent-harness/) and project hooks (.claude/hooks/*.mjs).
 //   - Stores hash-chained JSONL logs (<= 400 B/line) in ~/.agent-harness/audit/<keyOf(ws)>/
-//   - Tracks consecutive PreToolUse denials (>= 3) & edit churn (>= 4) in ~/.agent-harness/state/<keyOf(ws)>/
+//   - Session sensors (refusal streak, return to earlier content, repeated output) in ~/.agent-harness/state/<keyOf(ws)>/
 import { createHash } from "node:crypto";
 import {
   closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeSync,
@@ -276,10 +276,21 @@ export function readHookAudit(ws = process.cwd(), sessionId = null) {
   return sessionId ? entries : entries.sort((a, b) => String(a.ts || "").localeCompare(String(b.ts || "")));
 }
 
+const SENSOR_RING = 6;
+
+/** When the last green `npm run verify` was recorded for this workspace (`scripts/verify.mjs`), or "". */
+function lastGreenAt(stateDir) {
+  const at = readJsonSafe(path.join(stateDir, "verify-state.json"), {})?.green?.at;
+  return typeof at === "string" ? at : "";
+}
+
 /**
- * Tracks per-session PreToolUse denial streaks (>= 3), file edit churn (>= 4),
- * and AutoRL Efficiency Perceptor first-visit vs. revisited command loops in `stateDir`
- * with deterministic `NONE | HOT | COLD` intervention graduation.
+ * Session sensors (docs/PLAN-OPUS-5-5.md, C4). Each states a fact once, on the call that makes it
+ * true: three refused tool calls in a row; a file written back to content it had earlier, for the
+ * second time (`event.contentDigest`, sent after the write); the same command printing the same
+ * output three times in a row with no edit between (`event.outputDigest`, sent after it ran).
+ * A new green `npm run verify` clears the counters. The counts and `interventionType` (HOT/COLD)
+ * stay in the result for metrics; only `warning` reaches the model.
  */
 export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", event = null) {
   const wsRoot = normalizeWs(ws);
@@ -292,66 +303,64 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
   const hookStr = String(event?.hook ?? "");
   const toolStr = String(event?.tool ?? "");
   const rawCmd = event?.command != null ? String(event.command) : "";
-  const cmdDigest = event?.cmdDigest
-    ? String(event.cmdDigest).replace(/[^0-9a-f]/gi, "").slice(0, 16).toLowerCase()
-    : rawCmd.trim()
-      ? sha256Hex(rawCmd).slice(0, 16)
-      : "";
+  const hex16 = (v) => String(v ?? "").replace(/[^0-9a-f]/gi, "").slice(0, 16).toLowerCase();
+  const cmdDigest = event?.cmdDigest ? hex16(event.cmdDigest) : rawCmd.trim() ? sha256Hex(rawCmd).slice(0, 16) : "";
+  const outputDigest = event?.outputDigest != null ? hex16(event.outputDigest) : "";
+  const contentDigest = event?.contentDigest != null ? hex16(event.contentDigest) : "";
   const isGuardHook = /^guard-/i.test(hookStr);
   const shouldCountEdit = Boolean(targetRel) && (
     event?.isEdit === true ||
     (!isGuardHook && decision !== "deny" && (hookStr === "after-docs" || EDIT_TOOL_RE.test(toolStr) || (!toolStr && !decision)))
   );
-  const actionKey = cmdDigest ? `${hookStr || "cmd"}:${cmdDigest}` : targetRel ? `${hookStr || "edit"}:${targetRel}` : "";
+  // The command sensor judges a command after it ran; the PreToolUse guards feed the revisit ratio.
+  const actionKey = outputDigest ? "" : cmdDigest ? `${hookStr || "cmd"}:${cmdDigest}` : targetRel ? `${hookStr || "edit"}:${targetRel}` : "";
+  const greenAt = event ? lastGreenAt(stateDir) : "";
+  const map = (v) => (v && typeof v === "object" && !Array.isArray(v) ? { ...v } : {});
+  const trips = [];
 
   const defaultState = {
-    consecutiveDenials: 0,
-    edits: {},
-    lastEditedFile: "",
-    visitedKeys: [],
-    firstVisitSteps: 0,
-    revisitedSteps: 0,
-    lastCmdDigest: "",
-    repeatedCmdStreak: 0,
+    consecutiveDenials: 0, edits: {}, contents: {}, returns: {}, visitedKeys: [], firstVisitSteps: 0, revisitedSteps: 0,
+    lastCmdDigest: "", lastOutputDigest: "", repeatedCmdStreak: 0, greenAt: "",
   };
 
   const state = event
     ? updateJsonState(stateFile, (prev) => {
-        let consecutiveDenials = Number(prev?.consecutiveDenials) || 0;
-        if (decision === "deny") consecutiveDenials += 1;
-        else if (decision === "allow" || decision === "sandbox") consecutiveDenials = 0;
+        const fresh = event.resetChurn === true || event.verifiedPass === true || (Boolean(greenAt) && greenAt !== prev?.greenAt);
+        let consecutiveDenials = fresh ? 0 : Number(prev?.consecutiveDenials) || 0;
+        const edits = fresh ? {} : map(prev?.edits);
+        const contents = fresh ? {} : map(prev?.contents);
+        const returns = fresh ? {} : map(prev?.returns);
+        let lastCmdDigest = fresh ? "" : String(prev?.lastCmdDigest ?? "");
+        let lastOutputDigest = fresh ? "" : String(prev?.lastOutputDigest ?? "");
+        let repeatedCmdStreak = fresh ? 0 : Number(prev?.repeatedCmdStreak) || 0;
 
-        let edits = { ...(prev?.edits && typeof prev.edits === "object" ? prev.edits : {}) };
-        let lastEditedFile = typeof prev?.lastEditedFile === "string" ? prev.lastEditedFile : "";
-        let lastCmdDigest = typeof prev?.lastCmdDigest === "string" ? prev.lastCmdDigest : "";
-        let repeatedCmdStreak = Number(prev?.repeatedCmdStreak) || 0;
-
-        if (event?.resetChurn === true) {
+        if (decision === "deny") {
+          consecutiveDenials += 1;
+          if (consecutiveDenials === 3) trips.push({ kind: "denials" });
+        } else if (decision === "allow" || decision === "sandbox") {
           consecutiveDenials = 0;
-          repeatedCmdStreak = 0;
-          lastCmdDigest = "";
-          edits = {};
-        } else if (event?.verifiedPass === true) {
-          consecutiveDenials = 0;
-          repeatedCmdStreak = 0;
-          lastCmdDigest = "";
-          for (const k of Object.keys(edits)) {
-            const cooled = Math.max(0, (Number(edits[k]) || 0) - 2);
-            if (cooled === 0) delete edits[k];
-            else edits[k] = cooled;
-          }
         }
 
         if (shouldCountEdit) {
-          if (lastEditedFile && targetRel !== lastEditedFile) {
-            repeatedCmdStreak = 0;
-          }
-          lastEditedFile = targetRel;
           edits[targetRel] = (Number(edits[targetRel]) || 0) + 1;
+          // After an edit, the same output from a rerun is information, not a loop.
+          lastCmdDigest = "";
+          lastOutputDigest = "";
+          repeatedCmdStreak = 0;
+          if (contentDigest) {
+            const ring = Array.isArray(contents[targetRel]) ? contents[targetRel].slice(-SENSOR_RING) : [];
+            const at = ring.lastIndexOf(contentDigest);
+            if (at >= 0 && at < ring.length - 1) {
+              returns[targetRel] = (Number(returns[targetRel]) || 0) + 1;
+              if (returns[targetRel] === 2) trips.push({ kind: "return", file: targetRel, editsAgo: ring.length - at, edit: edits[targetRel] });
+            }
+            if (ring[ring.length - 1] !== contentDigest) ring.push(contentDigest);
+            contents[targetRel] = ring.slice(-SENSOR_RING);
+          }
         }
-        const keys = Object.keys(edits);
-        if (keys.length > 200) {
-          for (const k of keys.slice(0, keys.length - 200)) delete edits[k];
+        for (const m of [edits, contents, returns]) {
+          const keys = Object.keys(m);
+          for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete m[k];
         }
 
         const visitedKeys = Array.isArray(prev?.visitedKeys) ? [...prev.visitedKeys] : [];
@@ -367,11 +376,13 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
           }
         }
 
-        if (cmdDigest && decision !== "deny" && event?.verifiedPass !== true && event?.resetChurn !== true) {
-          if (cmdDigest === lastCmdDigest) {
+        if (cmdDigest && outputDigest && decision !== "deny") {
+          if (cmdDigest === lastCmdDigest && outputDigest === lastOutputDigest) {
             repeatedCmdStreak += 1;
+            if (repeatedCmdStreak === 3) trips.push({ kind: "command", command: rawCmd });
           } else {
             lastCmdDigest = cmdDigest;
+            lastOutputDigest = outputDigest;
             repeatedCmdStreak = 1;
           }
         }
@@ -379,19 +390,23 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
         return {
           consecutiveDenials,
           edits,
-          lastEditedFile,
+          contents,
+          returns,
           visitedKeys,
           firstVisitSteps,
           revisitedSteps,
           lastCmdDigest,
+          lastOutputDigest,
           repeatedCmdStreak,
+          greenAt: greenAt || String(prev?.greenAt ?? ""),
           updatedAt: new Date().toISOString(),
         };
       }, defaultState)
     : readJsonSafe(stateFile, defaultState);
 
   const consecutiveDenials = Number(state?.consecutiveDenials) || 0;
-  const edits = state?.edits && typeof state.edits === "object" ? state.edits : {};
+  const edits = map(state?.edits);
+  const returns = map(state?.returns);
   const firstVisitSteps = Number(state?.firstVisitSteps) || 0;
   const revisitedSteps = Number(state?.revisitedSteps) || 0;
   const totalTrackedSteps = firstVisitSteps + revisitedSteps;
@@ -402,38 +417,23 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
     .map(([file, count]) => ({ file, count }))
     .sort((a, b) => b.count - a.count);
   const editCount = targetRel ? (Number(edits[targetRel]) || 0) : (churnFiles[0]?.count || 0);
+  const maxReturns = Math.max(0, ...Object.values(returns).map((n) => Number(n) || 0));
 
-  const warnings = [];
-  if (consecutiveDenials >= 3) {
-    warnings.push(
-      `Spin-loop warning: ${consecutiveDenials} consecutive PreToolUse denials. Stop repeating blocked actions and change approach (MODEL-RULES §5).`
-    );
-  }
-  const editTripped = shouldCountEdit ? editCount >= 4 : (!event && churnFiles.length > 0);
-  if (editTripped) {
-    const fileLabel = targetRel || churnFiles[0].file;
-    const countLabel = targetRel ? editCount : churnFiles[0].count;
-    warnings.push(
-      `Edit-churn warning: ${fileLabel} edited ${countLabel}x (>= 4) in this session. Pause and diagnose root cause before editing again.`
-    );
-  }
-  const cmdLoopRelevant = (Boolean(cmdDigest) && decision !== "deny") || !event;
-  const cmdLoopTripped = cmdLoopRelevant && repeatedCmdStreak >= 3;
-  if (cmdLoopTripped) {
-    warnings.push(
-      `Command-revisit loop warning: identical command repeated ${repeatedCmdStreak}x (revisitRatio=${revisitRatio}). Change diagnostic approach instead of re-running the same command.`
-    );
-  }
+  const sinceGreen = greenAt ? `Last green \`npm run verify\`: ${greenAt.slice(0, 16).replace("T", " ")} UTC.` : "No green `npm run verify` recorded yet.";
+  const clip = (s, n) => {
+    const one = String(s).replace(/\s+/g, " ").trim();
+    return one.length > n ? `${one.slice(0, n)}…` : one;
+  };
+  const warnings = trips.map((t) =>
+    t.kind === "denials"
+      ? "Three tool calls in a row were refused. A refusal is final: change the approach instead of rephrasing the call."
+      : t.kind === "return"
+        ? `${t.file} is back to content it had ${t.editsAgo} edits ago, its second return to earlier content (edit ${t.edit}). ${sinceGreen}`
+        : `\`${clip(t.command, 80)}\` printed the same output three times in a row with no edit between; running it again will not change it.`);
 
   let interventionType = "NONE";
-  if (consecutiveDenials >= 5 || (editTripped && editCount >= 6) || (cmdLoopRelevant && repeatedCmdStreak >= 4)) {
-    interventionType = "COLD";
-    warnings.push(
-      "COLD-RESTART recommended: HOT pivot did not resolve thrash; roll back to last green checkpoint and log root cause in docs/SESSION.md."
-    );
-  } else if (consecutiveDenials >= 3 || editTripped || cmdLoopTripped) {
-    interventionType = "HOT";
-  }
+  if (consecutiveDenials >= 5 || maxReturns >= 3 || repeatedCmdStreak >= 4) interventionType = "COLD";
+  else if (consecutiveDenials >= 3 || maxReturns >= 2 || repeatedCmdStreak >= 3) interventionType = "HOT";
 
   return {
     anomaly: interventionType !== "NONE",

@@ -17,6 +17,7 @@
 //
 //   echo '{"tool_input":{"file_path":"docs/SESSION.md"}}' | node .claude/hooks/after-docs.mjs
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -85,6 +86,16 @@ function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
   );
 }
 
+/** Short hash of the file as written, for the return-to-earlier-content sensor; null when unreadable or large. */
+function contentDigestOf(file) {
+  try {
+    if (statSync(file).size > 2_000_000) return null;
+    return createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
 function makeResult(text) {
   return {
     status: 0,
@@ -107,7 +118,7 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
 
   const converted = normaliseLineEndings(absolute);
   const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute, root);
-  const anomaly = safeAnomaly(root, sessionId, { hook: "after-docs", tool: toolName || "Write", targetRel: rel, isEdit: true });
+  const anomaly = safeAnomaly(root, sessionId, { hook: "after-docs", tool: toolName || "Write", targetRel: rel, isEdit: true, contentDigest: contentDigestOf(absolute) });
   const withNote = (text) => [rewriteNote, text, anomaly?.warning].filter(Boolean).join("\n\n");
   const emit = (text) => {
     const res = makeResult(withNote(text));
