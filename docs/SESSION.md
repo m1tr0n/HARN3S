@@ -25,12 +25,12 @@ Updated: 2026-12-04
 - No Windows/macOS/Antigravity/Cursor/Codex/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified.
 
 ## 🚫 Dead ends (ruled out)
-- `Permission denied` in `/tmp`: the sandbox (scripts outside the repo, `node -e`, `$VAR` commands). Split calls; the scratchpad is outside the write guard too.
+- `Permission denied` in `/tmp`: the sandbox (`node -e`, scripts outside the repo). Split calls.
 - Reading `~/.agent-harness` is refused by design.
-- Guard editing its own checks: add the import or definition first, then the call.
-- A path named anywhere in a pending DECISIONS entry counts as approval for it: name only the paths you change.
-- Run checks with `npm test` / `npm run verify`; `node --run test` from the shell is sandboxed.
-- `/goal` with a condition that needs the owner (a browser setting, a program not in the container) loops: its Stop hook re-prompts until Claude Code's cap of 9. Give `/goal` only conditions the agent can meet and check alone.
+- Guard editing its own checks: definition first, then the call.
+- A path named in a pending DECISIONS entry counts as approval: name only the paths you change.
+- Run checks with `npm test` / `npm run verify`.
+- `/goal` with a condition that needs the owner loops until Claude Code's cap of 9: give it only conditions the agent can meet alone.
 
 ## Next command for the owner
 `npm run verify -- --full`
