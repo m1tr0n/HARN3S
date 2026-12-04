@@ -283,3 +283,19 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** `(allow file-read*)` for the whole disk (exposes home-directory secrets outside the named denials); `(subpath "/")` (the same thing).
 - **Verified by:** the fix 18 test on `macos-latest` (sandboxed probe through the registry proxy); `npm test` on Ubuntu and Windows.
 - **Status:** active.
+
+## 2026-12-04 — Owner decision (delegated): Windows PowerShell commands that need the sandbox stay refused
+
+- **Decision:** No code change. On Windows the PowerShell tool keeps refusing a command that needs the sandbox (`SANDBOX_SHELL_UNSUPPORTED`); the owner delegated the choice to the agent ("Выполни все сам", 2026-12-04).
+- **Why:** The Windows sandbox is user-space only (static scan, environment scrub, secrets moved aside), with no OS boundary: wrapping would turn today's refusal of `iex (iwr …)` into a run with the agent's rights. Bash, WSL2 or a container give the same command a real boundary.
+- **Rejected alternatives:** wrapping with `sandbox-run` on Windows (weaker than the refusal it replaces).
+- **Verified by:** the fix 19 tests on `windows-latest` (PowerShell commands that need the sandbox are refused there).
+- **Status:** active; revisit if `sandbox-run` gains an OS-enforced mechanism on Windows (AppContainer, Job objects with restricted tokens).
+
+## 2026-12-04 — Audit fix 20 (F29 follow-up, owner decision delegated): `--net-registry` installs may write their dependency directory
+
+- **Decision:** Paths changed under this entry: `scripts/sandbox-run.mjs`, `ADOPT.md` (the strict-exec install text). Under `--net-registry`, the dependency directory of the installer that is run becomes writable: `node_modules` (npm, yarn, pnpm, bun), `target` (cargo), `.dart_tool` (dart, flutter) — created first when missing — and `.venv` (pip, uv, poetry, `python -m pip`) only when it already exists (an empty `.venv` reads as a broken environment to poetry and uv). The directory is granted whole, including files with secret-like names inside it (certifi's `cacert.pem`): it holds third-party code, not the project's secrets. It must not be a symlink or a protected path. Everything else is unchanged: no new files in the project root, protected files read-only, secrets outside the dependency directory unreadable, network limited to the registries. The owner delegated the choice to the agent ("Выполни все сам", 2026-12-04); protected-file approval: audit fix series, 2026-12-03.
+- **Why:** Fix 18 gave installs the registry network, but they still failed on `EACCES` for `node_modules`, so `HARNESS_STRICT_EXEC=1` could not install at all.
+- **Rejected alternatives:** making the project root writable (Landlock grants are per tree, so the protected files would become writable too); pre-creating an empty lockfile (npm and others reject it: commit the lockfile, `npm ci` needs it anyway); writing the dependency directory in the ephemeral snapshot (the install would be thrown away).
+- **Verified by:** `tests/audit-fixes.test.mjs` (fix 20: the installer writes its dependency directory, not the root and not a protected file), a real `npm ci` through the registry proxy in this container, `npm test` on Ubuntu, macOS and Windows CI.
+- **Status:** active.

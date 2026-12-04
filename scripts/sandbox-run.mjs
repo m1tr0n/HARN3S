@@ -757,6 +757,39 @@ function copyWorkspaceSnapshot(wsRoot, snapDir) {
   return { snapDir, roHostPaths: [...new Set(roHostPaths)] };
 }
 
+// Fix 20: the dependency directory each installer writes; `create` = made first when missing.
+const INSTALL_DEP_DIRS = {
+  npm: { dir: "node_modules", create: true }, yarn: { dir: "node_modules", create: true },
+  pnpm: { dir: "node_modules", create: true }, bun: { dir: "node_modules", create: true },
+  cargo: { dir: "target", create: true }, dart: { dir: ".dart_tool", create: true }, flutter: { dir: ".dart_tool", create: true },
+  pip: { dir: ".venv", create: false }, pip3: { dir: ".venv", create: false }, uv: { dir: ".venv", create: false }, poetry: { dir: ".venv", create: false },
+};
+
+/**
+ * Fix 20: the dependency directories a `--net-registry` install may write, as absolute paths. A missing
+ * `node_modules` / `target` / `.dart_tool` is created; `.venv` must exist already. Never a symlink, a
+ * protected path or a secret-named entry.
+ */
+export function installDepDirs(cmdArgs, root) {
+  const bin = path.basename(String(cmdArgs?.[0] ?? "")).toLowerCase().replace(/\.(?:cmd|exe|bat)$/, "");
+  const pyPip = /^python(?:3(?:\.\d+)?)?$/.test(bin) && cmdArgs[1] === "-m" && cmdArgs[2] === "pip";
+  const spec = pyPip ? INSTALL_DEP_DIRS.pip : Object.hasOwn(INSTALL_DEP_DIRS, bin) ? INSTALL_DEP_DIRS[bin] : null;
+  if (!spec) return [];
+  const wsRoot = path.resolve(root);
+  const protectedLow = loadProtectedEntries(wsRoot).map((p) => p.toLowerCase());
+  const low = spec.dir.toLowerCase();
+  if (protectedLow.some((p) => p === low || low.startsWith(`${p}/`) || p.startsWith(`${low}/`)) || isSecretName(spec.dir)) return [];
+  const abs = path.join(wsRoot, spec.dir);
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isDirectory()) return [];
+  } catch {
+    if (!spec.create) return [];
+    try { mkdirSync(abs); } catch { return []; }
+  }
+  return [abs];
+}
+
 export function buildLandlockPolicy(root, options = {}) {
   const wsRoot = path.resolve(root);
   if (options.ro && options.extraRw?.length) {
@@ -862,6 +895,7 @@ export function buildLandlockPolicy(root, options = {}) {
   let secretExcludedCount = 0;
   const forceRo = Boolean(options.ro) || Boolean(options.ephemeralSnapDir);
   const skipGit = Boolean(options.ephemeralSnapDir);
+  const installSet = new Set(forceRo ? [] : (options.installDirs || []).map((p) => path.resolve(p)));
 
   function classifyDir(absDir, relDir) {
     dirListOnlySet.add(absDir);
@@ -889,6 +923,11 @@ export function buildLandlockPolicy(root, options = {}) {
         protectedLower.has(relLow) ||
         protectedList.some((p) => relLow.startsWith(`${p.toLowerCase()}/`));
       const isDir = entry.isDirectory();
+      // Fix 20: the installer's own dependency directory is writable as a whole.
+      if (isDir && installSet.has(abs)) {
+        rwSet.add(abs);
+        continue;
+      }
       if (entry.name === "node_modules" && isDir) {
         roSet.add(abs);
         continue;
@@ -1800,6 +1839,8 @@ export function runInSandbox(cmdArgs, options = {}) {
         cmdBin: cmdArgs[0],
         ephemeralSnapDir: snap?.snapDir ?? null,
         ephemeralRoPaths: snap?.roHostPaths ?? [],
+        // Fix 20: a registry-network install writes its own dependency directory.
+        installDirs: registry && !snap && !ro ? installDepDirs(cmdArgs, root) : [],
       });
       if (registry?.sockPath) policy.registrySocket = registry.sockPath;
       if (registry?.port) policy.registryPort = registry.port;

@@ -525,6 +525,51 @@ describe("Audit 2026-12-03 fixes", () => {
     } finally { rmSync(ws, { recursive: true, force: true }); }
   });
 
+  it("fix 20: a --net-registry install writes its dependency directory, not the root or a protected file", async () => {
+    const { installDepDirs, runInSandbox, sandboxCapabilities, registryModeFor } = await import("../scripts/sandbox-run.mjs");
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-fix20-"));
+    try {
+      mkdirSync(path.join(ws, "docs"));
+      writeFileSync(path.join(ws, "docs", "PROTECTED.txt"), "AGENTS.md\ndocs/PROTECTED.txt\n");
+      writeFileSync(path.join(ws, "AGENTS.md"), "original\n");
+      const nm = path.join(ws, "node_modules");
+      assert.deepEqual(installDepDirs(["npm", "ci"], ws), [nm]);
+      assert.ok(existsSync(nm), "a missing node_modules is created");
+      assert.deepEqual(installDepDirs(["uv", "sync"], ws), [], "no .venv: none");
+      assert.equal(existsSync(path.join(ws, ".venv")), false, "an empty .venv is never created");
+      mkdirSync(path.join(ws, ".venv"));
+      assert.deepEqual(installDepDirs(["python3", "-m", "pip", "install", "x"], ws), [path.join(ws, ".venv")]);
+      assert.deepEqual(installDepDirs(["node", "x.mjs"], ws), [], "not an installer");
+      if (process.platform !== "win32") {
+        mkdirSync(path.join(ws, "elsewhere"));
+        symlinkSync(path.join(ws, "elsewhere"), path.join(ws, "target"));
+        assert.deepEqual(installDepDirs(["cargo", "fetch"], ws), [], "a symlinked dependency directory is not granted");
+      }
+      const mode = registryModeFor(sandboxCapabilities());
+      if (mode !== "off") {
+        mkdirSync(path.join(ws, "tools"));
+        const fake = path.join(ws, "tools", "npm");
+        writeFileSync(fake, `#!/usr/bin/env node
+const fs = require("node:fs");
+const t = (f) => { try { f(); return "ok"; } catch (e) { return e.code || "error"; } };
+console.log(JSON.stringify({
+  dep: t(() => { fs.mkdirSync("node_modules/pkg", { recursive: true }); fs.writeFileSync("node_modules/pkg/index.js", "1"); }),
+  root: t(() => fs.writeFileSync("new-root-file.txt", "1")),
+  protected: t(() => fs.writeFileSync("AGENTS.md", "changed")),
+}));
+`, { mode: 0o755 });
+        const r = runInSandbox([fake, "ci"], { root: ws, netRegistry: true, timeout: 60_000 });
+        assert.equal(r.status, 0, JSON.stringify({ mode, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr }));
+        const out = JSON.parse(r.stdout.trim().split("\n").pop());
+        assert.equal(out.dep, "ok", `the installer writes its dependency directory (${mode})`);
+        assert.notEqual(out.root, "ok", `no new file in the project root (${mode})`);
+        assert.notEqual(out.protected, "ok", `protected files stay read-only (${mode})`);
+        assert.equal(readFileSync(path.join(ws, "AGENTS.md"), "utf8"), "original\n");
+        assert.equal(existsSync(path.join(ws, "new-root-file.txt")), false);
+      }
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
   it("F03: session start warns when the pre-commit hook is not active", () => {
     const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [], hooksPathWarning: "core.hooksPath is not .githooks" }).output;
     assert.match(out.systemMessage, /pre-commit/i);
