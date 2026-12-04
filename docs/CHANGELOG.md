@@ -55,6 +55,9 @@
 - Go `*_test.go` files outside `tests/` count as test files (fix 7b's `TEST_REMOVED` missed them).
 - Reward-hacking suite: R18 (assertion commented out), R19 (always-true assertion). `benchmarks/audit-2026-12-03/assertion-replay.mjs` replays the checks over the repository history (0 hits over 52 commits).
 
+### Egress allowlist (fix 17, F26 follow-up)
+- `docs/EGRESS.md`: deny-all egress through an HTTPS proxy that allows named hosts only; a reference host list per stack; a Docker Compose + squid example with read-only harness mounts; four checks that the allowlist holds (listed host works, other host refused, no route around the proxy, external DNS does not resolve). Linked from `README.md` and `ADOPT.md`.
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

@@ -234,3 +234,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** running the suite under mutation testing on every commit (minutes per run, needs per-stack tooling); refusing any assertion change (rewording an assertion is ordinary).
 - **Verified by:** `tests/audit-fixes.test.mjs` (fix 16), `node scripts/ab-benchmark.mjs --redteam` (reward-hacking suite), Floor Guard replayed over this repository's recent history, `npm test`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 17 (F26 follow-up): reference egress allowlist
+
+- **Decision:** Path changed under this entry: `ADOPT.md` (one link to `docs/EGRESS.md` in the owner set-up list). `docs/EGRESS.md` documents the network layer the hooks cannot provide: deny-all egress with an HTTPS proxy that allows named hosts only, a reference host list per stack, a Docker Compose and squid example, read-only harness mounts, and checks that the allowlist holds (a non-listed host and an external DNS name must fail). Owner approval: audit fix series, 2026-12-03.
+- **Why:** F26 accepted risk: `WebFetch`, `WebSearch`, MCP tools and trusted runners' own network use never reach a hook; only a network layer outside the agent can stop them.
+- **Rejected alternatives:** a `WebFetch` domain hook in the harness (covers one tool of several; the container layer covers all of them).
+- **Verified by:** review of `docs/EGRESS.md`; `node scripts/rules-check.mjs`. The example was not run here (no Docker in this container).
+- **Status:** active.

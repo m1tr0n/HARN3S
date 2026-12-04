@@ -12,7 +12,7 @@
 - [ ] F13: ruleset with `verify (ubuntu-latest)` required and no force-push/deletion of `main` — needs GitHub Pro or a public repository (API answered 403, 2026-12-04).
 - [x] F04: macOS and Windows CI jobs block (2026-12-04, fix 13, after run 47296638640 passed on all three).
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
-- [ ] F26: document a reference egress allowlist for containers running untrusted models.
+- [x] F26: document a reference egress allowlist for containers running untrusted models (fix 17, `docs/EGRESS.md`; the Compose/squid example is not run here — no Docker).
 - [x] F29: opt-in `HARNESS_STRICT_EXEC=1` sandboxes test runners, builds and installs (fix 14; probe 8/155 through, project `npm test` 39/39 in the sandbox).
 - [ ] F29 follow-up: let strict-exec installs reach the package registry only (per-host network in the sandbox).
 - [x] F33 follow-up: short-name checks on a real Windows runner (fix 15, `win-shortnames.mjs` in the Windows CI job; 32/32 in run 47311392136).

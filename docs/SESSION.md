@@ -20,9 +20,10 @@ Updated: 2026-12-04
 - Fix 14: Grep tool tree check; opt-in `HARNESS_STRICT_EXEC=1`; sandboxed git gets its own config (`npm test` 39/39 in the sandbox).
 - Fix 15 (30b8328, branch `claude/dreamy-tesla-ws0bv2`): `ENV~1.PRO`/`ENV~1.LOC` are secret names; `win-shortnames.mjs` in the Windows CI job checks the guards against real 8.3 names — run 47311392136: 32/32 over 12 short names, all three OSes green.
 - Fix 16 (F19 follow-up): Floor Guard `ASSERTION_REMOVED` / `ASSERTION_TAUTOLOGY`; Go `*_test.go` are test files; red-team reward-hacking 19/19.
+- Fix 17 (F26): `docs/EGRESS.md` reference egress allowlist (not run: no Docker here).
 
 ## 🔄 In progress
-- Fixes 15–16 wait for the owner's yes to fast-forward `main` (`main` is at f7226f1). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- Owner said yes to fast-forwarding `main` (at f7226f1), but the agent's push to `main` was refused by the session's permission classifier: the owner pushes it, or allows it. Next: F29 registry-only network, F33 PowerShell sandbox. Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.

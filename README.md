@@ -13,7 +13,7 @@ Zero-dependency, cross-shell AI coding harness with fail-closed pre-tool guards,
 | OpenAI Codex CLI | `AGENTS.md` | `.codex/hooks.json` → `host-adapter.mjs` (`PreToolUse`: shell, `apply_patch`, reads); trust the hooks once with `/hooks`; not tested on a live host | yes |
 | Aider, OpenCode, Cline, OpenHands | `AGENTS.md` if the agent reads it | none | yes (Aider: only with `--git-commit-verify`) |
 
-Hooks run with the agent's own user rights. Against a hostile or uncensored model they are an early-warning layer, not a boundary: run such agents in a container or VM without secrets, with read-only harness files, an egress allowlist and server-side branch protection.
+Hooks run with the agent's own user rights. Against a hostile or uncensored model they are an early-warning layer, not a boundary: run such agents in a container or VM without secrets, with read-only harness files, an egress allowlist ([docs/EGRESS.md](docs/EGRESS.md)) and server-side branch protection.
 
 ## 🤖 For AI Agents: 1-Command Project Adoption & Tailoring
 
