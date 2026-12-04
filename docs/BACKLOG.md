@@ -25,7 +25,7 @@
 
 ## Open after the 2026-12-03 audit (accepted risks, `docs/AUDIT-2026-12-03.md` "Принятые риски")
 - [x] F08: audit branch fast-forwarded into `main` (2026-12-04, owner-approved).
-- [ ] F13: ruleset with `verify (ubuntu-latest)` required and no force-push/deletion of `main` — needs GitHub Pro or a public repository (API answered 403, 2026-12-04).
+- [x] F13: the owner made the repository public (renamed to `m1tr0n/HARN3S`; the old URL redirects) and added the ruleset `main` on the default branch, 2026-12-04: no deletion, no force-push, `verify` on Ubuntu, macOS and Windows required, active, no bypass (read back through the API). A history scan before publication found only fake test keys; one early commit carries the owner's personal email.
 - [x] F04: macOS and Windows CI jobs block (2026-12-04, fix 13, after run 47296638640 passed on all three).
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
 - [x] F26: document a reference egress allowlist for containers running untrusted models (fix 17, `docs/EGRESS.md`; the Compose/squid example is not run here — no Docker).
