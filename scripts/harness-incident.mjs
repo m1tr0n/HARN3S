@@ -203,7 +203,7 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   const opts = parseCliArgs(process.argv.slice(2));
   const incidentsDir = path.join(opts.repoRoot, "benchmarks", "incidents");
   if (opts.list) {

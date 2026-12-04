@@ -124,6 +124,6 @@ function main() {
   console.log("\nQuota-Aware Model Routing (Argon Brain -> Flash-Lite / Neon / Hydrogen Executors) is installed and ready.");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   main();
 }

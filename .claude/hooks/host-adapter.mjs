@@ -149,7 +149,7 @@ async function main() {
   process.exitCode = out.code;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   main().catch(() => {
     process.stderr.write(FAIL_CLOSED_REASON);
     process.exitCode = 2;

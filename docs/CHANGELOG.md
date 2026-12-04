@@ -35,6 +35,10 @@
 - Commands that send a local file or a run-time value to the network (`curl -d @f`/`-F f=@f`/`-T`, `wget --post-file`, `nc … < f`, `scp`/`rsync` to a host, `dig $(…)`) run in the sandbox with network dropped where supported. `git push` to a URL or an unconfigured remote and `git remote add/set-url/rename` are refused (`GIT_PUSH_UNKNOWN_REMOTE`).
 - Floor Guard: `TEST_SCRIPT_CHANGED` when a `package.json` `test` script changes or disappears without a DECISIONS entry naming that file.
 
+### Symlinked paths and cross-platform CI (F35)
+- Every hook and script decided "am I the entry point?" by comparing `import.meta.url` (symlinks resolved) with `process.argv[1]` (not resolved). Started through a symlinked path (a project under `/var` or `/tmp` on macOS, a symlinked checkout, a Windows junction), a guard printed nothing and exited 0, which hosts read as allow. Entry points now use `import.meta.main`, with the old comparison as a fallback.
+- `adopt` names the smoke test's exit status and stderr when the guard does not answer. Tests and the fail-closed drill no longer assume POSIX paths (Git Bash on Windows). CI runs on pushes to every branch.
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

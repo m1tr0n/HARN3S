@@ -310,7 +310,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   main().catch(() => {
     if (PRE_TOOL.has(process.argv[2] ?? "")) failClosed(process.argv[2] ?? "");
     else process.stdout.write("{}");

@@ -528,6 +528,13 @@ export async function adoptProject({
     } catch {
       smokeOk = false;
     }
+    if (!smokeOk && !smokeReason) {
+      // Name what the guard did instead of answering (audit F35: a silent exit 0 read as allow).
+      const stderr = String(smokeRes.stderr || smokeRes.error?.message || "").trim().split("\n")[0].slice(0, 200);
+      smokeReason = `exit ${smokeRes.status ?? smokeRes.signal}, stdout ${smokeRes.stdout ? "not a decision" : "empty"}${stderr ? `, stderr: ${stderr}` : ""}`;
+    }
+  } else {
+    smokeReason = "`.claude/hooks/agy-adapter.mjs` was not installed";
   }
 
   // 8. Run zero-dependency rules-check.mjs
@@ -620,7 +627,7 @@ export async function adoptProject({
   };
 }
 
-const isCliEntry = Boolean(
+const isCliEntry = import.meta.main ?? Boolean(
   process.argv[1] &&
     (process.platform === "win32"
       ? path.resolve(fileURLToPath(import.meta.url)).toLowerCase() === path.resolve(process.argv[1]).toLowerCase()

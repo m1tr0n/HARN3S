@@ -169,7 +169,7 @@ function check() {
 }
 
 // Run only as a script: importing this module (tests read `claudeHooks`) must not install anything.
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main ?? (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
   const arg = process.argv[2];
   if (arg === "--uninstall") uninstall();
   else if (arg === "--check") check();

@@ -16,9 +16,10 @@ Updated: 2026-12-04
 - Fix 9 F25 remainder: run-time file names and whole-tree reads of trees with secrets go to the sandbox (red-team 22/155).
 - Fix 10 F33: 8.3 short names, PowerShell backticks, `iex`/`Start-Process`, `env:` drive (not run on Windows).
 - Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
+- Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch.
 
 ## 🔄 In progress
-- None. `main` = this branch (F08 done, fast-forward 676f865). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- Confirm the macOS and Windows CI jobs for fix 12; then make them blocking (BACKLOG F04). `main` was fast-forwarded to 676f865 (F08). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.

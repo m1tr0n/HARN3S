@@ -677,6 +677,6 @@ function runCli() {
   process.exit(report.ok ? 0 : 1);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   runCli();
 }

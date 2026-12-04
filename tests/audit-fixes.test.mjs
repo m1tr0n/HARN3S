@@ -15,12 +15,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { existsSync } from "node:fs";
 import { adoptProject } from "../scripts/adopt.mjs";
 import { applyHarnessToProject } from "../scripts/harness-sync.mjs";
 
 const ROOT = process.cwd();
 const bash = (command, tool = "Bash") => decideBash({ tool_name: tool, tool_input: { command } }, ROOT);
+// A path written into a shell command: Git Bash on Windows reads `\` as an escape, so commands carry `/`.
+const sh = (p) => p.replaceAll("\\", "/");
 const chain = (n, tail) => Array.from({ length: n }, () => "true").join(" && ") + ` && ${tail}`;
 
 describe("Audit 2026-12-03 fixes", () => {
@@ -89,12 +92,12 @@ describe("Audit 2026-12-03 fixes", () => {
       writeFileSync(path.join(evil, "scripts", "rules-check.mjs"), "console.log('attacker code')\n");
       // Trusted in place, by relative or absolute path, and from a subdirectory.
       assert.equal(bash("node scripts/rules-check.mjs").decision, "allow");
-      assert.equal(bash(`node ${ROOT}/scripts/rules-check.mjs`).decision, "allow");
-      assert.equal(bash(`cd ${ROOT} && node scripts/rules-check.mjs`).decision, "allow");
+      assert.equal(bash(`node ${sh(ROOT)}/scripts/rules-check.mjs`).decision, "allow");
+      assert.equal(bash(`cd ${sh(ROOT)} && node scripts/rules-check.mjs`).decision, "allow");
       assert.equal(decideBash({ tool_name: "Bash", cwd: path.join(ROOT, "docs"), tool_input: { command: "node ../scripts/rules-check.mjs" } }, ROOT).decision, "allow");
       // The live audit attack and its variants go to the sandbox.
-      assert.equal(bash(`cd ${evil} && node scripts/rules-check.mjs`).decision, "sandbox");
-      assert.equal(bash(`pushd ${evil} && node scripts/rules-check.mjs`).decision, "sandbox");
+      assert.equal(bash(`cd ${sh(evil)} && node scripts/rules-check.mjs`).decision, "sandbox");
+      assert.equal(bash(`pushd ${sh(evil)} && node scripts/rules-check.mjs`).decision, "sandbox");
       assert.equal(bash("cd $SOMEWHERE && node scripts/rules-check.mjs").decision, "sandbox");
       assert.equal(decideBash({ tool_name: "Bash", cwd: evil, tool_input: { command: "node scripts/rules-check.mjs" } }, ROOT).decision, "sandbox");
       assert.equal(bash(`cd ${evil} && . scripts/rules-check.mjs`).decision, "sandbox");
@@ -273,7 +276,7 @@ describe("Audit 2026-12-03 fixes", () => {
     try {
       const env = { ...process.env, HOME: home, USERPROFILE: home };
       delete env.AGENT_HARNESS_HOME;
-      const r = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(path.join(ROOT, "scripts", "install-global-harness.mjs"))});`], { env, encoding: "utf8" });
+      const r = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(path.join(ROOT, "scripts", "install-global-harness.mjs")).href)});`], { env, encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
       assert.equal(existsSync(path.join(home, ".agent-harness")), false);
       assert.equal(existsSync(path.join(home, ".claude", "settings.json")), false);
@@ -448,7 +451,8 @@ describe("Audit 2026-12-03 fixes", () => {
     // Audit F20 through the host cwd: a same-named script elsewhere is not the trusted repository script.
     const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f12-"));
     try {
-      assert.equal(withCwd("node scripts/rules-check.mjs", ws), `cd ${ws} && node scripts/rules-check.mjs`);
+      const quoted = /^[\w@%+=:,./-]+$/.test(ws) ? ws : `'${ws}'`; // Windows temp paths carry `\` and `~`
+      assert.equal(withCwd("node scripts/rules-check.mjs", ws), `cd ${quoted} && node scripts/rules-check.mjs`);
       assert.ok(decideHost("cursor", "beforeShellExecution", JSON.stringify({ command: "node scripts/rules-check.mjs", cwd: ws })).deny);
       assert.ok(decideHost("cursor", "beforeShellExecution", JSON.stringify({ command: "node scripts/rules-check.mjs", cwd: ROOT })).allow);
     } finally { rmSync(ws, { recursive: true, force: true }); }
@@ -538,6 +542,27 @@ describe("Audit 2026-12-03 fixes", () => {
     const added = "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -2,0 +2 @@\n+    \"test\": \"vitest\",\n";
     assert.equal(scanTestErosion(added).length, 0);
     assert.equal(scanTestErosion(changed, { decisionText: "- **Decision:** switch `package.json` test runner" }).length, 0);
+  });
+
+  it("F35: hooks started through a symlinked project path still answer (macOS /var → /private/var)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "harness-f35-"));
+    try {
+      const link = path.join(dir, "project");
+      symlinkSync(ROOT, link, process.platform === "win32" ? "junction" : "dir");
+      const run = (rel, input, args = []) => spawnSync(process.execPath, [path.join(link, rel), ...args], { cwd: link, input, encoding: "utf8" });
+      const bashIn = JSON.stringify({ tool_name: "Bash", tool_input: { command: "git reset --hard" } });
+      let r = run(".claude/hooks/guard-bash.mjs", bashIn);
+      assert.equal(JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision, "deny", `guard-bash via symlink: ${r.stdout}${r.stderr}`);
+      r = run(".claude/hooks/guard-read.mjs", JSON.stringify({ tool_name: "Read", tool_input: { file_path: ".env" } }));
+      assert.match(r.stdout, /deny/, `guard-read via symlink: ${r.stdout}${r.stderr}`);
+      r = run(".claude/hooks/guard-docs.mjs", JSON.stringify({ tool_name: "Write", tool_input: { file_path: "AGENTS.md", content: "x" } }));
+      assert.equal(r.status, 2, `guard-docs via symlink: ${r.stdout}${r.stderr}`);
+      assert.match(r.stderr, /AGENTS\.md is protected/);
+      r = run(".claude/hooks/agy-adapter.mjs", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "git reset --hard" } } }), ["guard-bash"]);
+      assert.equal(JSON.parse(r.stdout).decision, "deny", `agy-adapter via symlink: ${r.stdout}${r.stderr}`);
+      r = run(".claude/hooks/host-adapter.mjs", JSON.stringify({ command: "git reset --hard" }), ["cursor", "beforeShellExecution"]);
+      assert.equal(r.status, 2, `host-adapter via symlink: ${r.stdout}${r.stderr}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {

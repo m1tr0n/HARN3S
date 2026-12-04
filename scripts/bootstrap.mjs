@@ -111,7 +111,7 @@ export function bootstrapHarness({
   return { ok: true, harnessHome: home, repoDir, config: cfg };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   const argv = process.argv.slice(2);
   const has = (f) => argv.includes(f);
   const val = (f) => {

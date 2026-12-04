@@ -790,7 +790,7 @@ function auditSimMemory(root = ROOT) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   const violations = auditStaticBudget();
   mineTrajectory();
   const simViolations = auditSimMemory();

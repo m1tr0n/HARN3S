@@ -214,7 +214,7 @@ export function compactSession({ root = DEFAULT_ROOT, mode = "check", quiet = fa
   };
 }
 
-const isCliEntry = Boolean(
+const isCliEntry = import.meta.main ?? Boolean(
   process.argv[1] &&
     (process.platform === "win32"
       ? path.resolve(fileURLToPath(import.meta.url)).toLowerCase() === path.resolve(process.argv[1]).toLowerCase()

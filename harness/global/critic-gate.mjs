@@ -881,7 +881,7 @@ export function runCriticGateCheck() {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   const argv = process.argv.slice(2);
   const hasFlag = (f) => argv.includes(f);
   const argVal = (f) => {

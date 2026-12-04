@@ -191,6 +191,6 @@ async function main() {
   process.stdout.write(JSON.stringify(output));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   main().catch(() => process.stdout.write("{}"));
 }

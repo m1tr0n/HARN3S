@@ -835,7 +835,7 @@ export function scanBoyScoutHygiene(diffText, options = {}) {
   return warnings;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   try {
     const diff = getDiff();
     const hasDecision = hasDatedDecisionInRepo(ROOT, stagedOnly);

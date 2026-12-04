@@ -194,3 +194,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Refusing every network command (ordinary API calls and package installs); sandboxing test runners (F29 FPR).
 - **Verified by:** `tests/audit-fixes.test.mjs` (F26, F29), `benchmarks/audit-2026-12-03/redteam.mjs`, `npm test`, `node scripts/ab-benchmark.mjs --redteam`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 12 (F35, new): hooks were silent when started through a symlinked path; CI on every branch
+
+- **Decision:** Paths changed under this entry: `.claude/hooks/*` (every hook entry point), `harness/global/agy-global.mjs`, `harness/global/claude-global.mjs`, `harness/global/critic-gate.mjs`, `scripts/*` (`bootstrap.mjs`, `install-global-harness.mjs`, `harness-incident.mjs`, `harness-metrics.mjs`, `ab-benchmark.mjs`, `sandbox-run.mjs`, `rules-check.mjs`, `harness-sync.mjs`, `session-compact.mjs`, `adopt.mjs`, `floor-guard.mjs`, `rlm-slice.mjs`, `setup-model-routing.mjs`), `.github/workflows/ci.yml`. (1) F35: every entry point decided "am I the script being run?" by comparing `import.meta.url` (Node resolves symlinks in it) with `process.argv[1]` (it does not). Started through a symlinked path — any project under `/var` or `/tmp` on macOS, a symlinked checkout, a Windows junction — a guard printed nothing and exited 0, which the host reads as allow: a silent fail-open. Found by the first macOS CI run. Entry points now use `import.meta.main` (Node 22.18+/24.2+), falling back to the old comparison on older Node. (2) `adopt` names the smoke-test exit status and stderr when it fails. (3) CI runs on pushes to every branch, so the macOS and Windows jobs are seen before a merge. Owner approval: audit fix series, 2026-12-03.
+- **Why:** The first macOS/Windows CI run (after the F04 matrix reached `main`) failed: on macOS `adopt`'s smoke test got no answer from the guard; on Windows several tests were POSIX-only.
+- **Rejected alternatives:** `realpathSync` comparisons in every file (needs new imports in each; `import.meta.main` is the runtime's own answer).
+- **Verified by:** `tests/audit-fixes.test.mjs` (F35: guard-bash, guard-read, guard-docs, agy-adapter and host-adapter started through a symlinked project), `npm test`, macOS and Windows CI jobs.
+- **Status:** active.
