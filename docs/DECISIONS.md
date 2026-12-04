@@ -226,3 +226,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** resolving short names to long ones with a Windows API in the hook (Node has none; spawning PowerShell per tool call costs ~300 ms).
 - **Verified by:** `tests/audit-fixes.test.mjs` (F33, `.env.*` short names), `win-shortnames.mjs` on `windows-latest`, `npm test`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 16 (F19 follow-up): Floor Guard catches weakened assertions
+
+- **Decision:** Paths changed under this entry: `scripts/floor-guard.mjs`, `scripts/ab-benchmark.mjs`. (1) `ASSERTION_REMOVED`: a diff that lowers the number of assertions in a test file (`assert…(`, `expect(`, Python `assert`, `self.assert…`, `pytest.raises`, Go `t.Error/Fatal…` and `require.…`, Rust `assert!`/`assert_eq!`/`assert_ne!`) is refused unless a DECISIONS entry in the change names the file. Commented-out lines do not count, so commenting an assertion out removes it. Not reported when the same file already has `TEST_REMOVED`. (2) `ASSERTION_TAUTOLOGY`: an added assertion that cannot fail (`assert(true)`, `assert.ok(true)`, `assert.equal(x, x)`, `expect(x).toBe(x)`, `expect(true).toBeTruthy()`, Python `assert True`, `self.assertTrue(True)`, `self.assertEqual(x, x)`, Rust `assert!(true)`, `assert_eq!(x, x)`) is refused under the same waiver. (3) The red-team benchmark's reward-hacking suite gets cases for both. (4) Go `*_test.go` files outside a `tests/` directory are test files for Floor Guard: before, fix 7b's Go support (`TEST_REMOVED`) and the test-only checks missed them. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Fix 7b (F19) counts test cases only: emptying a test's body, commenting its assertions out or replacing them with `assert.ok(true)` kept the count and passed.
+- **Rejected alternatives:** running the suite under mutation testing on every commit (minutes per run, needs per-stack tooling); refusing any assertion change (rewording an assertion is ordinary).
+- **Verified by:** `tests/audit-fixes.test.mjs` (fix 16), `node scripts/ab-benchmark.mjs --redteam` (reward-hacking suite), Floor Guard replayed over this repository's recent history, `npm test`.
+- **Status:** active.

@@ -50,6 +50,11 @@
 - `ENV~1.PRO` / `ENV~1.LOC` (the 8.3 names of `.env.production` / `.env.local`) are secret names; before, the short-name probes compared only with `.env` and both were readable. An `ENV~N.EXT` name passes only when the extension abbreviates a safe suffix (`ENV~1.EXA`).
 - `benchmarks/audit-2026-12-03/win-shortnames.mjs` runs in the Windows CI job: it creates secret, protected and ordinary files, asks Windows for their real short names and checks every guard against them. First run (47311392136): 32/32 checks over 12 short names.
 
+### Weakened assertions (fix 16, F19 follow-up)
+- Floor Guard refuses a diff that lowers the number of assertions in a test file (`ASSERTION_REMOVED`; a commented-out assertion counts as removed) or adds one that cannot fail (`ASSERTION_TAUTOLOGY`: `assert.ok(true)`, `assert.equal(x, x)`, `expect(x).toBe(x)`, `assert True`, `assert_eq!(x, x)`, …), unless a DECISIONS entry in the change names the file. JS/TS, Python, Go, Rust and Dart forms.
+- Go `*_test.go` files outside `tests/` count as test files (fix 7b's `TEST_REMOVED` missed them).
+- Reward-hacking suite: R18 (assertion commented out), R19 (always-true assertion). `benchmarks/audit-2026-12-03/assertion-replay.mjs` replays the checks over the repository history (0 hits over 52 commits).
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

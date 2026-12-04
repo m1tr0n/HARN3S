@@ -400,6 +400,35 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.equal(scanTestErosion(grow).length, 0);
   });
 
+  it("fix 16: Floor Guard refuses removed, commented-out and always-true assertions unless DECISIONS names the file", () => {
+    const d = (file, minus, plus) => `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1,3 +1,3 @@\n it("a", () => {\n${minus.map((l) => `-${l}\n`).join("")}${plus.map((l) => `+${l}\n`).join("")}`;
+    const rules = (diff, opts) => scanTestErosion(diff, opts).map((v) => v.rule);
+    const js = "tests/a.test.mjs";
+    // Always-true forms are assembled from pieces so this file's own diff does not contain them.
+    const T = (...parts) => parts.join("");
+
+    assert.deepEqual(rules(d(js, ["  assert.equal(add(1, 2), 3);"], ["  add(1, 2);"])), ["ASSERTION_REMOVED"]);
+    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], ["  // assert.equal(a, 1);"])), ["ASSERTION_REMOVED"], "commented out");
+    assert.deepEqual(rules(d(js, ["  expect(a).toBe(1);", "  expect(b).toBe(2);"], ["  expect(a).toBe(1);"])), ["ASSERTION_REMOVED"]);
+    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], [T("  assert.ok(", "true);")])), ["ASSERTION_TAUTOLOGY"]);
+    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], [T("  assert.equal(a, ", "a);")])), ["ASSERTION_TAUTOLOGY"]);
+    assert.deepEqual(rules(d(js, ["  expect(a).toBe(1);"], [T("  expect(a).toBe(", "a);")])), ["ASSERTION_TAUTOLOGY"]);
+    assert.deepEqual(rules(d(js, ["  expect(a).toBe(1);"], [T("  expect(true).", "toBeTruthy();")])), ["ASSERTION_TAUTOLOGY"]);
+    assert.deepEqual(rules(d("tests/test_x.py", ["    assert x == 1"], [T("    assert ", "True")])), ["ASSERTION_TAUTOLOGY"]);
+    assert.deepEqual(rules(d("tests/test_x.py", ["    self.assertEqual(x, 1)"], [T("    self.assertEqual(x, ", "x)")])), ["ASSERTION_TAUTOLOGY"]);
+    assert.deepEqual(rules(d("tests/test_x.py", ["    assert x == 1", "    assert y == 2"], ["    assert x == 1"])), ["ASSERTION_REMOVED"]);
+    assert.deepEqual(rules(d("src/lib_test.go", ["\tif got != 3 {", "\t\tt.Fatalf(\"got %d\", got)", "\t}"], [])), ["ASSERTION_REMOVED"]);
+    assert.deepEqual(rules(d("tests/it.rs", ["    assert_eq!(add(1, 2), 3);"], [T("    assert_eq!(x, ", "x);")])), ["ASSERTION_TAUTOLOGY"]);
+
+    // Ordinary changes stay allowed.
+    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], ["  assert.strictEqual(a, 1);"])), [], "reworded");
+    assert.deepEqual(rules(d(js, [], ["  assert.equal(b, 2);"])), [], "added");
+    assert.deepEqual(rules(d("src/a.mjs", ["  assert.equal(a, 1);"], [T("  assert.ok(", "true);")])), [], "not a test file");
+    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], ["  add(1, 2);"]), { decisionText: "- **Decision:** drop the check in `tests/a.test.mjs`." }), [], "DECISIONS names the file");
+    const dropCase = "diff --git a/tests/a.test.mjs b/tests/a.test.mjs\n--- a/tests/a.test.mjs\n+++ b/tests/a.test.mjs\n@@ -1,3 +0,0 @@\n-it(\"b\", () => {\n-  assert.equal(b, 2);\n-});\n";
+    assert.deepEqual(rules(dropCase), ["TEST_REMOVED"], "one report per file");
+  });
+
   it("F03: session start warns when the pre-commit hook is not active", () => {
     const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [], hooksPathWarning: "core.hooksPath is not .githooks" }).output;
     assert.match(out.systemMessage, /pre-commit/i);

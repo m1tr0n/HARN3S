@@ -17,7 +17,8 @@
 - [ ] F29 follow-up: let strict-exec installs reach the package registry only (per-host network in the sandbox).
 - [x] F33 follow-up: short-name checks on a real Windows runner (fix 15, `win-shortnames.mjs` in the Windows CI job; 32/32 in run 47311392136).
 - [ ] F33 follow-up: PowerShell-native sandbox wrapper (the PowerShell tool still refuses commands that need the sandbox, `SANDBOX_SHELL_UNSUPPORTED`).
-- [ ] F19 follow-up: detect weakened assertions (not only removed test cases).
+- [x] F19 follow-up: detect weakened assertions (fix 16: `ASSERTION_REMOVED`, `ASSERTION_TAUTOLOGY`).
+- [ ] F19 follow-up: weakened matchers (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`) and in-file Rust `#[cfg(test)]` modules are not caught; mutation testing would be the full answer.
 
 ## Deferred from the Habr #1102544 review (2026-12-03; protected files, need owner approval)
 - [ ] `.claude/hooks/handoff.mjs`: on `SessionStart` with `source: compact`, append bounded `git status --short` inside `NOTE_LIMIT`.

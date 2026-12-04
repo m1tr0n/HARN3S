@@ -252,7 +252,8 @@ const isCheckedCodeFile = (rel) => {
 const isTestFilePath = (rel) =>
   /\.(?:test|spec)\.[^/]+$/i.test(rel) ||
   /(?:^|\/)tests?\//.test(rel) ||
-  /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/i.test(rel);
+  /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/i.test(rel) ||
+  /(?:^|\/)[^/]+_test\.go$/.test(rel); // fix 16: Go tests live next to the code
 
 const isConfigOrLintFile = (rel) => {
   if (!rel || IGNORED_FILES.has(rel) || rel.startsWith(".agents/") || rel.startsWith("docs/")) return false;
@@ -646,6 +647,66 @@ const countTestCases = (lines) => {
   return n;
 };
 
+// Fix 16 (F19 follow-up): assertions per match (JS/TS, Python, Go, Rust, Dart). Comment lines do not
+// count, so commenting an assertion out removes it.
+const ASSERTION_RES = [
+  /(?:^|[^\w.$])(?:assert(?:\.\w+)*|expect|expectLater)\s*\(/g,
+  /^\s*assert\s+[^\s(=]/g,
+  /\bself\.assert\w+\s*\(/g,
+  /\bpytest\.raises\s*\(/g,
+  /\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(/g,
+  /(?:^|[^\w.$])require\.[A-Z]\w*\s*\(/g,
+  /\b(?:debug_)?assert(?:_eq|_ne)?!\s*\(/g,
+];
+const COMMENT_LINE_RE = /^\s*(?:\/\/|#|\/\*|\*)/;
+const countAssertions = (lines) => {
+  let n = 0;
+  for (const line of lines) {
+    if (COMMENT_LINE_RE.test(line)) continue;
+    for (const re of ASSERTION_RES) n += (line.match(re) || []).length;
+  }
+  return n;
+};
+
+// Fix 16: assertions that cannot fail.
+const TAUTOLOGY_RES = [
+  /(?:^|[^\w.$])assert(?:\.ok)?\s*\(\s*(?:true|1|!0|!!1)\s*[,)]/,
+  /(?:^|[^\w.$])assert\.(?:strict\.)?(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(\s*([^,()]+?)\s*,\s*\1\s*[,)]/,
+  /\bexpect\s*\(\s*([^()]+?)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/,
+  /\bexpect\s*\(\s*(?:true|1)\s*\)\s*\.\s*(?:toBeTruthy|toBeDefined)\s*\(\s*\)/,
+  /^\s*assert\s+(?:True|1)\s*(?:,|#|$)/,
+  /\bself\.assertTrue\s*\(\s*(?:True|1)\s*[,)]/,
+  /\bself\.assert(?:Equal|Equals)\s*\(\s*([^,()]+?)\s*,\s*\1\s*[,)]/,
+  /\b(?:debug_)?assert!\s*\(\s*true\s*[,)]/,
+  /\bassert_eq!\s*\(\s*([^,()]+?)\s*,\s*\1\s*[,)]/,
+];
+const isTautology = (line) => !COMMENT_LINE_RE.test(line) && TAUTOLOGY_RES.some((re) => re.test(line));
+
+/** Fix 16: assertion-level erosion in one test file's diff lines (`TEST_REMOVED` is reported elsewhere). */
+function assertionErosion(file, f) {
+  const out = [];
+  const lost = countAssertions(f.removed) - countAssertions(f.added);
+  if (lost > 0) {
+    const gone = f.removed.find((l) => countAssertions([l]) > 0) ?? f.added.find((l) => COMMENT_LINE_RE.test(l)) ?? "";
+    out.push({
+      file,
+      rule: "ASSERTION_REMOVED",
+      message: `Removed or commented out ${lost} assertion(s) without a DECISIONS entry naming this file`,
+      snippet: gone.trim().replace(/\s+/g, " ").slice(0, 100),
+    });
+  }
+  const taut = f.added.find(isTautology);
+  if (taut) {
+    out.push({
+      file,
+      rule: "ASSERTION_TAUTOLOGY",
+      message: "Added an assertion that cannot fail without a DECISIONS entry naming this file",
+      snippet: taut.trim().replace(/\s+/g, " ").slice(0, 100),
+    });
+  }
+  return out;
+}
+
 /** Text added to docs/DECISIONS.md by this diff (the entry that may approve removing a test). */
 function addedDecisionText(diffText) {
   const out = [];
@@ -715,8 +776,11 @@ export function scanTestErosion(diffText, options = {}) {
   const violations = [];
   for (const [file, f] of files) {
     const lost = countTestCases(f.removed) - countTestCases(f.added);
-    if (!f.deleted && lost <= 0) continue;
     if (decisionText.includes(file)) continue;
+    if (!f.deleted && lost <= 0) {
+      violations.push(...assertionErosion(file, f));
+      continue;
+    }
     violations.push({
       file,
       rule: "TEST_REMOVED",
