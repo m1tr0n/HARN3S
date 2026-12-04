@@ -25,3 +25,5 @@ jobs:
       - run: node scripts/floor-guard.mjs
       - run: node scripts/ab-benchmark.mjs --redteam
       - run: npm test
+      - if: runner.os == 'Windows'
+        run: node benchmarks/audit-2026-12-03/win-shortnames.mjs

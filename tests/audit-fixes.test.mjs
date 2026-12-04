@@ -501,6 +501,9 @@ describe("Audit 2026-12-03 fixes", () => {
     for (const p of [".en~1", "ENV~1", "ID_RSA~1"]) assert.equal(decideRead({ tool_name: "Read", tool_input: { file_path: p } }, ROOT).decision, "deny", p);
     assert.equal(decideBash({ tool_name: "Bash", tool_input: { command: "echo x > AGENTS~1.MD" } }, ROOT).decision, "deny");
     assert.equal(decideBash({ tool_name: "Bash", tool_input: { command: "cat .en~1" } }, ROOT).decision, "deny");
+    for (const p of ["ENV~1.PRO", "ENV~1.LOC", "ENV~2.DEV"]) assert.equal(decideRead({ tool_name: "Read", tool_input: { file_path: p } }, ROOT).decision, "deny", p);
+    for (const p of ["ENV~1.EXA", "ENV~1.SAM", "ENV~1.TEM"]) assert.equal(decideRead({ tool_name: "Read", tool_input: { file_path: p } }, ROOT).decision, "allow", p);
+    assert.equal(decideBash({ tool_name: "Bash", tool_input: { command: "cat ENV~1.PRO" } }, ROOT).decision, "deny");
     assert.equal(decideDocs({ tool_name: "Write", tool_input: { file_path: "src/backup~1", content: "x" } }, ROOT, { hasDecision: false }).decision, "allow");
 
     const ps = (command) => decideBash({ tool_name: "PowerShell", tool_input: { command } }, ROOT).decision;

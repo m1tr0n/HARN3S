@@ -216,6 +216,17 @@ export function shortNameMatches(seg, longName) {
 
 const isShortNameSeg = (seg) => SHORT_NAME_RE.test(String(seg ?? ""));
 
+// Fix 15: `.env.production` → `ENV~1.PRO`, `.env.local` → `ENV~1.LOC`. The extension keeps three
+// letters of the suffix, so only a safe suffix it abbreviates (`ENV~1.EXA`) is let through.
+// `env.json` → `ENV~1.JSO` looks the same and is refused under its short name only.
+const SAFE_ENV_WORDS = ["example", "sample", "template", "dist", "default", "defaults", "schema", "test"];
+function isEnvFamilyShortName(seg) {
+  const m = SHORT_NAME_RE.exec(String(seg ?? ""));
+  if (!m || !m[2] || m[1].replace(/^\.+/, "").toUpperCase() !== "ENV") return false;
+  const ext = m[2].toLowerCase();
+  return !(ext.length === 3 ? SAFE_ENV_WORDS.some((w) => w.startsWith(ext)) : SAFE_ENV_WORDS.includes(ext));
+}
+
 /** Protected repository paths a path with 8.3 short-name segments can stand for (audit F33). */
 function expandShortRel(rel, candidates) {
   const segs = String(rel).split("/");
@@ -234,6 +245,7 @@ export function isSecretName(name) {
   if (!base) return false;
   // Audit F33: a short name that abbreviates a known secret name.
   if (isShortNameSeg(base) && SECRET_SHORT_PROBES.some((p) => shortNameMatches(base, p))) return true;
+  if (isEnvFamilyShortName(base)) return true;
   if (/^\*?\.env\b/i.test(base) || /^\.env\*/i.test(base)) return !SAFE_ENV_SUFFIX.test(base);
   if (/^id_(?:\*|(?:rsa|dsa|ecdsa|ed25519)(?:\*|\..*)?)$/i.test(base) && !/\.pub$/i.test(base)) return true;
   return /^\.(npmrc|pypirc|netrc|envrc|vault-token)$/i.test(base) || /\.(pem|p12|pfx|key|keystore|jks)$/i.test(base) ||

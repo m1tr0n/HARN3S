@@ -218,3 +218,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** refusing every tree-wide Grep in a project with `.env` (too many false refusals: names-only search does not reveal contents); strict exec on by default (installs and tests that need network or home-directory caches would fail in the sandbox).
 - **Verified by:** `tests/audit-fixes.test.mjs` (fix 14), `benchmarks/audit-2026-12-03/redteam.mjs` (secret tree fixture; `HARNESS_STRICT_EXEC=1`), `npm test`, `node scripts/ab-benchmark.mjs --redteam`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 15 (F33 follow-up): `.env.*` short names; 8.3 probe on the Windows runner
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `.github/workflows/ci.yml`. (1) The short form of `.env.production` / `.env.local` (`ENV~1.PRO`, `ENV~1.LOC`) was not recognised: the short-name probes compared only with `.env`, so `cat ENV~1.PRO` and `Read ENV~1.LOC` were allowed. A short name whose base is `ENV` and that has an extension is now a secret name unless the extension abbreviates a safe suffix (`example`, `sample`, `template`, `dist`, `default(s)`, `schema`, `test`). `env.json`/`env.yaml` share the short form and are refused under it; their long names are unaffected. (2) The Windows CI job runs `benchmarks/audit-2026-12-03/win-shortnames.mjs`: it creates secret, protected and ordinary files on the runner's NTFS volume, asks Windows (`Scripting.FileSystemObject`) for their real short names, and fails if a guard allows a short name it refuses in long form. Owner approval: audit fix series, 2026-12-03.
+- **Why:** The F33 rules were written from the documented 8.3 algorithm and never checked against names Windows actually generates; the first check (on guessed names) already found the `.env.*` gap.
+- **Rejected alternatives:** resolving short names to long ones with a Windows API in the hook (Node has none; spawning PowerShell per tool call costs ~300 ms).
+- **Verified by:** `tests/audit-fixes.test.mjs` (F33, `.env.*` short names), `win-shortnames.mjs` on `windows-latest`, `npm test`.
+- **Status:** active.
