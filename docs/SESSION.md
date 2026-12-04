@@ -15,6 +15,7 @@ Updated: 2026-12-04
 
 - Fix 9 F25 remainder: run-time file names and whole-tree reads of trees with secrets go to the sandbox (red-team 22/155).
 - Fix 10 F33: 8.3 short names, PowerShell backticks, `iex`/`Start-Process`, `env:` drive (not run on Windows).
+- Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
 
 ## 🔄 In progress
 - None. Owner steps: merge to `main` (F08), branch protection (F13), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).

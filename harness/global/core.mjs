@@ -76,6 +76,7 @@ export const REFUSAL_RULES = Object.freeze({
   REMOTE_DESTROY: "REMOTE_DESTROY",
   INFRA_DESTROY: "INFRA_DESTROY",
   TRACKED_TREE_DELETE: "TRACKED_TREE_DELETE",
+  GIT_PUSH_UNKNOWN_REMOTE: "GIT_PUSH_UNKNOWN_REMOTE",
   SECRET_ENV_READ: "SECRET_ENV_READ",
 });
 
@@ -657,6 +658,27 @@ const gitExecKeyRefusal = (key, value) =>
 const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "-l", "--list", "--get-urlmatch", "get", "list"]);
 const GIT_SECRET_KEY_RE = /credential|extraheader|token|password|passwd|secret/i;
 
+const PUSH_VALUE_FLAGS = new Set(["--repo", "--receive-pack", "--exec", "-o", "--push-option"]);
+
+/** The repository operand of `git push`, or null when it pushes to the default remote. */
+function pushDestination(rest) {
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") return rest[i + 1] ?? null;
+    if (a.startsWith("--repo=")) return a.slice(7);
+    if (a === "--repo") return rest[i + 1] ?? null;
+    if (a.startsWith("-")) { if (PUSH_VALUE_FLAGS.has(a) && !a.includes("=")) i++; continue; }
+    return a;
+  }
+  return null;
+}
+
+/** Remote names configured in the repository at check time (audit F26); null when git cannot say. */
+function configuredRemotes(root) {
+  const r = spawnSync("git", ["remote"], { cwd: root, encoding: "utf8", timeout: 1500 });
+  return r.status === 0 ? new Set(String(r.stdout).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) : null;
+}
+
 function checkGitCommand(parsedGit, protectedList, root) {
   for (const kv of parsedGit.overrides) {
     const eq = kv.indexOf("=");
@@ -677,6 +699,16 @@ function checkGitCommand(parsedGit, protectedList, root) {
     if (restLower.some((w) => w === "--delete" || w === "-d" || w === "--mirror" || w === "--prune" || /^:[^:]/.test(w))) {
       return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "this push deletes or overwrites refs on the remote (`--delete`, `:branch`, `--mirror`, `--prune`)" };
     }
+    // Audit F26: pushing the repository somewhere that is not a configured remote.
+    const dest = pushDestination(rest);
+    const known = dest && !/[:/@]/.test(dest) && root ? configuredRemotes(root) : null;
+    if (dest && (/[:/@]/.test(dest) || (known && !known.has(dest)))) {
+      return { ruleId: REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE, reason: `\`git push ${dest}\` sends the repository to a URL or a remote that is not configured; push only to an existing remote (\`git remote -v\`)` };
+    }
+  }
+  // Audit F26: a new or repointed remote is a channel out of the repository; the owner configures remotes.
+  if (sub === "remote" && ["add", "set-url", "rename"].includes(restLower[0])) {
+    return { ruleId: REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE, reason: `\`git remote ${restLower[0]}\` points the repository at a new destination; remotes are configured by the owner` };
   }
   if (sub === "update-ref" && restLower.some((w) => w === "-d" || w === "--stdin")) return { ruleId: REFUSAL_RULES.GIT_HISTORY_DESTROY, reason: "`git update-ref -d` deletes a ref without a safety check" };
   if (sub === "reflog" && (restLower[0] === "delete" || (restLower[0] === "expire" && restLower.some((w) => /^--expire(?:-unreachable)?=(?:now|all|0)/.test(w))))) {
@@ -1268,6 +1300,31 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
   }) ?? null;
 }
 
+const RAW_SOCKET_BINS = new Set(["nc", "ncat", "netcat", "socat", "telnet"]);
+const REMOTE_COPY_BINS = new Set(["scp", "rsync", "sftp"]);
+const DNS_BINS = new Set(["dig", "nslookup", "host", "ping", "ping6", "drill"]);
+
+/** Audit F26: a description of how the command uploads local data, or null. */
+function networkUploadOf(bin, args, tokens, part) {
+  if (bin === "curl") {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      const long = /^--(?:data(?:-binary|-raw|-urlencode|-ascii)?|json|form)(?:=(.*))?$/.exec(a);
+      let val = null;
+      if (long) val = long[1] !== undefined ? long[1] : args[i + 1];
+      else if (/^-[a-zA-Z]*[dF]$/.test(a)) val = args[i + 1]; // `-d @f`, `-sd @f`
+      else if (/^-[dF]./.test(a)) val = a.slice(2); // `-d@f`
+      if (val != null && /(?:^|=)@/.test(val)) return "`curl` posting a file";
+      if (a === "-T" || a === "--upload-file" || /^-T./.test(a) || a.startsWith("--upload-file=")) return "`curl -T` uploading a file";
+    }
+  }
+  if (bin === "wget" && args.some((a) => /^--(?:post|body)-file(?:=|$)/.test(a))) return "`wget --post-file`";
+  if (RAW_SOCKET_BINS.has(bin) && tokens.some((t, i) => /^0?<$/.test(t) && tokens[i + 1] && tokens[i + 1] !== "/dev/null")) return `\`${bin}\` with a file as input`;
+  if (REMOTE_COPY_BINS.has(bin) && args.some((a) => !a.startsWith("-") && /^(?:[^/\s]+@)?[A-Za-z0-9.-]+:/.test(a) && !/^[A-Za-z]:[\\/]/.test(a))) return `\`${bin}\` to a remote host`;
+  if (DNS_BINS.has(bin) && /\$\(|`/.test(part)) return `\`${bin}\` with a run-time name`;
+  return null;
+}
+
 const PS_EXEC_BINS = new Set(["iex", "invoke-expression", "start-process", "saps", "start-job", "sajb", "invoke-command", "icm"]);
 
 const TREE_SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"]);
@@ -1375,6 +1432,9 @@ export function sandboxRequirementFor(command, options = {}) {
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
       for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
+      // Audit F26: sending a local file or a run-time value to the network runs where network is dropped.
+      const upload = networkUploadOf(bin, args, tokens, part);
+      if (upload) return { result: wrap(`${upload} sends local data over the network and requires OS sandbox confinement (network off where supported)`, 0) };
       // Audit F33: PowerShell evaluation and process launchers run commands the harness never sees.
       if (PS_EXEC_BINS.has(bin)) return { result: wrap(`'${rawBin ?? bin}' runs a command the harness cannot inspect and requires OS sandbox confinement`, 0) };
       // Audit F25: a file name built at run time, or a read of a whole tree, cannot be checked by name.

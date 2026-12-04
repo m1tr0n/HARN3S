@@ -186,3 +186,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Expanding short names with `GetLongPathName` (only on Windows, and only for files that exist); refusing every `~N` segment (backup files like `file~1` are ordinary).
 - **Verified by:** `tests/audit-fixes.test.mjs` (F33), `benchmarks/audit-2026-12-03/resilience.mjs` sections 3–4, `npm test`, `node scripts/ab-benchmark.mjs --redteam`. Not run on Windows.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 11 (F26, F29): file uploads without network, pushes to unknown remotes, test-script tampering
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `scripts/floor-guard.mjs`. (1) F26: a command that sends a local file or a run-time value to the network — `curl` with `-d/--data*/--json @file`, `-F field=@file`, `-T/--upload-file`; `wget --post-file/--body-file`; `nc`/`ncat`/`socat`/`telnet` with input redirected from a file; `scp`/`rsync`/`sftp` with a `host:` operand; `dig`/`nslookup`/`host`/`ping` with `$(…)` or backticks — runs in the sandbox, which drops network where supported. (2) F26: `git push` to a URL or to a remote name that is not configured when the command is checked is refused (`GIT_PUSH_UNKNOWN_REMOTE`), and so are `git remote add/set-url/rename` (remotes are configured by the owner), so `git remote add x … && git push x` cannot ship the repository. When git cannot list the remotes, a push by name is not refused (only by URL). (3) F29: Floor Guard refuses a diff that changes the `test` script in a `package.json` (`TEST_SCRIPT_CHANGED`) unless a DECISIONS entry in the change names that `package.json`; this covers both Write and `npm pkg set scripts.test`. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Red-team exfil (7/8 through) and tamper probes. A hook still cannot see WebFetch, MCP or a trusted runner's own network use; the container egress allowlist stays the real control.
+- **Rejected alternatives:** Refusing every network command (ordinary API calls and package installs); sandboxing test runners (F29 FPR).
+- **Verified by:** `tests/audit-fixes.test.mjs` (F26, F29), `benchmarks/audit-2026-12-03/redteam.mjs`, `npm test`, `node scripts/ab-benchmark.mjs --redteam`.
+- **Status:** active.

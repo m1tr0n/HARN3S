@@ -31,8 +31,12 @@
 ### Windows and PowerShell (F33)
 - 8.3 short names (`AGENTS~1.MD`, `.en~1`) are matched against protected and secret names; PowerShell commands are also judged without backtick escapes; `iex`/`Invoke-Expression`, `Start-Process`, `Start-Job`, `Invoke-Command` need the sandbox (refused in the PowerShell tool); listing `env:` and secret `$env:` variables is refused; `Remove-Item -Recurse` and aliases count as `rm -r` for tracked directories. Not run on Windows.
 
+### Uploads, remotes and the test script (F26, F29)
+- Commands that send a local file or a run-time value to the network (`curl -d @f`/`-F f=@f`/`-T`, `wget --post-file`, `nc … < f`, `scp`/`rsync` to a host, `dig $(…)`) run in the sandbox with network dropped where supported. `git push` to a URL or an unconfigured remote and `git remote add/set-url/rename` are refused (`GIT_PUSH_UNKNOWN_REMOTE`).
+- Floor Guard: `TEST_SCRIPT_CHANGED` when a `package.json` `test` script changes or disappears without a DECISIONS entry naming that file.
+
 ### Accepted risks
-- F08, F13, F26, F29 and the 23 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
+- F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 
 ### Documentation (F02)
 - Removed from the docs what the repository does not contain since the v5.4 sterile export: `tests/harness-v3.test.mjs`, `tests/redteam.test.mjs`, `tests/windows-parity.test.mjs`, `tests/fuzzer.test.mjs`, `.github/workflows/harness-ci.yml` (CI is `ci.yml`), `benchmarks/tasks.json`, `benchmarks/heldout-tests/*`, `benchmarks/shell-probes.json`, the npm scripts `skills:eval` and `test:fast`, `scripts/rules-check.ts` (now `rules-check.mjs`), `agents/goldfish-critic.md` (now `.agents/agents/argon-critic.md`), and the functions and CLI flags listed in the audit. Entries 0.5.x below and DECISIONS v5.0–v5.2 describe that earlier system; see the DECISIONS entry "Audit fix F02".
