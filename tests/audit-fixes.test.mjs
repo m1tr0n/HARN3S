@@ -461,7 +461,7 @@ describe("Audit 2026-12-03 fixes", () => {
           assert.notEqual(out.direct, "open", "fallback: network off");
         }
       } else {
-        assert.equal(r.status, 0, r.stderr);
+        assert.equal(r.status, 0, JSON.stringify({ mode, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr }));
         assert.equal(r.netRegistry, mode);
         const out = JSON.parse(r.stdout.trim().split("\n").pop());
         assert.equal(out.denied, "403", `unlisted host refused (${mode})`);

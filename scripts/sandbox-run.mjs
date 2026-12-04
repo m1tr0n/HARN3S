@@ -603,11 +603,23 @@ export function sandboxCapabilities(options = {}) {
  * credential denials (~/.ssh, ~/.aws, ~/.docker, ~/.kube, ~/.agent-harness, .env*), and network denial.
  */
 export function buildSeatbeltProfile(policy = {}) {
+  // Fix 18b (F36): Seatbelt matches resolved paths (`/var` is `/private/var`), so each path is listed both ways.
+  const both = (p) => {
+    const out = [String(p ?? "")];
+    try { const real = realpathSync(String(p)); if (real !== out[0]) out.push(real); } catch {}
+    return out;
+  };
   const sbplStr = (p) => JSON.stringify(String(p ?? ""));
   const home = (policy.homeDir || os.homedir()).replace(/\\/g, "/").replace(/\/+$/, "");
-  const systemRo = policy.systemRoPaths?.length
-    ? policy.systemRoPaths
-    : ["/bin", "/sbin", "/usr", "/lib", "/System", "/Library", "/private/var", "/dev"];
+  // Fix 18b (F36): the macOS system paths (dyld shared cache, frameworks) are always readable.
+  const MAC_SYSTEM_RO = ["/System", "/Library", "/usr", "/bin", "/sbin", "/private/etc", "/private/var/db/timezone", "/dev"];
+  const systemRo = [...new Set([...(policy.systemRoPaths?.length ? policy.systemRoPaths : ["/lib", "/private/var"]), ...MAC_SYSTEM_RO].flatMap(both))];
+  policy = {
+    ...policy,
+    dirListOnlyPaths: (policy.dirListOnlyPaths || []).flatMap(both),
+    roPaths: (policy.roPaths || []).flatMap(both),
+    rwPaths: (policy.rwPaths || []).flatMap(both),
+  };
   const lines = [
     "(version 1)",
     "(deny default)",
@@ -1812,6 +1824,7 @@ export function runInSandbox(cmdArgs, options = {}) {
         stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
         sandboxed: true,
         mechanism: "darwin-seatbelt",
+        signal: res.signal ?? null,
         abi: 0,
         unshareNet: false,
         netRegistry: netRegistryMode,
