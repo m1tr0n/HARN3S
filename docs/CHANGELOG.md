@@ -46,6 +46,10 @@
 - Git inside the sandbox gets its own global config (`user.name`, `user.email`, `init.defaultBranch` only); `git init` no longer fails there. The project's `npm test` passes inside the sandbox (39/39).
 - `redteam.mjs`: `--strict-exec`, and a fixture tree that holds a secret for the whole-tree reads.
 
+### Windows short names on a real runner (fix 15)
+- `ENV~1.PRO` / `ENV~1.LOC` (the 8.3 names of `.env.production` / `.env.local`) are secret names; before, the short-name probes compared only with `.env` and both were readable. An `ENV~N.EXT` name passes only when the extension abbreviates a safe suffix (`ENV~1.EXA`).
+- `benchmarks/audit-2026-12-03/win-shortnames.mjs` runs in the Windows CI job: it creates secret, protected and ordinary files, asks Windows for their real short names and checks every guard against them. First run (47311392136): 32/32 checks over 12 short names.
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

@@ -18,9 +18,10 @@ Updated: 2026-12-04
 - Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
 - Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch. Fix 13: macOS/Windows CI block.
 - Fix 14: Grep tool tree check; opt-in `HARNESS_STRICT_EXEC=1`; sandboxed git gets its own config (`npm test` 39/39 in the sandbox).
+- Fix 15 (30b8328, branch `claude/dreamy-tesla-ws0bv2`): `ENV~1.PRO`/`ENV~1.LOC` are secret names; `win-shortnames.mjs` in the Windows CI job checks the guards against real 8.3 names — run 47311392136: 32/32 over 12 short names, all three OSes green.
 
 ## 🔄 In progress
-- None. Fixes 12–13 passed CI on Ubuntu, macOS and Windows (all three now block); `main` fast-forwarded to 99bd683 (fix 14) with owner approval, CI on `main` green (run 47299049597). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- Fix 15 waits for the owner's yes to fast-forward `main` (`main` is at f7226f1). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.
@@ -30,7 +31,7 @@ Updated: 2026-12-04
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
-- No Windows/macOS/Antigravity/Cursor/Codex/Flutter here: those parts are simulated or marked unverified.
+- No Windows/macOS/Antigravity/Cursor/Codex/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified.
 
 ## 🚫 Dead ends (ruled out)
 - `Permission denied` in `/tmp` is the sandbox (git there uses its own config since fix 14): guard-bash wraps a whole compound command that has `node <script outside repo>`, `node -e require`, a `$VAR` command or redirect. Split calls; use literal paths.

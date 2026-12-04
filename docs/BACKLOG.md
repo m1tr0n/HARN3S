@@ -15,7 +15,8 @@
 - [ ] F26: document a reference egress allowlist for containers running untrusted models.
 - [x] F29: opt-in `HARNESS_STRICT_EXEC=1` sandboxes test runners, builds and installs (fix 14; probe 8/155 through, project `npm test` 39/39 in the sandbox).
 - [ ] F29 follow-up: let strict-exec installs reach the package registry only (per-host network in the sandbox).
-- [ ] F33 follow-up: run the short-name and PowerShell checks on a real Windows runner; PowerShell-native sandbox wrapper.
+- [x] F33 follow-up: short-name checks on a real Windows runner (fix 15, `win-shortnames.mjs` in the Windows CI job; 32/32 in run 47311392136).
+- [ ] F33 follow-up: PowerShell-native sandbox wrapper (the PowerShell tool still refuses commands that need the sandbox, `SANDBOX_SHELL_UNSUPPORTED`).
 - [ ] F19 follow-up: detect weakened assertions (not only removed test cases).
 
 ## Deferred from the Habr #1102544 review (2026-12-03; protected files, need owner approval)
