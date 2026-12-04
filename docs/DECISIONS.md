@@ -162,3 +162,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Sandboxing every test runner (breaks ordinary work, F29 FPR); refusing all network commands (the container allowlist is the real control).
 - **Verified by:** `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `npm test`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 8 (F12): guard hooks for Cursor and Codex
+
+- **Decision:** Paths changed under this entry: `.claude/hooks/host-adapter.mjs` (new), `.cursor/hooks.json` (new), `.codex/hooks.json` (new), `docs/PROTECTED.txt`, `harness/templates/docs/PROTECTED.txt`, `harness/global/core.mjs`, `scripts/adopt.mjs`, `scripts/harness-sync.mjs`, `ADOPT.md`, `README.md`. One adapter, `host-adapter.mjs <cursor|codex> <event>`, turns a Cursor (`beforeShellExecution`, `beforeReadFile`, `preToolUse`) or Codex (`PreToolUse`) payload into the Antigravity call shape and runs it through `agy-adapter.mjs` `handle()`, so the same guards, deny rules, sandbox-to-deny rewrite and fail-closed answers apply. A command the harness would sandbox is refused with the sandboxed command to rerun, because neither host is known to honour a rewritten command. A host `cwd` other than the project root is kept by prefixing `cd <cwd> &&` (audit F20 trust by real path). Codex `apply_patch` is split into its target files for guard-docs. Deny is answered both in the host's JSON and with exit code 2; malformed input is denied. `adopt` and `harness-sync --apply-project` deploy both configs; they are protected and in `BUILTIN_PROTECTED`. Owner approval: audit fix series, 2026-12-03.
+- **Why:** F12: Cursor and Codex got instructions only while README listed them next to fail-closed guards.
+- **Rejected alternatives:** Pointing the hosts at the Claude Code guards directly (an `allow` with a rewritten command would run unsandboxed where the host ignores the rewrite).
+- **Verified by:** `tests/audit-fixes.test.mjs` (Cursor and Codex payloads: destructive command, secret read, protected write, sandbox case, `apply_patch`, array command, malformed input, foreign `cwd`), `npm test`, `node scripts/rules-check.mjs`. Not run against a live Cursor or Codex here (their docs and binaries are not reachable from this container); payload fields follow their published hook docs as found by search.
+- **Status:** active.

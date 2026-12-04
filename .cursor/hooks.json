@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      { "command": "node .claude/hooks/host-adapter.mjs cursor beforeShellExecution", "failClosed": true }
+    ],
+    "beforeReadFile": [
+      { "command": "node .claude/hooks/host-adapter.mjs cursor beforeReadFile", "failClosed": true }
+    ],
+    "preToolUse": [
+      { "command": "node .claude/hooks/host-adapter.mjs cursor preToolUse", "failClosed": true }
+    ]
+  }
+}

@@ -63,4 +63,4 @@ node scripts/floor-guard.mjs
 - `git config core.hooksPath .githooks` in every clone, or the pre-commit checks never run (`session-start` warns when it is missing).
 - Server-side branch protection with CI as a required check and no force-push to `main`. Without it CI only reports; on a private repository this may need a paid plan.
 - For an untrusted or uncensored model: a container or VM without secrets, an egress allowlist, and read-only harness files. Hooks run with the agent's rights, do not see `WebFetch`/MCP traffic, and let trusted test runners (`npm test`, `pytest`, `make`, …) execute project code unsandboxed.
-- Cursor and Codex get the instructions only; their hook wiring is not shipped.
+- Cursor and Codex: `.cursor/hooks.json` and `.codex/hooks.json` run the guards through `.claude/hooks/host-adapter.mjs`. Codex skips new or changed hooks until you trust them with `/hooks`. Neither has been run against a live host yet; check once that `git reset --hard` is refused before relying on them.

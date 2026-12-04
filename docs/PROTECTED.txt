@@ -38,6 +38,9 @@ harness/global/claude-global.mjs
 .claude/hooks/session-start.mjs
 .claude/hooks/handoff.mjs
 .claude/hooks/agy-adapter.mjs
+.claude/hooks/host-adapter.mjs
+.cursor/hooks.json
+.codex/hooks.json
 scripts/floor-guard.mjs
 scripts/session-compact.mjs
 scripts/sandbox-run.mjs

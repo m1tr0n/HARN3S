@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decide as decideBash, evaluate as evaluateBash } from "../.claude/hooks/guard-bash.mjs";
 import { handle as handleAgy } from "../.claude/hooks/agy-adapter.mjs";
+import { decideHost, withCwd } from "../.claude/hooks/host-adapter.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideRead } from "../.claude/hooks/guard-read.mjs";
 import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, hookDisableFindings, isTrustedRepoScript, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
@@ -409,6 +410,54 @@ describe("Audit 2026-12-03 fixes", () => {
       execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd: ws });
       assert.equal(hooksPathProblem(ws), null);
     } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it("F12: Cursor and Codex hooks run the harness guards and fail closed", () => {
+    const run = (host, event, payload) => {
+      const res = spawnSync(process.execPath, [path.join(ROOT, ".claude", "hooks", "host-adapter.mjs"), host, event], {
+        cwd: ROOT, input: typeof payload === "string" ? payload : JSON.stringify(payload), encoding: "utf8",
+      });
+      return { code: res.status, out: res.stdout, err: res.stderr };
+    };
+    const cursorShell = (command, extra = {}) => run("cursor", "beforeShellExecution", { command, cwd: ROOT, ...extra });
+    let r = cursorShell("git reset --hard");
+    assert.equal(r.code, 2);
+    assert.equal(JSON.parse(r.out).permission, "deny");
+    r = cursorShell("git status");
+    assert.equal(r.code, 0, r.err);
+    assert.equal(JSON.parse(r.out).permission, "allow");
+    r = cursorShell("node /tmp/untrusted-host.mjs");
+    assert.equal(r.code, 2, "a command the harness would sandbox is refused with the sandboxed form, not run bare");
+    assert.match(JSON.parse(r.out).agentMessage, /Rerun using/);
+    assert.equal(run("cursor", "beforeReadFile", { file_path: path.join(ROOT, ".env") }).code, 2);
+    assert.equal(run("cursor", "preToolUse", { tool_name: "Write", tool_input: { file_path: "AGENTS.md", content: "x" } }).code, 2);
+    assert.equal(run("cursor", "preToolUse", { tool_name: "WebSearch", tool_input: { query: "x" } }).code, 0);
+    assert.equal(run("cursor", "beforeShellExecution", "not json").code, 2);
+    assert.equal(run("cursor", "somethingNew", {}).code, 2);
+
+    r = run("codex", "pre-tool", { tool_name: "Bash", tool_input: { command: ["bash", "-lc", "git reset --hard"] }, cwd: ROOT });
+    assert.equal(r.code, 2);
+    assert.equal(JSON.parse(r.out).hookSpecificOutput.permissionDecision, "deny");
+    assert.equal(run("codex", "pre-tool", { tool_name: "Bash", tool_input: { command: ["git", "status"] }, cwd: ROOT }).code, 0);
+    const patchBody = "*** Begin Patch\n*** Update File: AGENTS.md\n@@\n-a\n+b\n*** End Patch\n";
+    assert.equal(run("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patchBody } }).code, 2);
+    assert.equal(run("codex", "pre-tool", { tool_name: "Bash", tool_input: { command: ["apply_patch", patchBody] } }).code, 2);
+    assert.equal(run("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patchBody.replace("AGENTS.md", "src/app.js") } }).code, 0);
+    assert.equal(run("codex", "pre-tool", "").code, 2);
+
+    // Audit F20 through the host cwd: a same-named script elsewhere is not the trusted repository script.
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f12-"));
+    try {
+      assert.equal(withCwd("node scripts/rules-check.mjs", ws), `cd ${ws} && node scripts/rules-check.mjs`);
+      assert.ok(decideHost("cursor", "beforeShellExecution", JSON.stringify({ command: "node scripts/rules-check.mjs", cwd: ws })).deny);
+      assert.ok(decideHost("cursor", "beforeShellExecution", JSON.stringify({ command: "node scripts/rules-check.mjs", cwd: ROOT })).allow);
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+
+    for (const cfg of [".cursor/hooks.json", ".codex/hooks.json"]) {
+      const text = readFileSync(path.join(ROOT, cfg), "utf8");
+      assert.match(text, /host-adapter\.mjs/);
+      assert.ok(loadProtectedPaths(ROOT).includes(cfg), `${cfg} is protected`);
+    }
   });
 
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {

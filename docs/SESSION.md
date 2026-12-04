@@ -11,8 +11,10 @@ Updated: 2026-12-04
 - Fix 7b F03/F04/F05/F14–F17/F19/F34 (23d47f1).
 - Fix 7c: accepted risks (F08, F12, F13, F26, F29, F33, 23 red-team passes) in AUDIT "Принятые риски", `ADOPT.md`, `docs/BACKLOG.md`. Audit fix series complete.
 
+- Fix 8 F12: Cursor and Codex hooks via `.claude/hooks/host-adapter.mjs` (unit-tested, no live host).
+
 ## 🔄 In progress
-- None. Owner steps: merge to `main` (F08), branch protection (F13), `git config core.hooksPath .githooks` in this clone (session-start warns).
+- Remaining red-team secret reads with run-time names (`cat $(…)`, `tar | base64`, `grep -r`). Owner steps: merge to `main` (F08), branch protection (F13), `git config core.hooksPath .githooks` in this clone (session-start warns).
 
 ## ⏸ Blocker
 - None.

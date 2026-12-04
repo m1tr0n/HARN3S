@@ -1081,6 +1081,8 @@ export function applyHarnessToProject({
     ...MODEL_ROUTING_FILES.filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...(existsSync(path.join(srcRoot, ".githooks", "pre-commit")) ? [".githooks/pre-commit"] : []),
     ...(existsSync(path.join(srcRoot, ".cursor", "rules", "harness.mdc")) ? [".cursor/rules/harness.mdc"] : []),
+    // Audit F12: Cursor and Codex hook wiring.
+    ...[".cursor/hooks.json", ".codex/hooks.json"].filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...(existsSync(path.join(srcRoot, VERSION_FILE)) ? [VERSION_FILE] : []),
   ];
 

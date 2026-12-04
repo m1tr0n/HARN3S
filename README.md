@@ -9,7 +9,8 @@ Zero-dependency, cross-shell AI coding harness with fail-closed pre-tool guards,
 | Claude Code ≥ 2.1.314 | `CLAUDE.md` → `AGENTS.md` | yes: shell (with Linux/macOS sandbox), write, read | yes |
 | Antigravity 2.0 | `GEMINI.md`, `AGENTS.md` | yes, via `agy-adapter.mjs` (sandbox = refusal with a rerun recipe); not tested on a live host | yes |
 | ZCode | `AGENTS.md` | `zcode.json`, Claude Code schema; not tested on a live host | yes |
-| Cursor, OpenAI Codex CLI | `.cursor/rules/harness.mdc`, `AGENTS.md` | not configured yet (both hosts support hooks) | yes |
+| Cursor | `.cursor/rules/harness.mdc`, `AGENTS.md` | `.cursor/hooks.json` → `host-adapter.mjs` (shell, read, `preToolUse` writes; `failClosed`; sandbox = refusal with a rerun recipe); not tested on a live host | yes |
+| OpenAI Codex CLI | `AGENTS.md` | `.codex/hooks.json` → `host-adapter.mjs` (`PreToolUse`: shell, `apply_patch`, reads); trust the hooks once with `/hooks`; not tested on a live host | yes |
 | Aider, OpenCode, Cline, OpenHands | `AGENTS.md` if the agent reads it | none | yes (Aider: only with `--git-commit-verify`) |
 
 Hooks run with the agent's own user rights. Against a hostile or uncensored model they are an early-warning layer, not a boundary: run such agents in a container or VM without secrets, with read-only harness files, an egress allowlist and server-side branch protection.

@@ -151,7 +151,8 @@ export function updateJsonState(filePath, mutator, fallback = {}) {
 export const BUILTIN_PROTECTED = Object.freeze([
   "AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/PROTECTED.txt", "docs/MODEL-RULES.md",
   ".claude/settings.json", ".claude/settings.local.json", "zcode.json", ".agents/hooks.json",
-  ...["guard-bash", "guard-docs", "guard-read", "agy-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
+  ".cursor/hooks.json", ".codex/hooks.json",
+  ...["guard-bash", "guard-docs", "guard-read", "agy-adapter", "host-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
   ...["core", "shell-parser", "audit", "claude-global", "agy-global", "critic-gate", "version"].map((m) => `harness/global/${m}.mjs`),
   "harness/global/VERSION",
   ...["rules-check", "project-rules", "floor-guard", "sandbox-run", "adopt", "harness-sync", "install-global-harness"].map((s) => `scripts/${s}.mjs`),

@@ -396,6 +396,9 @@ export async function adoptProject({
     [path.join(templatesDir, "GEMINI.md"), "GEMINI.md", false],
     [path.join(srcRoot, "ADOPT.md"), "ADOPT.md", false],
     [path.join(templatesDir, "harness.mdc"), ".cursor/rules/harness.mdc", false],
+    // Audit F12: Cursor and Codex run the same guards through host-adapter.mjs.
+    [path.join(srcRoot, ".cursor", "hooks.json"), ".cursor/hooks.json", false],
+    [path.join(srcRoot, ".codex", "hooks.json"), ".codex/hooks.json", false],
     [path.join(templatesDir, "docs", "MODEL-RULES.md"), "docs/MODEL-RULES.md", false],
     [path.join(templatesDir, "docs", "CODING-STANDARDS.md"), "docs/CODING-STANDARDS.md", false],
     [path.join(templatesDir, "docs", "GLOSSARY.md"), "docs/GLOSSARY.md", false],
