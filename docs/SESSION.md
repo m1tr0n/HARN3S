@@ -18,7 +18,7 @@ Updated: 2026-12-04
 - Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
 
 ## 🔄 In progress
-- None. Owner steps: merge to `main` (F08), branch protection (F13), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- None. `main` = this branch (F08 done, fast-forward 676f865). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.

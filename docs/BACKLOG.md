@@ -8,8 +8,8 @@
 - [ ] Tailor `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `scripts/project-rules.mjs` to domain invariants.
 
 ## Open after the 2026-12-03 audit (accepted risks, `docs/AUDIT-2026-12-03.md` "Принятые риски")
-- [ ] F08: merge this branch into `main` (owner) so `Monitor` commands are sandboxed there too.
-- [ ] F13: branch protection / ruleset with CI as a required check and no force-push to `main` (owner; plan-dependent).
+- [x] F08: audit branch fast-forwarded into `main` (2026-12-04, owner-approved).
+- [ ] F13: ruleset with `verify (ubuntu-latest)` required and no force-push/deletion of `main` — needs GitHub Pro or a public repository (API answered 403, 2026-12-04).
 - [ ] F04: make the macOS and Windows CI jobs blocking once they have passed.
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
 - [ ] F26: document a reference egress allowlist for containers running untrusted models.
