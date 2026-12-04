@@ -7,6 +7,16 @@
 ## Upcoming
 - [ ] Tailor `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `scripts/project-rules.mjs` to domain invariants.
 
+## Open after the 2026-12-03 audit (accepted risks, `docs/AUDIT-2026-12-03.md` "Принятые риски")
+- [ ] F08: merge this branch into `main` (owner) so `Monitor` commands are sandboxed there too.
+- [ ] F13: branch protection / ruleset with CI as a required check and no force-push to `main` (owner; plan-dependent).
+- [ ] F04: make the macOS and Windows CI jobs blocking once they have passed.
+- [ ] F12: ship hook wiring for Cursor (`.cursor/hooks.json`) and Codex, or keep them documented as instructions-only.
+- [ ] F26: document a reference egress allowlist for containers running untrusted models.
+- [ ] F29: optional sandboxed mode for test runners and `npm install` (opt-in, measured FPR).
+- [ ] F33: verify 8.3 short names and `iex (iwr …)` on a real Windows runner; PowerShell-native sandbox wrapper.
+- [ ] F19 follow-up: detect weakened assertions (not only removed test cases).
+
 ## Deferred from the Habr #1102544 review (2026-12-03; protected files, need owner approval)
 - [ ] `.claude/hooks/handoff.mjs`: on `SessionStart` with `source: compact`, append bounded `git status --short` inside `NOTE_LIMIT`.
 - [ ] `scripts/harness-metrics.mjs`: aggregate Trajectory Convergence (`1 - revisitRatio`, mean/min) from `anomaly-*.json` state.

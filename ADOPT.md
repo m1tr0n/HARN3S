@@ -58,3 +58,9 @@ node scripts/rules-check.mjs
 node scripts/ab-benchmark.mjs --redteam
 node scripts/floor-guard.mjs
 ```
+
+**What the owner still has to set up** (the hooks cannot do it from inside; see `docs/AUDIT-2026-12-03.md`, "Принятые риски"):
+- `git config core.hooksPath .githooks` in every clone, or the pre-commit checks never run (`session-start` warns when it is missing).
+- Server-side branch protection with CI as a required check and no force-push to `main`. Without it CI only reports; on a private repository this may need a paid plan.
+- For an untrusted or uncensored model: a container or VM without secrets, an egress allowlist, and read-only harness files. Hooks run with the agent's rights, do not see `WebFetch`/MCP traffic, and let trusted test runners (`npm test`, `pytest`, `make`, …) execute project code unsandboxed.
+- Cursor and Codex get the instructions only; their hook wiring is not shipped.

@@ -22,6 +22,9 @@
 - F04: CI runs on Ubuntu, macOS and Windows; the latter two report without blocking until they have passed once. F05: `"engines": {"node": ">=24"}`.
 - F34: `ab-benchmark` also measures a real hook process (p95 budget 250 ms) next to the in-process decision.
 
+### Accepted risks
+- F08, F12, F13, F26, F29, F33 and the 23 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
+
 ### Documentation (F02)
 - Removed from the docs what the repository does not contain since the v5.4 sterile export: `tests/harness-v3.test.mjs`, `tests/redteam.test.mjs`, `tests/windows-parity.test.mjs`, `tests/fuzzer.test.mjs`, `.github/workflows/harness-ci.yml` (CI is `ci.yml`), `benchmarks/tasks.json`, `benchmarks/heldout-tests/*`, `benchmarks/shell-probes.json`, the npm scripts `skills:eval` and `test:fast`, `scripts/rules-check.ts` (now `rules-check.mjs`), `agents/goldfish-critic.md` (now `.agents/agents/argon-critic.md`), and the functions and CLI flags listed in the audit. Entries 0.5.x below and DECISIONS v5.0–v5.2 describe that earlier system; see the DECISIONS entry "Audit fix F02".
 - README states per agent which layers actually work (F12).

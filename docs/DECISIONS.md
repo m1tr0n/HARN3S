@@ -154,3 +154,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Blocking every test-file change (stops ordinary refactoring); making macOS/Windows CI blocking before it has ever run (would turn the branch red for reasons unrelated to a change).
 - **Verified by:** `tests/audit-fixes.test.mjs` (adopt on generic, no-git, node-without-test and monorepo fixtures; Floor Guard erosion cases), `npm test`, `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `node scripts/ab-benchmark.mjs --redteam`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 7c (F08, F12, F13, F26, F29, F33): accepted risks and backlog
+
+- **Decision:** Paths changed under this entry: `ADOPT.md`. The audit findings that hooks cannot close are recorded as accepted risks with their owner-side mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски") and `docs/BACKLOG.md`: F08 (Monitor runs unsandboxed on `main` until this branch is merged — owner's merge), F12 (Cursor/Codex get instructions only, no hooks), F13 (CI cannot be a required check on the current plan), F26 (egress outside the sandbox is not controlled by hooks), F29 (trusted test runners and package installs run project code unsandboxed), F33 (Windows/PowerShell bypasses, unverified on real NTFS), and the remaining red-team passes (`rm -rf` of untracked dirs, `truncate`, runtime-built file names, archive-and-encode, recursive grep, `npm pkg set`, writes to `package.json` and tests). `ADOPT.md` states that without server-side branch protection CI only reports, and that the pre-commit hook needs `core.hooksPath`. Owner approval: audit fix series, 2026-12-03.
+- **Why:** These are limits of a hook layer running with the agent's own rights; pretending to close them with more pattern rules would raise false positives without making them safe. The owner needs them written down where adoption is described.
+- **Rejected alternatives:** Sandboxing every test runner (breaks ordinary work, F29 FPR); refusing all network commands (the container allowlist is the real control).
+- **Verified by:** `node scripts/rules-check.mjs`, `node scripts/floor-guard.mjs`, `npm test`.
+- **Status:** active.

@@ -8,11 +8,11 @@ Updated: 2026-12-04
 - guard-docs self-lock repaired (d4fe773, owner-approved, committed from a separate worktree; DECISIONS 2026-12-04).
 
 - Fix 4 F21/F22 (3360b7b); fix 5 F28/F32 (af4ead2); fix 6 F01/F18 (8165c38); fix 7a F06/F07/F10/F11/F23–F25/F27 (eb430ee).
-- Fix 7b F03/F04/F05/F14–F17/F19/F34: adopt CI and placeholder, test-erosion sensor, hooksPath warning, OS matrix, engines, hook-process latency.
+- Fix 7b F03/F04/F05/F14–F17/F19/F34 (23d47f1).
+- Fix 7c: accepted risks (F08, F12, F13, F26, F29, F33, 23 red-team passes) in AUDIT "Принятые риски", `ADOPT.md`, `docs/BACKLOG.md`. Audit fix series complete.
 
 ## 🔄 In progress
-- Fix 7c: document accepted risks and backlog (F08, F12, F13, F26, F29, F33, remaining red-team passes), final status in AUDIT. Each pending DECISIONS entry must name every protected file it edits (F22 rule).
-- This clone has no `core.hooksPath`; session-start now warns about it (owner: `git config core.hooksPath .githooks`).
+- None. Owner steps: merge to `main` (F08), branch protection (F13), `git config core.hooksPath .githooks` in this clone (session-start warns).
 
 ## ⏸ Blocker
 - None.
