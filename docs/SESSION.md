@@ -19,7 +19,7 @@ Updated: 2026-12-04
 - Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch.
 
 ## 🔄 In progress
-- Fix 12 passed CI on Ubuntu, macOS and Windows (run 47296638640); fix 13 makes all three blocking. `main` is at 676f865 (F08): fixes 12–13 are on this branch only until the owner approves another merge. Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- None. Fixes 12–13 passed CI on Ubuntu, macOS and Windows (all three now block); `main` fast-forwarded to 06e2740 with owner approval, CI on `main` green (run 47297781590). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.
