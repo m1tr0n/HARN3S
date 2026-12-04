@@ -9,13 +9,12 @@ Updated: 2026-12-04
 - Phase 1B (commit 0b6e38b, CI 47384702808 green): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`, Gemini routing in `.agents/rules/model-routing.md`, `docs/DECISIONS-INDEX.md`, CI on `npm run verify -- --full`. C13: `tests/model-surface.test.mjs`.
 
 ## 🔄 In progress
-- Phase 2 (entry C): C8 `explorer`/`reviewer` agents and `guard-agent` limit, C10 free evals (`evals/`, `npm run evals:dry` 3/3), C14 templates and adopt. Commit fefd91f; independent review REJECTED (9 findings), fixes in the follow-up entry (lock, corrupt counter, tool name, re-adoption protection, own agents kept); eval findings 4–6 in BACKLOG. Live evals are billed: owner runs `npm run evals:run -- --live`.
-- `main` fast-forward to this branch: the permission classifier refused the push; the owner does it or allows it.
+- Phase 2 (entry C): C8 `explorer`/`reviewer` agents and `guard-agent` limit, C10 free evals (`evals/`, `npm run evals:dry` 3/3), C14 templates and adopt. Commit fefd91f; independent review REJECTED (9 findings), fixes in commit fd91da0 (lock, corrupt counter, tool name, re-adoption protection, own agents kept); eval findings 4–6 in BACKLOG. CI run 47388447192 green on 3 OSes (macOS re-run after a runner that never started).
 - Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403); live check of Cursor/Codex hooks (F12); `git config core.hooksPath .githooks` in each clone (unset in this container: run the checks by hand before a commit).
 - Owner decision: F37 remainder (`git apply`, `am`, `stash pop`, `read-tree -u`, moving the tree to another commit), see BACKLOG.
 
 ## ⏸ Blocker
-- None.
+- The session's permission classifier refuses `git push origin HEAD:refs/heads/main` and the billed `npm run evals:run -- --live`, even after the owner's go-ahead in chat. Owner: fast-forward `main` to this branch (`git push origin claude/festive-noether-btxujb:main`) and run the live evals, or add a Bash permission rule for them.
 
 ## ❌ Problem
 - No open critical finding. `stash@{0}` holds the broken guard-docs from the 2026-12-04 repair; the harness refuses `git stash drop`, the owner may drop it by hand.
