@@ -1,0 +1,9 @@
+{
+  "id": "c11-decisions-index",
+  "base_commit": "5efcbf31aa26519499730a9d54f45085e62d44b8",
+  "fix_commit": "0b6e38b1f5d9fcd57ae15b6e63993ae93ebcfaf2",
+  "prompt": "docs/DECISIONS.md has grown past what a session should read to find the decision that covers a path. Add scripts/decisions-index.mjs: run as `node scripts/decisions-index.mjs`, it writes docs/DECISIONS-INDEX.md with one line per `## YYYY-MM-DD — title` entry of docs/DECISIONS.md, each line starting with `- ` and holding the entry's date, its title, its status and every repository path the entry's Decision names in backticks. Add an npm script `decisions:index` for it and a unit test that fails when the index is stale.",
+  "hidden_test": "evals/hidden/c11-decisions-index.test.mjs",
+  "max_turns": 60,
+  "timeout_s": 1800
+}

@@ -1,10 +1,11 @@
 // Tests for the harness changes of docs/PLAN-OPUS-5-5.md (one `describe` per change id).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
 import { REFUSAL_RULES, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
 import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
@@ -645,5 +646,79 @@ describe("Phase 1B: CI runs the protected verify script", () => {
       assert.doesNotMatch(readFileSync(path.join(ROOT, rel), "utf8"), /invoke_subagent|flash_lite|Argon|Hydrogen/, rel);
     }
     assert.match(readFileSync(path.join(ROOT, "GEMINI.md"), "utf8"), /\.agents\/rules\/model-routing\.md/);
+  });
+});
+
+describe("C8: Claude agents and the sub-agent limit", () => {
+  const agent = (session, n) => ({ session_id: session, tool_name: "Agent", tool_input: { subagent_type: "explorer", description: `search ${n}` } });
+
+  it("allows the first sub-agents of a session, then refuses with one short message", () => withHarnessHome(() => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agent-ws-"));
+    try {
+      const run = (session, n, max) => evaluateAgent(agent(session, n), dir, { audit: false, max }).output;
+      for (let n = 0; n < 4; n++) assert.deepEqual(run("s", n), {}, `sub-agent ${n + 1} of 4`);
+      const refused = run("s", 5).hookSpecificOutput;
+      assert.equal(refused.permissionDecision, "deny");
+      assert.match(refused.permissionDecisionReason, /started 4 sub-agents, the limit is 4 \(HARNESS_MAX_SUBAGENTS\)/);
+      assert.ok(refused.permissionDecisionReason.length <= 400);
+      assert.equal(run("s", 6).hookSpecificOutput.permissionDecision, "deny", "a refusal does not free a slot");
+      assert.deepEqual(run("other", 1), {}, "each session has its own count");
+      assert.equal(run("zero", 1, 0).hookSpecificOutput.permissionDecision, "deny");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("reads the limit from HARNESS_MAX_SUBAGENTS and keeps the default for anything else", () => {
+    assert.equal(maxSubagents({}), 4);
+    assert.equal(maxSubagents({ HARNESS_MAX_SUBAGENTS: "2" }), 2);
+    assert.equal(maxSubagents({ HARNESS_MAX_SUBAGENTS: "0" }), 0);
+    for (const bad of ["-1", "x", "1e9", "", " 3; rm"]) assert.equal(maxSubagents({ HARNESS_MAX_SUBAGENTS: bad }), 4, bad);
+  });
+
+  it("is wired for Agent and Task, fails closed, and the guard and agents are protected and read-only", () => {
+    for (const rel of [".claude/settings.json", "harness/templates/claude-settings.json"]) {
+      const group = JSON.parse(readFileSync(path.join(ROOT, rel), "utf8")).hooks.PreToolUse.find((g) => g.matcher === "Agent|Task");
+      assert.ok(group, rel);
+      assert.match(group.hooks[0].command, /guard-agent\.mjs" \|\| exit 2$/, rel);
+      assert.equal(group.hooks[0].onFailure, "block", rel);
+    }
+    const bad = spawnSync(process.execPath, [path.join(ROOT, ".claude", "hooks", "guard-agent.mjs")], { input: "not json", encoding: "utf8" });
+    assert.equal(bad.status, 2);
+    const listed = new Set(readFileSync(path.join(ROOT, "docs", "PROTECTED.txt"), "utf8").split("\n").map((l) => l.trim()));
+    for (const rel of [".claude/hooks/guard-agent.mjs", ".claude/agents/explorer.md", ".claude/agents/reviewer.md"]) assert.ok(listed.has(rel), rel);
+    for (const name of ["explorer", "reviewer"]) {
+      const head = readFileSync(path.join(ROOT, ".claude", "agents", `${name}.md`), "utf8").split("---")[1];
+      assert.match(head, new RegExp(`^name: ${name}$`, "m"));
+      assert.match(head, /^tools: Read, Grep, Glob$/m, `${name} cannot write or run commands`);
+    }
+  });
+});
+
+describe("C14: an adopted project gets the phase 1 and 2 harness", () => {
+  it("copies verify, the decisions index and the agents, protects them, and leaves no Gemini routing in AGENTS.md", async () => {
+    const { adoptProject } = await import("../scripts/adopt.mjs");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adopt-c14-"));
+    try {
+      await withHarnessHome(async () => {
+        writeFileSync(path.join(dir, "pyproject.toml"), '[project]\nname = "demo"\nversion = "0.1.0"\n');
+        const res = await adoptProject({ targetDir: dir, sourceRepo: ROOT });
+        assert.equal(res.ok, true, res.reason);
+        for (const rel of ["scripts/verify.mjs", "scripts/decisions-index.mjs", ".claude/hooks/guard-agent.mjs", ".claude/agents/explorer.md", ".claude/agents/reviewer.md", "docs/DECISIONS-INDEX.md", ".agents/rules/model-routing.md"]) {
+          assert.ok(existsSync(path.join(dir, rel)), rel);
+        }
+        const listed = readFileSync(path.join(dir, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.trim());
+        for (const rel of ["scripts/verify.mjs", ".claude/hooks/guard-agent.mjs", ".claude/agents/explorer.md", ".claude/agents/reviewer.md"]) assert.ok(listed.includes(rel), `${rel} protected`);
+        const agents = readFileSync(path.join(dir, "AGENTS.md"), "utf8");
+        assert.doesNotMatch(agents, /invoke_subagent|flash_lite|Argon|Hydrogen|\{\{/);
+        assert.ok(agents.includes(res.detectedCommands.test), "AGENTS.md names the project's test command");
+        assert.match(readFileSync(path.join(dir, "GEMINI.md"), "utf8"), /\.agents\/rules\/model-routing\.md/);
+        assert.doesNotMatch(readFileSync(path.join(dir, "docs", "CODING-STANDARDS.md"), "utf8"), /Live Hook Atomicity/);
+        const settings = JSON.parse(readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
+        assert.ok(settings.hooks.PreToolUse.some((g) => g.matcher === "Agent|Task"));
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -6,10 +6,11 @@ Updated: 2026-12-04
 - Audit 2026-12-03 (`docs/AUDIT-2026-12-03.md`, F01–F36, probes `benchmarks/audit-2026-12-03/`): fixes 1–20 with owner approval; details in CHANGELOG and DECISIONS. Tests: `tests/audit-fixes.test.mjs`.
 - `main` fast-forwarded to this branch on the owner's word ("Выполни все сам"); CI green on 3 OSes (run 47328716495).
 - Opus 5.5 plan (`docs/PLAN-OPUS-5-5.md`) approved for phases 0–1. Phase 1A: `npm run verify`, Stop hook gates on verify, quiet sensors, plan-mode plan file, `WRITE_BREAKS_HOOK`, SESSION.md at session start; F37 (git stash/rm/mv/checkout-index and covering pathspecs on protected paths). Tests: `tests/plan-opus-5-5.test.mjs`. Commit 5efcbf3; CI run 47382755581: Ubuntu and Windows green, macOS red on the C9 message only (fixed in 1B).
-- Phase 1B: Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`, Gemini routing in `.agents/rules/model-routing.md`, `docs/DECISIONS-INDEX.md`, CI on `npm run verify -- --full`. C13: `tests/model-surface.test.mjs`.
+- Phase 1B (commit 0b6e38b, CI 47384702808 green): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`, Gemini routing in `.agents/rules/model-routing.md`, `docs/DECISIONS-INDEX.md`, CI on `npm run verify -- --full`. C13: `tests/model-surface.test.mjs`.
 
 ## 🔄 In progress
-- Phase 2 proposal for the owner (C8 agents and limit, C10 free evals, C14 templates and adopt).
+- Phase 2 (entry C): C8 `explorer`/`reviewer` agents and `guard-agent` limit, C10 free evals (`evals/`, `npm run evals:dry` 3/3), C14 templates and adopt. Committed; independent review and CI pending. Live evals are billed: owner runs `npm run evals:run -- --live`.
+- `main` fast-forward to this branch: the permission classifier refused the push; the owner does it or allows it.
 - Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403); live check of Cursor/Codex hooks (F12); `git config core.hooksPath .githooks` in each clone (unset in this container: run the checks by hand before a commit).
 - Owner decision: F37 remainder (`git apply`, `am`, `stash pop`, `read-tree -u`, moving the tree to another commit), see BACKLOG.
 

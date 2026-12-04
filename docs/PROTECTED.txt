@@ -39,6 +39,9 @@ harness/global/claude-global.mjs
 .claude/hooks/handoff.mjs
 .claude/hooks/agy-adapter.mjs
 .claude/hooks/host-adapter.mjs
+.claude/hooks/guard-agent.mjs
+.claude/agents/explorer.md
+.claude/agents/reviewer.md
 .cursor/hooks.json
 .codex/hooks.json
 scripts/floor-guard.mjs

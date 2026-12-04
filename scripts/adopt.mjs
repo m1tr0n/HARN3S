@@ -24,7 +24,7 @@ const VERSION_URL = existsSync(new URL("./version.mjs", import.meta.url))
   : new URL("../harness/global/version.mjs", import.meta.url);
 const { HOME, writeAtomicText } = await import(CORE_URL);
 const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
-const { PROJECT_SCRIPTS, UNIVERSAL_SKILLS, resolveRepoDir } = await import(SYNC_URL);
+const { CLAUDE_AGENT_FILES = [], PROJECT_SCRIPTS, UNIVERSAL_SKILLS, resolveRepoDir } = await import(SYNC_URL);
 
 const defaultHarnessHome = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
 
@@ -363,6 +363,8 @@ export async function adoptProject({
   copyFileRel(path.join(templatesDir, "rules", "model-routing.md"), ".agents/rules/model-routing.md", {
     overwrite: true,
   });
+  // Plan C8: the Claude Code agents are harness files, protected in the adopted project.
+  for (const rel of CLAUDE_AGENT_FILES) copyFileRel(path.join(srcRoot, rel), rel, { overwrite: true });
   copyFileRel(path.join(srcRoot, ".githooks", "pre-commit"), ".githooks/pre-commit", { overwrite: true });
   copyFileRel(path.join(srcRoot, VERSION_FILE), VERSION_FILE, { overwrite: true });
 
@@ -422,6 +424,12 @@ export async function adoptProject({
 
   for (const [srcAbs, dstRel, render] of templatePairs) {
     copyFileRel(srcAbs, dstRel, { overwrite: forceTemplates, render });
+  }
+  // AGENTS.md points at the decisions index: build it from the project's DECISIONS.md.
+  const indexScript = path.join(target, "scripts", "decisions-index.mjs");
+  if (existsSync(indexScript) && (forceTemplates || !existsSync(path.join(target, "docs", "DECISIONS-INDEX.md")))) {
+    const built = spawnSync(process.execPath, [indexScript], { cwd: target, encoding: "utf8", timeout: 30_000 });
+    if (built.status === 0) scaffolded.push("docs/DECISIONS-INDEX.md");
   }
 
   // Only scaffold project-rules.mjs if neither project-rules.mjs nor project-rules.ts exists

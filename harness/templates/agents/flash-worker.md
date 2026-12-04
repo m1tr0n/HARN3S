@@ -23,9 +23,9 @@ Implement clean, minimal, well-tested code matching the Architect's specificatio
    - Read those three docs first. Follow canonical project naming, boundary validation, Deep Modules, and CQS rules.
 2. **Epistemic Loop `CLAIM -> EXTRACT -> DOUBT -> RECONCILE -> STOP`:**
    - Before asserting any external API, file path, schema, or domain constant (`CLAIM`), read its source definition (`EXTRACT`), check edge cases and failure modes (`DOUBT`), align with project specs (`RECONCILE`), and only then write code (`STOP`).
-3. **Protected Files & Live Hook Atomicity (`docs/PROTECTED.txt`):**
+3. **Protected Files & Live Hook Edits (`docs/PROTECTED.txt`):**
    - Never edit protected files without an approved entry in `docs/DECISIONS.md`.
-   - Apply edits to live hook modules atomically in a single `write_file(Overwrite: true)` call after reading the whole file.
+   - A live hook module must load after every edit: add a new definition or import first, and its call in a second edit.
    - Never suppress or skip tests (`.skip`, `.only`, `pytest.skip`, `@ts-ignore`, early `exit(0)` in tests).
 4. **Mandatory Verification Before Reporting:**
    - Run project tests, `node scripts/rules-check.mjs`, and `node scripts/floor-guard.mjs`, confirming exit code `0`.

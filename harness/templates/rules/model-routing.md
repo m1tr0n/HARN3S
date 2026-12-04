@@ -24,3 +24,4 @@ Routing across quota pools happens programmatically via `critic:gate`, `invoke_s
 ## EGM Zero-Bias Goldfish Handoff & Auto-Wake Loop
 1. Pass `argon-critic` only the formal spec, changed files, and `git diff`—never builder rationalizations.
 2. If `argon-critic` returns `VERDICT: REJECTED`, never rewrite worker code in the main turn: wake the worker via `send_message(Recipient="<workerConversationId>", Message="<defect list>")`.
+3. **No polling:** after `invoke_subagent`, end the turn and wait for the automatic Reactive Wakeup.

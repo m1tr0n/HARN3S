@@ -17,3 +17,4 @@ build/
 *.log
 .agents/teamwork/
 .harness-backup/
+evals/results/

@@ -1005,7 +1005,13 @@ export const PROJECT_SCRIPTS = [
   "rules-check.mjs",
   "adopt.mjs",
   "rlm-slice.mjs",
+  // Opus 5.5 plan: the Stop hook runs verify.mjs; AGENTS.md points at the decisions index.
+  "verify.mjs",
+  "decisions-index.mjs",
 ];
+
+/** Claude Code agents the harness ships (plan C8); protected in the adopted project too. */
+export const CLAUDE_AGENT_FILES = [".claude/agents/explorer.md", ".claude/agents/reviewer.md"];
 
 const MODEL_ROUTING_FILES = [
   ".agents/rules/model-routing.md",
@@ -1078,6 +1084,7 @@ export function applyHarnessToProject({
     ...listMjs("harness/global"),
     ...PROJECT_SCRIPTS.map((s) => `scripts/${s}`).filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...listMjs(".claude/hooks"),
+    ...CLAUDE_AGENT_FILES.filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...MODEL_ROUTING_FILES.filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...(existsSync(path.join(srcRoot, ".githooks", "pre-commit")) ? [".githooks/pre-commit"] : []),
     ...(existsSync(path.join(srcRoot, ".cursor", "rules", "harness.mdc")) ? [".cursor/rules/harness.mdc"] : []),

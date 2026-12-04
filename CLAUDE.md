@@ -21,11 +21,12 @@ need. Finish the whole task; if part of it cannot be done, do the rest and say w
 and why.
 
 ## Sub-agents
-Each sub-agent re-reads context and you re-read its report, so delegation multiplies cost. Use a
-sub-agent for a wide read-only search across many files, or for sizeable work that is genuinely
-independent of what you are doing. Don't delegate work you can finish in a few tool calls, and
-never delegate checking your own work: `npm run verify` does that. Brief a sub-agent fully once
-and don't redo its work.
+Each sub-agent re-reads context and you re-read its report, so delegation multiplies cost. Use the
+`explorer` agent for a wide read-only search across many files, and a sub-agent for sizeable work
+that is genuinely independent of what you are doing. Don't delegate work you can finish in a few
+tool calls, and never delegate checking your own work: `npm run verify` does that. Brief a
+sub-agent fully once and don't redo its work. A hook limits sub-agents per session
+(`HARNESS_MAX_SUBAGENTS`, default 4).
 
-When `npm run verify` prints `review: ESCALATE`, run one reviewer sub-agent on the finished diff,
-giving it the task statement, the changed file list and the diff only — not your reasoning.
+When `npm run verify` prints `review: ESCALATE`, run the `reviewer` agent once on the finished
+diff, giving it the task statement, the changed file list and the diff only — not your reasoning.

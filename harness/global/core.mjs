@@ -80,6 +80,8 @@ export const REFUSAL_RULES = Object.freeze({
   SECRET_ENV_READ: "SECRET_ENV_READ",
   // Plan C9 (docs/PLAN-OPUS-5-5.md).
   WRITE_BREAKS_HOOK: "WRITE_BREAKS_HOOK",
+  // Plan C8: sub-agents per session past HARNESS_MAX_SUBAGENTS (default 4).
+  SUBAGENT_LIMIT: "SUBAGENT_LIMIT",
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -155,7 +157,7 @@ export const BUILTIN_PROTECTED = Object.freeze([
   "AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/PROTECTED.txt", "docs/MODEL-RULES.md",
   ".claude/settings.json", ".claude/settings.local.json", "zcode.json", ".agents/hooks.json",
   ".cursor/hooks.json", ".codex/hooks.json",
-  ...["guard-bash", "guard-docs", "guard-read", "agy-adapter", "host-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
+  ...["guard-bash", "guard-docs", "guard-read", "guard-agent", "agy-adapter", "host-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
   ...["core", "shell-parser", "audit", "claude-global", "agy-global", "critic-gate", "version"].map((m) => `harness/global/${m}.mjs`),
   "harness/global/VERSION",
   ...["rules-check", "project-rules", "floor-guard", "sandbox-run", "adopt", "harness-sync", "install-global-harness"].map((s) => `scripts/${s}.mjs`),

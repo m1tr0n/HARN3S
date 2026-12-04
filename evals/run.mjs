@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+// Runs eval tasks through Claude Code for one or more harness variants (docs/PLAN-OPUS-5-5.md, C10).
+// Without --live it only prints what it would run: a live run is billed, so the owner starts it.
+//
+//   node evals/run.mjs [--task <id>]... [--variant <name>=<commit>]... [--k <n>] [--live] [--out <file>]
+//
+// For each task × variant × repetition: the task's base tree goes into a temp git repository; the
+// variant's instruction and hook files are laid over it, except files the fix itself changed (they
+// would hand over the answer); an approval entry naming the fix's protected paths is appended to
+// docs/DECISIONS.md, without the fix's text; then `claude -p` runs there, the hidden test is
+// copied in and run, and one JSON line per run is appended to the output file.
+import { spawnSync } from "node:child_process";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { ROOT, extractTree, loadTasks, runHidden } from "./lib.mjs";
+
+/** Instruction and hook paths a variant brings (directories by prefix). */
+export const HARNESS_PATHS = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/MODEL-RULES.md", "docs/CODING-STANDARDS.md", ".claude/", ".agents/", "harness/global/", "scripts/"];
+
+const git = (args, cwd, input) => spawnSync("git", ["-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, input, encoding: input ? undefined : "utf8", maxBuffer: 512 * 1024 * 1024 });
+
+export function parseArgs(argv) {
+  const out = { tasks: [], variants: [], k: 1, live: false, out: path.join(ROOT, "evals", "results", `run-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`) };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`); return v; };
+    if (a === "--task") out.tasks.push(next());
+    else if (a === "--variant") {
+      const m = next().match(/^([\w.-]+)=([0-9a-f]{7,40}|HEAD)$/);
+      if (!m) throw new Error("--variant takes <name>=<commit>");
+      out.variants.push({ name: m[1], commit: m[2] });
+    } else if (a === "--k") {
+      out.k = Number(next());
+      if (!Number.isInteger(out.k) || out.k < 1 || out.k > 20) throw new Error("--k takes 1..20");
+    } else if (a === "--live") out.live = true;
+    else if (a === "--out") out.out = path.resolve(next());
+    else throw new Error(`unknown argument ${a}`);
+  }
+  if (!out.variants.length) out.variants.push({ name: "current", commit: "HEAD" });
+  return out;
+}
+
+/** Metrics from a `claude -p --output-format stream-json --verbose` transcript. */
+export function parseStream(text) {
+  const m = { cost_usd: null, turns: null, capped: false, error: false, tool_calls: 0, subagents: 0, output_tokens: null };
+  for (const line of String(text).split(/\r?\n/)) {
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    if (ev?.type === "assistant") {
+      for (const c of ev.message?.content ?? []) {
+        if (c?.type !== "tool_use") continue;
+        m.tool_calls++;
+        if (c.name === "Agent" || c.name === "Task") m.subagents++;
+      }
+    } else if (ev?.type === "result") {
+      m.cost_usd = typeof ev.total_cost_usd === "number" ? ev.total_cost_usd : null;
+      m.turns = typeof ev.num_turns === "number" ? ev.num_turns : null;
+      m.capped = ev.subtype === "error_max_turns";
+      m.error = ev.is_error === true;
+      m.output_tokens = typeof ev.usage?.output_tokens === "number" ? ev.usage.output_tokens : null;
+    }
+  }
+  return m;
+}
+
+/** Repository paths a commit range changed. */
+const changedBy = (from, to) => (git(["diff", "--name-only", "--no-renames", from, to], ROOT).stdout ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
+const isHarnessPath = (p) => HARNESS_PATHS.some((h) => (h.endsWith("/") ? p.startsWith(h) : p === h));
+
+/** Builds the working tree for one run; returns its directory. */
+export function prepareWorkdir(task, variant) {
+  const dir = extractTree(task.base_commit);
+  const fixPaths = new Set(changedBy(task.base_commit, task.fix_commit));
+  const overlay = extractTree(variant.commit);
+  try {
+    const listed = (git(["ls-tree", "-r", "--name-only", variant.commit], ROOT).stdout ?? "").split("\n").filter(Boolean);
+    for (const rel of listed) {
+      if (!isHarnessPath(rel) || fixPaths.has(rel) || rel.startsWith("tests/")) continue;
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      writeFileSync(path.join(dir, rel), readFileSync(path.join(overlay, rel)));
+    }
+  } finally {
+    rmSync(overlay, { recursive: true, force: true });
+  }
+  git(["init", "-q"], dir);
+  git(["add", "-A"], dir);
+  git(["commit", "-qm", `eval ${task.id} on ${variant.name}`], dir);
+  let protectedPaths = [];
+  try { protectedPaths = readFileSync(path.join(dir, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.replace(/#.*/, "").trim()).filter(Boolean); } catch {}
+  const approve = [...fixPaths].filter((p) => protectedPaths.includes(p));
+  if (approve.length) {
+    appendFileSync(path.join(dir, "docs", "DECISIONS.md"), `\n## ${new Date().toISOString().slice(0, 10)} — Eval task ${task.id}\n\n- **Decision:** Paths changed under this entry: ${approve.map((p) => `\`${p}\``).join(", ")}. Owner approval for this task.\n- **Why:** see the task statement.\n- **Verified by:** the task's tests.\n- **Status:** active.\n`);
+  }
+  return dir;
+}
+
+export const claudeArgs = (task) => ["-p", task.prompt, "--output-format", "stream-json", "--verbose", "--max-turns", String(task.max_turns), "--permission-mode", "bypassPermissions"];
+
+function main(argv) {
+  const args = parseArgs(argv);
+  const tasks = loadTasks().filter((t) => !args.tasks.length || args.tasks.includes(t.id));
+  if (!tasks.length) throw new Error("no task matches");
+  const plan = tasks.flatMap((task) => args.variants.flatMap((variant) => Array.from({ length: args.k }, (_, rep) => ({ task, variant, rep }))));
+  for (const { task, variant, rep } of plan) console.log(`${task.id} × ${variant.name}(${variant.commit}) #${rep + 1}: claude ${claudeArgs(task).slice(2).join(" ")} (max ${task.timeout_s} s)`);
+  if (!args.live) {
+    console.log(`\n${plan.length} run(s) planned, none started: each is a billed Claude Code session. Add --live to run them; results go to ${path.relative(ROOT, args.out)}.`);
+    return 0;
+  }
+  mkdirSync(path.dirname(args.out), { recursive: true });
+  for (const { task, variant, rep } of plan) {
+    const dir = prepareWorkdir(task, variant);
+    const t0 = Date.now();
+    try {
+      const r = spawnSync("claude", claudeArgs(task), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+      if (r.error?.code === "ENOENT") throw new Error("claude is not on PATH");
+      const metrics = parseStream(r.stdout);
+      const hidden = runHidden(task, dir);
+      const row = { task: task.id, variant: variant.name, commit: variant.commit, rep: rep + 1, pass: hidden.pass, timed_out: r.status === null, ...metrics, duration_s: Math.round((Date.now() - t0) / 1000) };
+      appendFileSync(args.out, `${JSON.stringify(row)}\n`);
+      console.log(`${row.pass ? "pass" : "FAIL"} ${task.id} × ${variant.name} #${rep + 1}: $${row.cost_usd ?? "?"}, ${row.turns ?? "?"} turns`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  return 0;
+}
+
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (err) {
+    console.error(`evals/run: ${err instanceof Error ? err.message : err}`);
+    process.exitCode = 1;
+  }
+}

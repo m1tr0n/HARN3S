@@ -23,7 +23,8 @@ node ~/.agent-harness/repo/scripts/adopt.mjs --target . --bootstrap-global
 What `adopt.mjs` does deterministically (zero external dependencies):
 - Auto-detects the project stack (`python`, `node`, `go`, `rust`, `flutter`, `generic`) and locates existing plans/specs (`PLAN.md`, `SPEC.md`, `README.md`, `docs/*.md`).
 - Initializes `.git` (`main`) and `.githooks` if absent.
-- Installs `harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/*.mjs`, universal `.agents/skills/*`, and `.agents/rules/model-routing.md`.
+- Installs `harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/*.mjs` (including `verify.mjs`, which the Stop hook runs, and `decisions-index.mjs`), the Claude Code agents `.claude/agents/explorer.md` and `reviewer.md`, universal `.agents/skills/*`, and `.agents/rules/model-routing.md` (Gemini/Antigravity routing, named by `GEMINI.md`; Claude Code does not load it).
+- Builds `docs/DECISIONS-INDEX.md` from the project's `docs/DECISIONS.md`. The generated CI keeps the project's own test command: `verify.mjs` runs only a `package.json` test script.
 - Scaffolds missing governance docs and subagents from `harness/templates/` with today's date (`YYYY-MM-DD`) **without overwriting existing domain docs**; safely merges missing harness scripts into an existing `package.json` without touching existing dependencies or scripts.
 - Links skills, runs the `agy-adapter.mjs` refusal smoke test, runs `rules-check.mjs`, and prints the JSON **Agent Tailoring Manifest**.
 
@@ -39,7 +40,7 @@ What `adopt.mjs` does deterministically (zero external dependencies):
 
 Read the discovered plan/spec files listed in `discoveredSpecs` (`PLAN.md`, `SPEC.md`, `README.md`, etc. — use `node scripts/rlm-slice.mjs <file> --toc` if oversized) and tailor these **five** files to the project's concrete domain:
 
-1. **`AGENTS.md`** — Update Project Stack, Verification Commands (`pytest`, `npm test`, `go test ./...`, etc.), and domain invariants.
+1. **`AGENTS.md`** — Update the project stack, the test command (`pytest`, `npm test`, `go test ./...`, etc.) and the project map; keep it a map, not a rulebook — rules the hooks enforce stay in the hooks.
 2. **`docs/GLOSSARY.md`** — Populate canonical project terms, prohibited aliases/ambiguities, and owning modules.
 3. **`docs/CONSTRAINTS.md`** — Set project-specific quality, security, and performance thresholds.
 4. **`scripts/project-rules.mjs`** — Add mechanical domain checks inside `createProjectChecks(ctx)` (zero external dependencies).

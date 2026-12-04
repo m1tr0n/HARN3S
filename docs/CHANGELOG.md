@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Opus 5.5 plan, phase 2
+### Added
+- C8: Claude Code agents `.claude/agents/explorer.md` (read-only search, small model) and `.claude/agents/reviewer.md` (independent review ending with a verdict line); `.claude/hooks/guard-agent.mjs` refuses a sub-agent past `HARNESS_MAX_SUBAGENTS` (default 4) per session, counting under the state file lock and failing closed.
+- C10: free evals in `evals/` — three tasks replayed from this repository's own fixes, each with a hidden test that fails on the base commit and passes on the fix; `npm run evals:dry` checks that offline, `npm run evals:run` only plans unless given `--live` (billed), `npm run evals:report` summarizes pass rate and medians.
+### Changed
+- C14: `harness/templates/` follow phase 1 (host-neutral `AGENTS.md`, Claude-only `CLAUDE.md`, routing in `.agents/rules/model-routing.md`, definition-first hook edits); `adopt.mjs` and `harness-sync.mjs` install `verify.mjs`, `decisions-index.mjs` and the Claude agents and build `docs/DECISIONS-INDEX.md`.
+
 ## [Unreleased] - Opus 5.5 plan, phase 1B
 ### Changed
 - `AGENTS.md` is a host-neutral map: commands, where things live, the rules the hooks enforce, working with the owner. The Gemini/Antigravity quota routing moved to `.agents/rules/model-routing.md`, which `GEMINI.md` names; Claude Code no longer loads it.

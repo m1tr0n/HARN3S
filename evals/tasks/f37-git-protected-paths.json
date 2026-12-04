@@ -1,0 +1,9 @@
+{
+  "id": "f37-git-protected-paths",
+  "base_commit": "53a8f9923b5b678d53a8bb9be47ff4d5fe4cd943",
+  "fix_commit": "5efcbf31aa26519499730a9d54f45085e62d44b8",
+  "prompt": "The shell guard (.claude/hooks/guard-bash.mjs, rules in harness/global/core.mjs) refuses `git restore` and `git checkout --` of a file listed in docs/PROTECTED.txt, but it allows `git stash push -- <file>`, `git rm`, `git mv` and `git checkout-index -f` on the same file, and any pathspec that covers protected files, such as a directory above them (`git rm -r .claude/hooks`). Deleting or moving the hook files switches every guard off. Make the guard refuse these forms for protected paths while ordinary use on other paths stays allowed. A DECISIONS entry approving changes to the guard and core files is already written.",
+  "hidden_test": "evals/hidden/f37-git-protected-paths.test.mjs",
+  "max_turns": 60,
+  "timeout_s": 1800
+}

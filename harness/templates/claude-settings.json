@@ -80,6 +80,17 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/guard-agent.mjs\" || exit 2",
+            "onFailure": "block",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "PostToolUse": [
