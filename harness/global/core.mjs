@@ -1399,6 +1399,25 @@ export function projectCodeRunOf(bin, args = []) {
   return null;
 }
 
+// Fix 18 (F29 follow-up): installs that strict exec sandboxes and that need the package registry.
+const REGISTRY_INSTALL_SUBS = {
+  npm: ["install", "i", "ci", "add", "update", "up", "upgrade"], pnpm: ["install", "i", "add", "update", "up", "upgrade"],
+  yarn: ["install", "add", "upgrade", "up"], bun: ["install", "i", "add", "update"],
+  pip: ["install", "download", "wheel"], pip3: ["install", "download", "wheel"], uv: ["sync", "add", "pip"],
+  poetry: ["install", "add", "update"], pipenv: ["install", "sync"], cargo: ["install"], go: ["get"],
+};
+
+/** Fix 18: a package install that may reach the registries under `HARNESS_STRICT_EXEC=1` (`sandbox-run --net-registry`). */
+export function isRegistryInstall(bin, args = []) {
+  const sub = args.find((a) => !a.startsWith("-"));
+  if (PM_BINS.has(bin) && bin !== "npm" && !sub) return true;
+  if (/^python[\d.]*$/.test(bin)) {
+    const m = args.indexOf("-m");
+    return m >= 0 && args[m + 1] === "pip" && REGISTRY_INSTALL_SUBS.pip.includes(args[m + 2] ?? "");
+  }
+  return Boolean(sub && REGISTRY_INSTALL_SUBS[bin]?.includes(sub));
+}
+
 function isSandboxInvocation(bin, args, root = null, cwd = undefined) {
   if (bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox") return true;
   const idx = hasPreloadFlag(bin, args) ? -1 : findSandboxScriptIndex(bin, args);
@@ -1431,9 +1450,9 @@ export function sandboxRequirementFor(command, options = {}) {
   // The hook process's environment is the host's: the agent's shell cannot switch this off.
   const strictExec = options.strictExec ?? process.env.HARNESS_STRICT_EXEC === "1";
   const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
-  const wrap = (reason, argOffset = 1) => ({
+  const wrap = (reason, argOffset = 1, net = "--no-net-if-supported") => ({
     reason,
-    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} --no-net-if-supported -- ${trimmed}` : `node ${sandboxScript} --no-net-if-supported -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} ${net} -- ${trimmed}` : `node ${sandboxScript} ${net} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
   });
   const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
   // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.
@@ -1459,6 +1478,10 @@ export function sandboxRequirementFor(command, options = {}) {
       if (isSandboxInvocation(bin, args, root, cwd)) return { stopSubtree: true };
       if (strictExec) {
         const run = projectCodeRunOf(bin, args);
+        // Fix 18: a lone install reaches the package registries only; anything else keeps the network off.
+        if (run && !hasShellOps && argOffset === 1 && isRegistryInstall(bin, args)) {
+          return { result: wrap(`${run} runs project code; HARNESS_STRICT_EXEC=1 requires OS sandbox confinement (network limited to package registries)`, argOffset, "--net-registry") };
+        }
         if (run) return { result: wrap(`${run} runs project code; HARNESS_STRICT_EXEC=1 requires OS sandbox confinement (network off where supported)`, argOffset) };
       }
       if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };

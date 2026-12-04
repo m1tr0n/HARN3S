@@ -5,13 +5,14 @@
 //     env scrubbing, per-run isolated TMPDIR, secret vaulting, and chmod 0o444 + SHA-256 protected lock).
 //
 // Usage:
-//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
-import { spawnSync } from "node:child_process";
+//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import net from "node:net";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
@@ -84,6 +85,144 @@ export function recoverOrphanedVaults(root = process.cwd()) {
 
 const SYSTEM_RO_PATHS = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/snap", "/proc", "/sys", "/dev"];
 
+// Fix 18 (F29 follow-up): `--net-registry` lets a sandboxed install reach these hosts and nothing else.
+export const REGISTRY_HOSTS = Object.freeze([
+  "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
+  "index.crates.io", "static.crates.io", "crates.io", "proxy.golang.org", "sum.golang.org", "pub.dev",
+]);
+
+/** Fix 18: the registry proxy's verdict on one request head (`CONNECT host:443 HTTP/1.1` and headers). */
+export function judgeRegistryConnect(head, hosts = REGISTRY_HOSTS) {
+  const first = String(head ?? "").split(/\r?\n/, 1)[0];
+  const m = /^CONNECT ([A-Za-z0-9.-]+):(\d{1,5}) HTTP\/1\.[01]$/.exec(first);
+  if (!m) return { allow: false, target: first.slice(0, 80), reason: "only HTTPS CONNECT to a registry host is proxied" };
+  const host = m[1].toLowerCase().replace(/\.$/, "");
+  const port = Number(m[2]);
+  const target = `${host}:${port}`;
+  if (port !== 443) return { allow: false, target, reason: "only port 443" };
+  if (!hosts.includes(host)) return { allow: false, target, reason: "not a package-registry host" };
+  return { allow: true, host, port, target };
+}
+
+/** Opens the upstream tunnel: directly, or through the HTTP proxy in `upstreamProxy` (`http://[user:pass@]host:port`). */
+function openUpstream(host, port, upstreamProxy, onReady, onFail) {
+  let up;
+  if (!upstreamProxy) {
+    up = net.connect(port, host, () => onReady(up, Buffer.alloc(0)));
+    up.on("error", onFail);
+    return up;
+  }
+  let u;
+  try { u = new URL(upstreamProxy); } catch { onFail(new Error("bad upstream proxy")); return null; }
+  const auth = u.username ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString("base64")}\r\n` : "";
+  up = net.connect(Number(u.port) || 80, u.hostname, () => up.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}\r\n`));
+  let buf = Buffer.alloc(0);
+  const onData = (d) => {
+    buf = Buffer.concat([buf, d]);
+    const end = buf.indexOf("\r\n\r\n");
+    if (end < 0) { if (buf.length > 16384) onFail(new Error("upstream proxy header too large")); return; }
+    up.off("data", onData);
+    if (!/^HTTP\/1\.[01] 2\d\d/.test(buf.subarray(0, end).toString("latin1"))) { onFail(new Error("upstream proxy refused")); return; }
+    onReady(up, buf.subarray(end + 4));
+  };
+  up.on("data", onData);
+  up.on("error", onFail);
+  return up;
+}
+
+/**
+ * Fix 18: the registry proxy (`sandbox-run --serve-registry-proxy <socket path | tcp> <ready file>`). Runs outside
+ * the sandbox; writes `{"port": n}` (TCP) or `{}` (socket) to the ready file once it listens.
+ */
+export function serveRegistryProxy(target, readyFile, { hosts = REGISTRY_HOSTS, upstreamProxy = process.env.HTTPS_PROXY || process.env.https_proxy || "" } = {}) {
+  const server = net.createServer((c) => {
+    let buf = Buffer.alloc(0);
+    let tunnelled = false;
+    c.on("error", () => {});
+    const onData = (d) => {
+      buf = Buffer.concat([buf, d]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) {
+        if (buf.length > 8192) c.end("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      c.off("data", onData);
+      c.pause();
+      const verdict = judgeRegistryConnect(buf.subarray(0, end).toString("latin1"), hosts);
+      const rest = buf.subarray(end + 4);
+      if (!verdict.allow) {
+        process.stderr.write(`sandbox-run: registry proxy refused '${verdict.target}' (${verdict.reason})\n`);
+        c.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      const up = openUpstream(verdict.host, verdict.port, upstreamProxy, (sock, early) => {
+        tunnelled = true;
+        c.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (early.length) c.write(early);
+        if (rest.length) sock.write(rest);
+        sock.pipe(c);
+        c.pipe(sock);
+        c.resume();
+        c.on("close", () => sock.destroy());
+        sock.on("close", () => c.destroy());
+      }, () => {
+        if (tunnelled) c.destroy();
+        else if (!c.destroyed) c.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+      });
+      up?.setTimeout(60_000, () => up.destroy(new Error("upstream timeout")));
+    };
+    c.on("data", onData);
+  });
+  const isTcp = target === "tcp";
+  server.listen(isTcp ? { host: "127.0.0.1", port: 0 } : target, () => {
+    const addr = server.address();
+    writeFileSync(readyFile, JSON.stringify(isTcp ? { port: addr.port } : {}), { mode: 0o600 });
+  });
+  return server;
+}
+
+// Fix 18: CA bundles the package managers are told to trust (a TLS-inspecting corporate proxy). Public
+// certificates only: a file is opened to the sandbox when it holds certificates and no private key.
+const CA_ENV_KEYS = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "PIP_CERT", "CURL_CA_BUNDLE", "CARGO_HTTP_CAINFO", "GIT_SSL_CAINFO"];
+export function caBundlesFromEnv(env = process.env) {
+  const out = new Set();
+  for (const key of CA_ENV_KEYS) {
+    const value = env?.[key];
+    if (!value) continue;
+    try {
+      const real = realpathSync(String(value));
+      const st = lstatSync(real);
+      if (!st.isFile() || st.size > 5 * 1024 * 1024) continue;
+      const text = readFileSync(real, "utf8");
+      if (text.includes("-----BEGIN CERTIFICATE-----") && !/PRIVATE KEY/.test(text)) out.add(real);
+    } catch {}
+  }
+  return [...out];
+}
+
+/** Fix 18: starts the registry proxy as a child process and waits (synchronously) until it listens. */
+function startRegistryProxy(sandboxTmp, useSocket) {
+  const sockPath = path.join(sandboxTmp, "registry.sock");
+  const readyFile = path.join(sandboxTmp, "registry.ready");
+  const self = fileURLToPath(import.meta.url);
+  const child = spawn(process.execPath, [self, "--serve-registry-proxy", useSocket ? sockPath : "tcp", readyFile], {
+    stdio: ["ignore", "ignore", "inherit"],
+    env: process.env,
+  });
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (let waited = 0; waited < 5000; waited += 20) {
+    if (existsSync(readyFile)) {
+      try {
+        const info = JSON.parse(readFileSync(readyFile, "utf8") || "{}");
+        return { child, sockPath: useSocket ? sockPath : null, port: info.port ?? null };
+      } catch {}
+    }
+    Atomics.wait(sleeper, 0, 0, 20);
+  }
+  try { child.kill(); } catch {}
+  return null;
+}
+
 const LANDLOCK_LAUNCHER_PY = `
 import ctypes, json, os, sys
 
@@ -130,9 +269,76 @@ if want_no_net and abi < 4:
     sys.exit(126)
 
 no_net = want_no_net
-handled_net = 3 if no_net else 0
 
-if no_net:
+# Fix 18: registry-only network. This process is uid 0 of its own user and network namespace
+# (unshare -Unpf -r): bring loopback up, then a forked bridge passes one loopback port to the
+# registry proxy's Unix socket outside. Nothing else in this namespace has a route anywhere.
+def start_registry_bridge(sock_path):
+    import fcntl, socket, struct, threading
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    fcntl.ioctl(s, 0x8914, struct.pack("16sh14s", b"lo", 0x1 | 0x8 | 0x40, b"\\x00" * 14))  # SIOCSIFFLAGS: UP|LOOPBACK|RUNNING
+    s.close()
+    lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(64)
+    port = lst.getsockname()[1]
+    if os.fork() == 0:
+        def pump(a, b):
+            try:
+                while True:
+                    data = a.recv(65536)
+                    if not data:
+                        break
+                    b.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    b.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        def serve(c):
+            u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                u.connect(sock_path)
+            except OSError:
+                c.close()
+                return
+            threading.Thread(target=pump, args=(u, c), daemon=True).start()
+            pump(c, u)
+        while True:
+            try:
+                c, _ = lst.accept()
+            except OSError:
+                os._exit(0)
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+    lst.close()
+    proxy = f"http://127.0.0.1:{port}"
+    # Every proxy setting points at the bridge and no host is exempt (tool-specific ones such as
+    # npm_config_https_proxy and an npmrc noproxy list included): this namespace has no other route.
+    import re
+    for k in list(os.environ):
+        if re.search(r"(?i)(?:^|_)no_?proxy$", k):
+            os.environ[k] = ""
+        elif re.search(r"(?i)(?:^|_)(?:https?_|all_)?proxy$", k) and "://" in os.environ[k]:
+            os.environ[k] = proxy
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "npm_config_https_proxy", "npm_config_proxy"):
+        os.environ[k] = proxy
+    os.environ["npm_config_noproxy"] = ""
+    return port
+
+bridge_port = None
+if policy.get("registrySocket"):
+    try:
+        bridge_port = start_registry_bridge(policy["registrySocket"])
+    except OSError as e:
+        sys.stderr.write(f"sandbox-run: registry bridge failed: {e}\\n")
+        sys.exit(126)
+
+use_net_rules = no_net or (bridge_port is not None and abi >= 4)
+handled_net = 3 if use_net_rules else 0
+
+if use_net_rules:
     class RulesetAttr(ctypes.Structure):
         _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64)]
     attr = RulesetAttr(handled_fs, handled_net)
@@ -191,6 +397,17 @@ for p in policy.get("roPaths", []):
 for p in policy.get("rwPaths", []):
     add_rule(p, DIR_RW, FILE_RW, follow_links=False)
 
+if bridge_port is not None and abi >= 4:
+    class NetPortAttr(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+    npa = NetPortAttr(2, bridge_port)  # LANDLOCK_ACCESS_NET_CONNECT_TCP to the bridge only
+    if libc.syscall(SYS_ADD_RULE, ruleset_fd, 2, ctypes.byref(npa), 0) != 0:  # LANDLOCK_RULE_NET_PORT
+        err = ctypes.get_errno()
+        os.close(ruleset_fd)
+        sys.stderr.write(f"sandbox-run: landlock net rule failed errno={err}\\n")
+        sys.exit(126)
+
 # PR_SET_NO_NEW_PRIVS = 38
 if libc.prctl(38, 1, 0, 0, 0) != 0:
     os.close(ruleset_fd)
@@ -209,7 +426,7 @@ cmd = policy["cmd"]
 os.execvp(cmd[0], cmd)
 `;
 
-const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|root|ro|rw)(?:=|$)/;
+const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|root|ro|rw)(?:=|$)/;
 
 /** Default per-stream output cap (alphaXiv:2611.harness-cg App. A.1: 20,000-char context offloading). */
 export const DEFAULT_MAX_OUTPUT_CHARS = 20_000;
@@ -399,7 +616,10 @@ export function buildSeatbeltProfile(policy = {}) {
     "(allow mach-lookup)",
     "(allow ipc-posix-shm)",
     "(allow file-read-metadata)",
-    policy.noNet ? "(deny network*)" : "(allow network*)",
+    // Fix 18: registry-only network = the local registry proxy's port and nothing else.
+    policy.registryPort
+      ? `(deny network*)\n(allow network-outbound (remote ip "localhost:${Number(policy.registryPort)}"))`
+      : policy.noNet ? "(deny network*)" : "(allow network*)",
   ];
   for (const p of systemRo) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
   for (const p of policy.dirListOnlyPaths || []) lines.push(`(allow file-read* (literal ${sbplStr(p)}))`);
@@ -1434,6 +1654,13 @@ export function runInSandbox(cmdArgs, options = {}) {
       };
     }
   }
+  // Fix 18: registry-only network where the platform can hold it; elsewhere the network is off.
+  const netRegistryMode = options.netRegistry ? registryModeFor(caps) : null;
+  if (netRegistryMode === "off") {
+    options = { ...options, noNetIfSupported: true };
+    fallbackWarning += `sandbox-run: --net-registry needs Linux user+network namespaces or macOS Seatbelt (${caps.mechanism}); the network is off\n`;
+    if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
+  }
   const wantUnshareNet = Boolean(options.unshareNet) || ((ephemeral || ro) && Boolean(options.noNet || options.noNetIfSupported));
   const useUnshareNet = Boolean(caps.unshareNet && wantUnshareNet);
   const effectiveNoNet =
@@ -1461,7 +1688,29 @@ export function runInSandbox(cmdArgs, options = {}) {
   mkdirSync(workTmp, { mode: 0o755 });
   chmodSync(workTmp, 0o755);
   const env = scrubSandboxEnv(options.env ?? process.env, workTmp);
+  let registry = null;
   try {
+    if (netRegistryMode === "linux-netns" || netRegistryMode === "darwin-seatbelt") {
+      registry = startRegistryProxy(sandboxTmp, netRegistryMode === "linux-netns");
+      if (!registry) {
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: the registry proxy did not start\n`, sandboxed: false, sandboxMode: "blocked", netRegistry: netRegistryMode };
+      }
+      // Home directories are closed in the sandbox: package caches live in its private temp dir.
+      for (const [k, sub] of [["npm_config_cache", "npm"], ["YARN_CACHE_FOLDER", "yarn"], ["PIP_CACHE_DIR", "pip"], ["UV_CACHE_DIR", "uv"],
+        ["POETRY_CACHE_DIR", "poetry"], ["GOMODCACHE", "gomod"], ["GOCACHE", "gobuild"]]) {
+        env[k] = path.join(workTmp, "cache", sub);
+      }
+      if (registry.port) {
+        // Same rewrite as the Linux launcher: every proxy setting points at the proxy, no host is exempt.
+        const proxyUrl = `http://127.0.0.1:${registry.port}`;
+        for (const k of Object.keys(env)) {
+          if (/(?:^|_)no_?proxy$/i.test(k)) env[k] = "";
+          else if (/(?:^|_)(?:https?_|all_)?proxy$/i.test(k) && String(env[k]).includes("://")) env[k] = proxyUrl;
+        }
+        for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "npm_config_https_proxy", "npm_config_proxy"]) env[k] = proxyUrl;
+        env.npm_config_noproxy = "";
+      }
+    }
     const snap = ephemeral ? copyWorkspaceSnapshot(root, path.join(sandboxTmp, "ws")) : null;
     const effectiveRoot = snap ? snap.snapDir : root;
 
@@ -1530,6 +1779,9 @@ export function runInSandbox(cmdArgs, options = {}) {
         ephemeralSnapDir: snap?.snapDir ?? null,
         ephemeralRoPaths: snap?.roHostPaths ?? [],
       });
+      if (registry?.sockPath) policy.registrySocket = registry.sockPath;
+      if (registry?.port) policy.registryPort = registry.port;
+      if (registry) policy.roPaths = [...(policy.roPaths || []), ...caBundlesFromEnv(options.env ?? process.env)];
     } catch (err) {
       return {
         status: 126,
@@ -1562,6 +1814,7 @@ export function runInSandbox(cmdArgs, options = {}) {
         mechanism: "darwin-seatbelt",
         abi: 0,
         unshareNet: false,
+        netRegistry: netRegistryMode,
         ephemeral,
         ro,
       }, options, root);
@@ -1569,10 +1822,13 @@ export function runInSandbox(cmdArgs, options = {}) {
 
     const policyFile = path.join(sandboxTmp, ".policy.json");
     writeFileSync(policyFile, JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
-    const runnerBin = useUnshareNet ? "unshare" : "python3";
-    const runnerArgs = useUnshareNet
-      ? ["-Unpf", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
-      : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
+    const viaNetns = netRegistryMode === "linux-netns";
+    const runnerBin = useUnshareNet || viaNetns ? "unshare" : "python3";
+    const runnerArgs = viaNetns
+      ? ["-Unpf", "-r", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
+      : useUnshareNet
+        ? ["-Unpf", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
+        : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
     const res = spawnSync(runnerBin, runnerArgs, {
       cwd: policy.cwd,
       encoding: "utf8",
@@ -1580,7 +1836,9 @@ export function runInSandbox(cmdArgs, options = {}) {
       timeout: options.timeout ?? 60_000,
       env,
     });
-    const sandboxMode = useUnshareNet
+    const sandboxMode = viaNetns
+      ? "landlock+netns-registry"
+      : useUnshareNet
       ? "landlock+unshare"
       : nestedUnshareFallback
         ? `landlock-abi${caps.abi}-nested-fallback`
@@ -1595,19 +1853,40 @@ export function runInSandbox(cmdArgs, options = {}) {
       nestedUnshareFallback,
       abi: caps.abi,
       unshareNet: useUnshareNet,
+      netRegistry: netRegistryMode,
       ephemeral,
       ro,
     }, options, root);
   } finally {
+    if (registry) { try { registry.child.kill(); } catch {} }
     rmSync(sandboxTmp, { recursive: true, force: true });
   }
 }
 
-if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
+/** Fix 18: how `--net-registry` can be held on this machine: `linux-netns`, `darwin-seatbelt` or `off`. */
+export function registryModeFor(caps = sandboxCapabilities()) {
+  if (caps.mechanism === "darwin-seatbelt") return "darwin-seatbelt";
+  if (caps.mechanism === "linux-landlock" && caps.unshareNet) {
+    const probe = spawnSync("unshare", ["-Unpf", "-r", "true"], { encoding: "utf8", timeout: 3000 });
+    if (probe.status === 0) return "linux-netns";
+  }
+  return "off";
+}
+
+const IS_MAIN = import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href);
+if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
+  // Fix 18: the registry proxy child that `--net-registry` starts (outside the sandbox).
+  if (!process.argv[3] || !process.argv[4]) {
+    console.error("sandbox-run: --serve-registry-proxy <socket path | tcp> <ready file>");
+    process.exit(2);
+  }
+  serveRegistryProxy(process.argv[3], process.argv[4]);
+} else if (IS_MAIN) {
   const args = process.argv.slice(2);
   let root = process.cwd();
   let noNet = false;
   let noNetIfSupported = false;
+  let netRegistry = false;
   let unshareNet = false;
   let ephemeral = false;
   let ro = false;
@@ -1627,6 +1906,7 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
     if (a === "--no-net") { noNet = true; continue; }
     if (a === "--no-net-if-supported") { noNetIfSupported = true; continue; }
     if (a === "--unshare-net") { unshareNet = true; continue; }
+    if (a === "--net-registry") { netRegistry = true; continue; }
     if (a === "--ephemeral") { ephemeral = true; continue; }
     if (a === "--read-only") { ro = true; continue; }
     if (a === "--strict-kernel") { strictKernel = true; continue; }
@@ -1686,7 +1966,7 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
     process.exit(caps.supported ? 0 : 126);
   }
   if (cmd.length === 0) {
-    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
+    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
     process.exit(2);
   }
   const usePipe = !noTruncate && maxOutputChars !== null;
@@ -1694,6 +1974,7 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
     root,
     noNet,
     noNetIfSupported,
+    netRegistry,
     unshareNet,
     ephemeral,
     ro,

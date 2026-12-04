@@ -429,6 +429,48 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.deepEqual(rules(dropCase), ["TEST_REMOVED"], "one report per file");
   });
 
+  it("fix 18: strict-exec installs get --net-registry, and the sandbox reaches the registries only", async () => {
+    const { judgeRegistryConnect, registryModeFor, runInSandbox, sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    const j = (line) => judgeRegistryConnect(`${line}\r\nHost: x`).allow;
+    assert.equal(j("CONNECT registry.npmjs.org:443 HTTP/1.1"), true);
+    assert.equal(j("CONNECT PYPI.org.:443 HTTP/1.1"), true, "case and a trailing dot are normalised");
+    for (const l of ["CONNECT example.com:443 HTTP/1.1", "CONNECT registry.npmjs.org:80 HTTP/1.1", "CONNECT registry.npmjs.org.evil.example:443 HTTP/1.1",
+      "CONNECT 104.16.0.1:443 HTTP/1.1", "CONNECT [::1]:443 HTTP/1.1", "GET http://registry.npmjs.org/ HTTP/1.1", ""]) {
+      assert.equal(j(l), false, l);
+    }
+
+    const { sandboxRequirementFor } = await import("../harness/global/core.mjs");
+    const w = (c) => sandboxRequirementFor(c, { root: ROOT, strictExec: true })?.wrappedCommand ?? "";
+    for (const c of ["npm ci", "npm install left-pad", "pnpm i", "yarn", "pip install -r requirements.txt", "python3 -m pip install x", "uv sync", "poetry install", "cargo install ripgrep", "go get example.com/m"]) {
+      assert.match(w(c), /--net-registry -- /, c);
+    }
+    for (const c of ["npm test", "npm run build", "cargo build", "pytest", "npx foo", "npm ci && npm test"]) assert.match(w(c), /--no-net-if-supported -- /, c);
+    assert.equal(sandboxRequirementFor("npm ci", { root: ROOT, strictExec: false }), null, "strict exec off: unchanged");
+
+    // A sandboxed probe asks the proxy for an unlisted and a listed host and tries a direct connection.
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-netreg-"));
+    try {
+      writeFileSync(path.join(ws, "probe.mjs"), readFileSync(path.join(ROOT, "benchmarks", "audit-2026-12-03", "netreg-probe.mjs")));
+      const caps = sandboxCapabilities();
+      const mode = registryModeFor(caps);
+      const r = runInSandbox([process.execPath, "probe.mjs"], { root: ws, netRegistry: true, timeout: 90_000 });
+      if (mode === "off") {
+        assert.match(r.stderr, /--net-registry needs/, "the fallback is announced");
+        if (caps.mechanism === "linux-landlock" || caps.mechanism === "darwin-seatbelt") {
+          const out = JSON.parse(r.stdout.trim().split("\n").pop());
+          assert.notEqual(out.direct, "open", "fallback: network off");
+        }
+      } else {
+        assert.equal(r.status, 0, r.stderr);
+        assert.equal(r.netRegistry, mode);
+        const out = JSON.parse(r.stdout.trim().split("\n").pop());
+        assert.equal(out.denied, "403", `unlisted host refused (${mode})`);
+        assert.match(out.allowed, /^(?:200|502)$/, `listed host passed to the upstream (${mode}); 502 = no route from this machine`);
+        assert.notEqual(out.direct, "open", `no route around the proxy (${mode})`);
+      }
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
   it("F03: session start warns when the pre-commit hook is not active", () => {
     const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [], hooksPathWarning: "core.hooksPath is not .githooks" }).output;
     assert.match(out.systemMessage, /pre-commit/i);

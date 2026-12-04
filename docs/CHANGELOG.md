@@ -58,6 +58,12 @@
 ### Egress allowlist (fix 17, F26 follow-up)
 - `docs/EGRESS.md`: deny-all egress through an HTTPS proxy that allows named hosts only; a reference host list per stack; a Docker Compose + squid example with read-only harness mounts; four checks that the allowlist holds (listed host works, other host refused, no route around the proxy, external DNS does not resolve). Linked from `README.md` and `ADOPT.md`.
 
+### Registry-only network for strict-exec installs (fix 18, F29 follow-up)
+- `sandbox-run --net-registry`: a proxy outside the sandbox passes only `CONNECT <registry host>:443` (npm, Yarn, PyPI, crates.io, Go proxy, pub.dev), chained through the caller's `HTTPS_PROXY` when set. Linux: own user+network namespace, loopback bridge to the proxy's Unix socket, Landlock connect only to the bridge port. macOS: Seatbelt allows only the proxy's localhost port. Elsewhere the network stays off, with a warning.
+- Inside: all proxy variables point at the proxy and nothing is exempt (`npm_config_*`, npmrc `noproxy`), package caches live in the sandbox temp dir, certificate-only CA bundles named by the usual variables are readable.
+- Under `HARNESS_STRICT_EXEC=1`, a lone install (`npm ci`, `pip install`, `uv sync`, `poetry install`, `cargo install`, `go get`, …) is wrapped with `--net-registry`; tests, builds and compound commands keep the network off.
+- Known limit: installs still fail on the sandbox's file rules (`node_modules` read-only, no new root files, `*.pem` in `.venv`); recorded as an owner decision in `docs/BACKLOG.md`.
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

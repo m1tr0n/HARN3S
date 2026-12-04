@@ -14,7 +14,9 @@
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
 - [x] F26: document a reference egress allowlist for containers running untrusted models (fix 17, `docs/EGRESS.md`; the Compose/squid example is not run here — no Docker).
 - [x] F29: opt-in `HARNESS_STRICT_EXEC=1` sandboxes test runners, builds and installs (fix 14; probe 8/155 through, project `npm test` 39/39 in the sandbox).
-- [ ] F29 follow-up: let strict-exec installs reach the package registry only (per-host network in the sandbox).
+- [x] F29 follow-up: let strict-exec installs reach the package registry only (fix 18, `sandbox-run --net-registry`: Linux netns + bridge, macOS Seatbelt; verified here: unlisted host 403, registry 200, direct `EACCES`).
+- [ ] F29 follow-up (owner decision): the sandbox's file rules still stop installs — `node_modules` read-only, no new files at the project root (`package-lock.json`, atomic `package.json` rewrites), `*.pem` in `.venv` treated as secret (pip's `certifi/cacert.pem`). Options: pre-create and open `node_modules`/`.venv` for install commands only; certificate-only `.pem` as non-secret; root files stay closed (`conftest.py`, `.envrc`, `.githooks/` would run outside the sandbox).
+- [ ] F29 follow-up: a private registry host list set by the owner (hook environment or a protected file), not by the agent's shell.
 - [x] F33 follow-up: short-name checks on a real Windows runner (fix 15, `win-shortnames.mjs` in the Windows CI job; 32/32 in run 47311392136).
 - [ ] F33 follow-up: PowerShell-native sandbox wrapper (the PowerShell tool still refuses commands that need the sandbox, `SANDBOX_SHELL_UNSUPPORTED`).
 - [x] F19 follow-up: detect weakened assertions (fix 16: `ASSERTION_REMOVED`, `ASSERTION_TAUTOLOGY`).
