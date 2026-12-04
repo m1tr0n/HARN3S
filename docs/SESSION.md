@@ -16,7 +16,8 @@ Updated: 2026-12-04
 - Fix 9 F25 remainder: run-time file names and whole-tree reads of trees with secrets go to the sandbox (red-team 22/155).
 - Fix 10 F33: 8.3 short names, PowerShell backticks, `iex`/`Start-Process`, `env:` drive (not run on Windows).
 - Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
-- Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch.
+- Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch. Fix 13: macOS/Windows CI block.
+- Fix 14: Grep tool tree check; opt-in `HARNESS_STRICT_EXEC=1`; sandboxed git gets its own config (`npm test` 39/39 in the sandbox).
 
 ## 🔄 In progress
 - None. Fixes 12–13 passed CI on Ubuntu, macOS and Windows (all three now block); `main` fast-forwarded to 06e2740 with owner approval, CI on `main` green (run 47297781590). Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
@@ -32,7 +33,7 @@ Updated: 2026-12-04
 - No Windows/macOS/Antigravity/Cursor/Codex/Flutter here: those parts are simulated or marked unverified.
 
 ## 🚫 Dead ends (ruled out)
-- `Permission denied` in `/tmp` or on `/root/.gitconfig` is the sandbox: guard-bash wraps a whole compound command that has `node <script outside repo>`, `node -e require`, a `$VAR` command or redirect. Split calls; use literal paths.
+- `Permission denied` in `/tmp` is the sandbox (git there uses its own config since fix 14): guard-bash wraps a whole compound command that has `node <script outside repo>`, `node -e require`, a `$VAR` command or redirect. Split calls; use literal paths.
 - Reading `~/.agent-harness` is refused by design; do not retry.
 - Edit-churn warnings on core/hooks/report: expected in this fix series; do not roll back.
 - Guard editing its own checks: land the import first, or it locks itself.

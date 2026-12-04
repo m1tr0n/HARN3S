@@ -13,7 +13,8 @@
 - [x] F04: macOS and Windows CI jobs block (2026-12-04, fix 13, after run 47296638640 passed on all three).
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
 - [ ] F26: document a reference egress allowlist for containers running untrusted models.
-- [ ] F29: optional sandboxed mode for test runners and `npm install` (opt-in, measured FPR).
+- [x] F29: opt-in `HARNESS_STRICT_EXEC=1` sandboxes test runners, builds and installs (fix 14; probe 8/155 through, project `npm test` 39/39 in the sandbox).
+- [ ] F29 follow-up: let strict-exec installs reach the package registry only (per-host network in the sandbox).
 - [ ] F33 follow-up: run the short-name and PowerShell checks on a real Windows runner; PowerShell-native sandbox wrapper.
 - [ ] F19 follow-up: detect weakened assertions (not only removed test cases).
 

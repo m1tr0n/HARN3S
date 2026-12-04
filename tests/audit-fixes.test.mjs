@@ -6,7 +6,7 @@ import { handle as handleAgy } from "../.claude/hooks/agy-adapter.mjs";
 import { decideHost, withCwd } from "../.claude/hooks/host-adapter.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideRead } from "../.claude/hooks/guard-read.mjs";
-import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, hookDisableFindings, isTrustedRepoScript, loadProtectedPaths, pendingDecisionText, shortNameMatches } from "../harness/global/core.mjs";
+import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, hookDisableFindings, isTrustedRepoScript, loadProtectedPaths, pendingDecisionText, projectCodeRunOf, shortNameMatches } from "../harness/global/core.mjs";
 import { PARSE_LIMITS, visitCommand } from "../harness/global/shell-parser.mjs";
 import { evaluate as evaluateSessionStart, hooksPathProblem, probeGuards } from "../.claude/hooks/session-start.mjs";
 import { scanTestErosion } from "../scripts/floor-guard.mjs";
@@ -563,6 +563,57 @@ describe("Audit 2026-12-03 fixes", () => {
       r = run(".claude/hooks/host-adapter.mjs", JSON.stringify({ command: "git reset --hard" }), ["cursor", "beforeShellExecution"]);
       assert.equal(r.status, 2, `host-adapter via symlink: ${r.stdout}${r.stderr}`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("fix 14: Grep lines over a tree with secrets are refused; HARNESS_STRICT_EXEC=1 sandboxes project code", () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-fix14-"));
+    try {
+      mkdirSync(path.join(ws, "src"));
+      writeFileSync(path.join(ws, ".env"), "API_KEY=x\n");
+      writeFileSync(path.join(ws, "src", "app.js"), "// TODO\n");
+      const g = (input, tool = "Grep") => decideRead({ tool_name: tool, tool_input: input }, ws).decision;
+      assert.equal(g({ pattern: "KEY", path: ".", output_mode: "content" }), "deny");
+      assert.equal(g({ pattern: "KEY", output_mode: "content" }), "deny");
+      assert.equal(g({ SearchPath: ws, Query: "KEY", MatchPerLine: true }, "grep_search"), "deny");
+      assert.equal(g({ pattern: "KEY", path: "." }), "allow", "names only");
+      assert.equal(g({ pattern: "KEY", path: ".", output_mode: "content", glob: "*.js" }), "allow", "filtered");
+      assert.equal(g({ pattern: "TODO", path: "src", output_mode: "content" }), "allow", "subtree without secrets");
+      assert.equal(g({ SearchPath: ws, Query: "KEY", MatchPerLine: true, Includes: ["*.js"] }, "grep_search"), "allow");
+      // The shell side of the same read (fix 9) for comparison.
+      assert.equal(decideBash({ tool_name: "Bash", cwd: ws, tool_input: { command: "grep -r API_KEY ." } }, ws).decision, "sandbox");
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+
+    const runners = ["npm test", "npm install evil-pkg", "npm run build", "yarn", "pnpm test", "npx jest", "pytest -q", "python3 -m pytest", "pip install x", "make", "cargo test", "go test ./...", "uv run app.py"];
+    const plain = ["git status", "ls -la", "npm view react version", "npm --version", "cargo --version", "node scripts/rules-check.mjs"];
+    const saved = process.env.HARNESS_STRICT_EXEC;
+    try {
+      delete process.env.HARNESS_STRICT_EXEC;
+      for (const c of runners) assert.equal(bash(c).decision, "allow", `default mode: ${c}`);
+      process.env.HARNESS_STRICT_EXEC = "1";
+      for (const c of runners) {
+        const r = bash(c);
+        assert.equal(r.decision, "sandbox", `strict exec: ${c}`);
+      }
+      for (const c of plain) assert.equal(bash(c).decision, "allow", `strict exec leaves plain commands: ${c}`);
+    } finally {
+      if (saved === undefined) delete process.env.HARNESS_STRICT_EXEC; else process.env.HARNESS_STRICT_EXEC = saved;
+    }
+    assert.equal(projectCodeRunOf("python3", ["-m", "pytest"]), "'python3 -m pytest'");
+    assert.equal(projectCodeRunOf("npm", []), null);
+  });
+
+  it("fix 14: git inside the sandbox gets its own global config with identity keys only", async () => {
+    const { scrubSandboxEnv } = await import("../scripts/sandbox-run.mjs");
+    const home = mkdtempSync(path.join(os.tmpdir(), "harness-gitcfg-"));
+    try {
+      writeFileSync(path.join(home, ".gitconfig"), '[user]\n\tname = Dev\n\temail = dev@example.invalid\n[credential]\n\thelper = store\n[url "https://tok@example.invalid/"]\n\tinsteadOf = https://example.invalid/\n');
+      const env = scrubSandboxEnv({ PATH: process.env.PATH, HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1" }, home);
+      const cfg = readFileSync(env.GIT_CONFIG_GLOBAL, "utf8");
+      assert.match(cfg, /name = "Dev"/);
+      assert.match(cfg, /email = "dev@example\.invalid"/);
+      assert.doesNotMatch(cfg, /credential|helper|insteadOf|tok@/);
+      assert.notEqual(path.resolve(env.GIT_CONFIG_GLOBAL), path.resolve(home, ".gitconfig"));
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {

@@ -3,11 +3,11 @@
 // Blocks reading secret files (`isSecretName`: `.env*` except examples, private keys,
 // `.npmrc`, `.netrc`, `*.pem`, `*.key`) and paths listed in `.claude/settings.json`
 // `permissions.deny` `Read(...)`.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, SECRET_READ, extractReadCandidates, isSecretName, isSecretPath, reasonFor, stripNtfsArtifacts } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, REFUSAL_RULES, SECRET_READ, extractReadCandidates, isSecretName, isSecretPath, reasonFor, stripNtfsArtifacts, treeHasSecret } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -52,6 +52,23 @@ export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
 }
 
 /**
+ * Audit F25, Grep tool (DECISIONS 2026-12-04 fix 14): matching lines from a whole tree that holds a
+ * secret file, with no file filter, would print secret values. Names-only output stays allowed.
+ * Returns the searched directory (relative to root) or null.
+ */
+export function grepOverSecretTree(toolName, input = {}, root = DEFAULT_ROOT, cwd = null) {
+  const claude = toolName === "Grep", agy = toolName === "grep_search";
+  if (!claude && !agy) return null;
+  const lines = claude ? input.output_mode === "content" : input.MatchPerLine === true;
+  const filtered = claude ? Boolean(input.glob || input.type) : (Array.isArray(input.Includes) ? input.Includes.length > 0 : Boolean(input.Includes));
+  if (!lines || filtered) return null;
+  const base = cwd ? path.resolve(root, String(cwd)) : root;
+  const dir = path.resolve(base, String((claude ? input.path : input.SearchPath) || "."));
+  try { if (!statSync(dir).isDirectory()) return null; } catch { return null; }
+  return treeHasSecret(dir) ? (path.relative(root, dir).split(path.sep).join("/") || ".") : null;
+}
+
+/**
  * Pure synchronous Query function (Command-Query Separation).
  * Computes the read guard verdict with zero disk/audit/anomaly side effects.
  */
@@ -64,6 +81,21 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   const candidates = extractReadCandidates(toolName, input);
   const hit = checkReadPaths(candidates, root);
   const targetRel = candidates[0] || hit || "";
+  const tree = hit ? null : grepOverSecretTree(toolName, input, root, payload?.cwd);
+  if (tree) {
+    return {
+      decision: "deny",
+      status: 0,
+      ruleId: REFUSAL_RULES.SECRET_FILE_READ,
+      reason: reasonFor(`matching lines from '${tree}', a tree that holds secret files — ${SECRET_READ} Add a \`glob\` or \`type\` filter, search a narrower path, or list file names only (output_mode files_with_matches).`),
+      rawReason: `${tree} — tree-wide grep over secret files`,
+      hit: tree,
+      targetRel: tree,
+      sessionId,
+      shell,
+      tool,
+    };
+  }
 
   if (!hit) {
     return {

@@ -1358,6 +1358,35 @@ function recursiveReadOfSecrets(bin, args, cwd) {
   return (roots.length ? roots : [cwd]).some((r) => treeHasSecret(r));
 }
 
+// Audit F29 (opt-in, DECISIONS 2026-12-04 fix 14): commands that run the project's own code.
+const PM_BINS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PM_READONLY = new Set(["view", "info", "show", "ls", "list", "outdated", "audit", "why", "explain", "config", "help", "whoami", "search", "root", "prefix", "bin", "pack", "--version", "-v", "--help", "-h"]);
+const CODE_RUNNER_BINS = new Set(["npx", "pnpx", "bunx", "uvx", "pytest", "py.test", "tox", "nox", "make", "gmake", "just", "rake", "gradle", "mvn", "ctest", "jest", "vitest", "mocha", "playwright"]);
+const CODE_SUBCOMMANDS = {
+  cargo: new Set(["test", "t", "run", "r", "build", "b", "bench", "check", "c", "clippy", "install"]),
+  go: new Set(["test", "run", "build", "generate", "install", "get", "vet"]),
+  pip: new Set(["install", "download", "wheel"]), pip3: new Set(["install", "download", "wheel"]),
+  uv: new Set(["run", "sync", "pip", "add", "tool"]), poetry: new Set(["install", "run", "add", "update"]), pipenv: new Set(["install", "run", "sync"]),
+  dotnet: new Set(["test", "run", "build", "restore"]), deno: new Set(["run", "test", "task", "install"]),
+  bundle: new Set(["exec", "install"]), composer: new Set(["install", "update", "run", "run-script", "require"]),
+};
+
+/** Audit F29: what project code a command runs (`'npm test'`), or null. Only consulted under HARNESS_STRICT_EXEC=1. */
+export function projectCodeRunOf(bin, args = []) {
+  const sub = args.find((a) => !a.startsWith("-"));
+  if (PM_BINS.has(bin)) {
+    if (!sub) return bin === "npm" ? null : `'${bin}' (install)`;
+    return PM_READONLY.has(sub) ? null : `'${bin} ${sub}'`;
+  }
+  if (CODE_RUNNER_BINS.has(bin)) return `'${bin}'`;
+  if (CODE_SUBCOMMANDS[bin]?.has(sub)) return `'${bin} ${sub}'`;
+  if (/^python[\d.]*$/.test(bin)) {
+    const m = args.indexOf("-m");
+    if (m >= 0 && /^(?:pytest|pip|unittest|tox|nox|build|setup)$/.test(args[m + 1] ?? "")) return `'${bin} -m ${args[m + 1]}'`;
+  }
+  return null;
+}
+
 function isSandboxInvocation(bin, args, root = null, cwd = undefined) {
   if (bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox") return true;
   const idx = hasPreloadFlag(bin, args) ? -1 : findSandboxScriptIndex(bin, args);
@@ -1387,6 +1416,8 @@ export function sandboxRequirementFor(command, options = {}) {
   const trimmed = String(command ?? "").trim();
   if (!trimmed) return null;
   const root = options.root ?? null, sandboxScript = options.sandboxScript || "scripts/sandbox-run.mjs";
+  // The hook process's environment is the host's: the agent's shell cannot switch this off.
+  const strictExec = options.strictExec ?? process.env.HARNESS_STRICT_EXEC === "1";
   const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
   const wrap = (reason, argOffset = 1) => ({
     reason,
@@ -1414,6 +1445,10 @@ export function sandboxRequirementFor(command, options = {}) {
       if (!bin) return null;
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, argOffset, unresolvedList); return null; }
       if (isSandboxInvocation(bin, args, root, cwd)) return { stopSubtree: true };
+      if (strictExec) {
+        const run = projectCodeRunOf(bin, args);
+        if (run) return { result: wrap(`${run} runs project code; HARNESS_STRICT_EXEC=1 requires OS sandbox confinement (network off where supported)`, argOffset) };
+      }
       if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
       if ((bin === "source" || bin === ".") && args[0] && !isTrustedRepoScript(args[0], root, cwd)) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };

@@ -40,6 +40,12 @@
 - `adopt` names the smoke test's exit status and stderr when the guard does not answer. Tests and the fail-closed drill no longer assume POSIX paths (Git Bash on Windows). CI runs on pushes to every branch.
 - CI passed every step on Ubuntu, macOS and Windows (run 47296638640); macOS and Windows jobs now block (F04 follow-up).
 
+### Grep tool and strict exec (fix 14)
+- The Grep tool asking for matching lines over a tree that holds secret files, with no `glob`/`type` filter, is refused; names-only searches stay allowed.
+- Opt-in `HARNESS_STRICT_EXEC=1` (host environment): package-manager scripts and installs, `npx`, test runners, `make`, `cargo`/`go` builds and Python installs run in the OS sandbox.
+- Git inside the sandbox gets its own global config (`user.name`, `user.email`, `init.defaultBranch` only); `git init` no longer fails there. The project's `npm test` passes inside the sandbox (39/39).
+- `redteam.mjs`: `--strict-exec`, and a fixture tree that holds a secret for the whole-tree reads.
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

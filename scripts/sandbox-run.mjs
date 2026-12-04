@@ -772,7 +772,27 @@ export function scrubSandboxEnv(env = process.env, tmpDir = null) {
   clean.TMPDIR = isolatedTmp;
   clean.TEMP = isolatedTmp;
   clean.TMP = isolatedTmp;
+  clean.GIT_CONFIG_GLOBAL = writeSandboxGitConfig(isolatedTmp, env);
   return clean;
+}
+
+// Git inside the sandbox cannot read ~/.gitconfig (home files are denied), so every git call warned
+// and `git init` failed. It gets its own global config with only these keys (DECISIONS 2026-12-04
+// fix 14): credentials, helpers and URL rewrites stay out.
+const SANDBOX_GIT_KEYS = ["user.name", "user.email", "init.defaultBranch"];
+function writeSandboxGitConfig(dir, env) {
+  const sections = {};
+  for (const key of SANDBOX_GIT_KEYS) {
+    const r = spawnSync("git", ["config", "--global", "--get", key], { encoding: "utf8", env, timeout: 5000 });
+    const value = r.status === 0 ? String(r.stdout).trim() : "";
+    if (!value || /[\r\n"\\]/.test(value)) continue;
+    const [section, name] = key.split(".");
+    (sections[section] ??= []).push(`\t${name} = "${value}"`);
+  }
+  const file = path.join(dir, ".gitconfig-sandbox");
+  const text = Object.entries(sections).map(([s, lines]) => `[${s}]\n${lines.join("\n")}\n`).join("");
+  writeFileSync(file, text, { mode: 0o600 });
+  return file;
 }
 
 function moveFileSync(src, dst) {
