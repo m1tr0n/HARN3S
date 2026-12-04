@@ -15,7 +15,8 @@
 - [x] C13: model-surface test with message budgets (`tests/model-surface.test.mjs`: clean steps silent, a refusal ≤ 400 chars, fresh start note ≤ 5,000).
 - [ ] Start note with an earlier session's summary: `handoff.mjs` caps it at 9,000 chars (`START_NOTE_LIMIT`), above the plan's ~5,000; lowering it needs a DECISIONS entry (protected file).
 - [x] Phase 2 (entry C): C8 agents and sub-agent limit, C10 free evals, C14 templates.
-- [ ] Eval live runs (owner, billed): `npm run evals:run -- --live`, then `npm run evals:report`; compare harness on and off.
+- [x] First live eval run (2026-12-04, owner-approved, harness at b14677f): 3/3 tasks pass, $1.10–$1.91 and 30–46 turns per task, median $1.40 and 36 turns, none capped. This is the baseline for later harness changes.
+- [ ] Evals follow-up: compare the harness on and off (`--compare`); `npm run evals:report` needs the results file as an argument and prints unrounded dollar amounts.
 - [ ] `session-start` hook probe and `install-global-harness` do not cover `guard-agent` yet.
 - [ ] Evals (review of phase 2, findings 4–6): the dry check tests the raw base tree, not the overlaid tree `run.mjs` prepares, so a later variant could leak the fix unnoticed; the approval entry covers only protected paths the reference fix changed; the c9 and f37 hidden tests call only the pure `decide()`, which the prompts do not say; `extractTree`/`runHidden` run in no CI job, so Windows and macOS are untested (tar now runs inside the target directory).
 - [ ] F37 remainder (owner decision): `git apply`, `git am`, `git stash apply|pop` after `git stash store`, `git update-index --cacheinfo` with `git checkout-index`, `git read-tree -u`, and moving the tree to another commit (`git checkout <commit>`, `git switch --detach`, `git reset --keep|--merge`) can rewrite protected files. Patch-based forms turn `npm run verify` red (rules-check) until DECISIONS changes; commit moves are not caught.
