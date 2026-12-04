@@ -488,9 +488,27 @@ describe("Audit 2026-12-03 fixes", () => {
           const brief = (x) => ({ status: x.status, signal: x.signal, stderr: String(x.stderr).slice(-400) });
           const tru = brief(runInSandbox(["/usr/bin/true"], { root: ws, timeout: 20_000 }));
           const node1 = brief(runInSandbox([process.execPath, "-e", "1"], { root: ws, timeout: 20_000 }));
-          const log = spawnSync("log", ["show", "--last", "3m", "--style", "compact", "--predicate", 'sender == "Sandbox" OR eventMessage CONTAINS "deny("'], { encoding: "utf8", timeout: 60_000 });
-          const denials = [...new Set(String(log.stdout ?? "").split("\n").filter((l) => /deny\(/.test(l)).map((l) => l.replace(/^.*?deny\(/, "deny(")))].slice(0, 40);
-          assert.fail(JSON.stringify({ mode, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, tru, node1, denials }, null, 1));
+          // Profile variants run straight through sandbox-exec: which addition lets /usr/bin/true start?
+          const { buildSeatbeltProfile } = await import("../scripts/sandbox-run.mjs");
+          const base = buildSeatbeltProfile({ cwd: ws, roPaths: [ws], systemRoPaths: [path.dirname(process.execPath)], noNet: true });
+          const variants = {
+            allowDefault: "(version 1)(allow default)",
+            profile: base,
+            profileAllowDefault: base.replace("(deny default)", "(allow default)"),
+            plusRead: `${base}(allow file-read*)`,
+            plusMapExec: `${base}(allow file-map-executable)`,
+            plusReadMapExec: `${base}(allow file-read*)(allow file-map-executable)`,
+            plusWrite: `${base}(allow file-write*)`,
+            plusAllFile: `${base}(allow file*)`,
+          };
+          const bisect = {};
+          for (const [k, p] of Object.entries(variants)) {
+            const x = spawnSync("sandbox-exec", ["-p", p, "/usr/bin/true"], { cwd: ws, encoding: "utf8", timeout: 20_000 });
+            bisect[k] = `${x.status}/${x.signal}/${String(x.stderr).slice(0, 160)}`;
+          }
+          const log = spawnSync("log", ["show", "--last", "3m", "--style", "compact", "--predicate", 'eventMessage CONTAINS "deny("'], { encoding: "utf8", timeout: 60_000 });
+          const denials = [...new Set(String(log.stdout ?? "").split("\n").filter((l) => /\b(?:true|node|sandbox-exec)\(\d+\) deny\(/.test(l)).map((l) => l.replace(/^.*?((?:true|node|sandbox-exec)\(\d+\) deny\()/, "$1").replace(/\(\d+\)/, "")))].slice(0, 60);
+          assert.fail(JSON.stringify({ mode, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, tru, node1, bisect, profile: base, denials }, null, 1));
         }
         assert.equal(r.status, 0, JSON.stringify({ mode, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr }));
         assert.equal(r.netRegistry, mode);
