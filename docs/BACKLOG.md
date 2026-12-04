@@ -10,7 +10,7 @@
 ## Open after the 2026-12-03 audit (accepted risks, `docs/AUDIT-2026-12-03.md` "Принятые риски")
 - [x] F08: audit branch fast-forwarded into `main` (2026-12-04, owner-approved).
 - [ ] F13: ruleset with `verify (ubuntu-latest)` required and no force-push/deletion of `main` — needs GitHub Pro or a public repository (API answered 403, 2026-12-04).
-- [ ] F04: make the macOS and Windows CI jobs blocking once they have passed.
+- [x] F04: macOS and Windows CI jobs block (2026-12-04, fix 13, after run 47296638640 passed on all three).
 - [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
 - [ ] F26: document a reference egress allowlist for containers running untrusted models.
 - [ ] F29: optional sandboxed mode for test runners and `npm install` (opt-in, measured FPR).

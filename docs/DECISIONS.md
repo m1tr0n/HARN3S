@@ -202,3 +202,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** `realpathSync` comparisons in every file (needs new imports in each; `import.meta.main` is the runtime's own answer).
 - **Verified by:** `tests/audit-fixes.test.mjs` (F35: guard-bash, guard-read, guard-docs, agy-adapter and host-adapter started through a symlinked project), `npm test`, macOS and Windows CI jobs.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 13 (F04 follow-up): macOS and Windows CI jobs block
+
+- **Decision:** Path changed under this entry: `.github/workflows/ci.yml`. The `continue-on-error` line for macOS and Windows is removed: a failure on any of the three runners now fails the workflow. Fix 7b made them advisory until they had passed once; CI run 47296638640 (commit 3d1f8c8) passed every step (rules-check, floor-guard, red-team benchmark, `npm test`) on Ubuntu, macOS and Windows. Owner approval: audit fix series, 2026-12-03.
+- **Why:** F35 showed that the macOS and Windows code paths can fail open while Linux stays green; an advisory job would let such a regression merge.
+- **Rejected alternatives:** keeping them advisory (F35 would have merged silently).
+- **Verified by:** CI run 47296638640 (all three jobs, every step `success`); the next CI run with the line removed.
+- **Status:** active.
