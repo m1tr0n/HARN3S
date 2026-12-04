@@ -259,3 +259,19 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** `(allow default)` with targeted denials (turns the allow-list into a deny-list).
 - **Verified by:** the fix 18 test on `macos-latest` (sandboxed probe through the registry proxy), `npm test`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 19 (F33 follow-up): PowerShell commands that need the sandbox run in it on Linux and macOS
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `.claude/hooks/guard-bash.mjs`, `harness/global/claude-global.mjs`. A PowerShell-tool command that needs the sandbox is rewritten to `node <sandbox-run> <net flag> pwsh -NoProfile -NonInteractive -EncodedCommand <UTF-16LE base64>` instead of being refused (`SANDBOX_SHELL_UNSUPPORTED`): the payload has no characters PowerShell would reinterpret, no `--` (PowerShell versions pass it to programs differently), and `sandbox-run` decodes it for its own checks. On Windows the refusal stays: there the sandbox is user-space only (static scan, environment scrub, secrets moved aside), so `iex (iwr …)` would run with the agent's rights, while today it is refused. Commands whose payload no check can see stay refused on every OS (`powerShellOpaqueExec`): `iex`/`Invoke-Expression`, `Start-Process`/`start`, `Start-Job`, `Invoke-Command`, and the call operators `& $x`, `& (…)`, `. $x`. Writing the test showed that `start git reset`, `& $cmd` and `& (Get-Command x)` were allowed outright before (they never needed the sandbox); they are now a sandbox requirement for the PowerShell tool and so refused. Also, the sandbox-runner lookup (`findSandboxScriptIndex`) judges node's eval flags only before the script name, so the runner's own `pwsh -NoProfile -EncodedCommand …` arguments are not read as `node -e`. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Backlog F33 follow-up; on Linux and macOS the PowerShell tool was stricter than Bash for the same command with no security reason.
+- **Rejected alternatives:** `-Command '<quoted>'` (embedded quotes are passed differently by Windows PowerShell 5.1 and PowerShell 7); wrapping on Windows too (weakens today's refusal there; owner decision, recorded in `docs/BACKLOG.md`).
+- **Verified by:** `tests/universal-harness.test.mjs` and `tests/audit-fixes.test.mjs` (platform-dependent expectations), a round trip of the encoded payload, `npm test` on Ubuntu, macOS and Windows CI.
+- **Status:** active.
+
+## 2026-12-04 — Audit fix 18c (F36): the Seatbelt profile allows the process operations a runtime needs at start
+
+- **Decision:** Paths changed under this entry: `scripts/sandbox-run.mjs`. After fix 18b, node under the Seatbelt profile still ends with SIGABRT and no output on `macos-latest`. The profile adds operations that give no file or network reach: `signal` to itself, `pseudo-tty` and `file-ioctl` on `/dev` (ptys, `/dev/null`), `ipc-posix-sem`, `sysctl-write` of `kern.grade_cputype` only, and `iokit-open` of `RootDomainUserClient` only (the same baseline other agent sandboxes grant). The fix 18 test, when it fails on macOS, prints a bisect (`/usr/bin/true`, `node -e 1`) and the Seatbelt deny lines from `log show`, so the next round is decided by data. Owner approval: audit fix series, 2026-12-03.
+- **Why:** F36: on macOS every sandboxed command fails closed, so the sandbox is unusable there.
+- **Rejected alternatives:** `(allow default)` with denials (a deny-list); `(allow file-read*)` for the whole disk (exposes the home directory's secrets outside the named denials).
+- **Verified by:** the fix 18 test on `macos-latest`; `npm test` on Ubuntu and Windows unchanged.
+- **Status:** active; if the macOS run still aborts, the next entry names the operation from the logged denials.

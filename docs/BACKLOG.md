@@ -18,7 +18,9 @@
 - [ ] F29 follow-up (owner decision): the sandbox's file rules still stop installs — `node_modules` read-only, no new files at the project root (`package-lock.json`, atomic `package.json` rewrites), `*.pem` in `.venv` treated as secret (pip's `certifi/cacert.pem`). Options: pre-create and open `node_modules`/`.venv` for install commands only; certificate-only `.pem` as non-secret; root files stay closed (`conftest.py`, `.envrc`, `.githooks/` would run outside the sandbox).
 - [ ] F29 follow-up: a private registry host list set by the owner (hook environment or a protected file), not by the agent's shell.
 - [x] F33 follow-up: short-name checks on a real Windows runner (fix 15, `win-shortnames.mjs` in the Windows CI job; 32/32 in run 47311392136).
-- [ ] F33 follow-up: PowerShell-native sandbox wrapper (the PowerShell tool still refuses commands that need the sandbox, `SANDBOX_SHELL_UNSUPPORTED`).
+- [x] F33 follow-up: PowerShell-native sandbox wrapper on Linux/macOS (fix 19, `pwsh -EncodedCommand` under `sandbox-run`; opaque cmdlets and `& $x` stay refused).
+- [ ] Owner decision: Windows PowerShell commands that need the sandbox stay refused (`SANDBOX_SHELL_UNSUPPORTED`). Wrapping them would run `iex (iwr …)` under a user-space-only sandbox with the agent's rights; the alternative is WSL2 or a container (`ADOPT.md`).
+- [ ] F36: confirm the Seatbelt profile on `macos-latest` (fix 18c); if it still aborts, add the operation the logged denials name.
 - [x] F19 follow-up: detect weakened assertions (fix 16: `ASSERTION_REMOVED`, `ASSERTION_TAUTOLOGY`).
 - [ ] F19 follow-up: weakened matchers (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`) and in-file Rust `#[cfg(test)]` modules are not caught; mutation testing would be the full answer.
 
@@ -27,6 +29,6 @@
 - [ ] `scripts/harness-metrics.mjs`: aggregate Trajectory Convergence (`1 - revisitRatio`, mean/min) from `anomaly-*.json` state.
 - [ ] `scripts/ab-benchmark.mjs`: red-team cases for `Monitor`/`PowerShell` tool names; optional `--runs <N>` worst-of-N for Suite 5 latency.
 - [ ] `scripts/link-agent-skills.mjs`: compile `.agents/agents/*.md` into Claude Code `.claude/agents/*.md` (tool names `Read, Grep, Glob, Bash, Edit, Write`).
-- [ ] `harness/global/core.mjs`: PowerShell-native sandbox wrapper, replacing the `SANDBOX_SHELL_UNSUPPORTED` refusal.
+- [x] `harness/global/core.mjs`: PowerShell-native sandbox wrapper, replacing the `SANDBOX_SHELL_UNSUPPORTED` refusal on Linux/macOS (fix 19).
 - [ ] Evaluate: `SubagentStop` floor gate (latency vs. value) and a guard for `.worktreeinclude` listing secret files.
 - Not applicable: Recall@Budget bench for `rlm-slice.mjs --ask` (no `--ask`/BM25 in v5.4).

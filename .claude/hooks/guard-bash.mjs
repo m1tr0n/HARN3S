@@ -11,6 +11,8 @@ import {
   classifyCommandRefusal,
   deobfuscatePsToken,
   loadProtectedPaths,
+  powerShellOpaqueExec,
+  powerShellSandboxRewrite,
   reasonFor,
   sandboxRequirementFor,
   sandboxWrapDisabled,
@@ -76,8 +78,11 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
 
   // The host's working directory decides where relative script paths resolve (audit F20).
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
+  // Fix 19: a PowerShell cmdlet or call operator that runs a command the checks cannot see needs the sandbox too.
+  const psOpaque = isPowerShell ? powerShellOpaqueExec(command) : null;
   const req = sandboxRequirementFor(command, { root, protectedPaths, cwd }) ||
-    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd }) : null);
+    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd }) : null) ||
+    (psOpaque ? { reason: `${psOpaque} requires OS sandbox confinement`, wrappedCommand: null } : null);
   // HARNESS_NO_SANDBOX_WRAP=1 no longer runs such a command bare: it refuses it (audit F21).
   if (req && sandboxWrapDisabled()) {
     return {
@@ -92,8 +97,25 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
       tool,
     };
   }
-  // The sandbox rewrite is POSIX `bash -c '…'`: valid for Bash and Monitor, not for the
-  // PowerShell tool, so a PowerShell command that needs the sandbox is refused fail-closed.
+  // The sandbox rewrite is POSIX `bash -c '…'`: valid for Bash and Monitor, not for the PowerShell
+  // tool. Fix 19: PowerShell gets its own form (`pwsh -EncodedCommand`) on Linux and macOS; on
+  // Windows, where the sandbox is user-space only, the command stays refused fail-closed.
+  const psWrapped = req && /^PowerShell$/i.test(tool) ? powerShellSandboxRewrite(command, req.wrappedCommand) : null;
+  if (psWrapped) {
+    return {
+      decision: "sandbox",
+      status: 0,
+      ruleId: null,
+      reason: `Sandboxed by harness: ${req.reason}`,
+      rawReason: req.reason,
+      command,
+      wrappedCommand: psWrapped,
+      sandboxMode: "wrapped",
+      sessionId,
+      shell,
+      tool,
+    };
+  }
   if (req && /^PowerShell$/i.test(tool)) {
     const rawReason = `this command must run in the harness sandbox (${req.reason}), whose wrapper is a POSIX shell the PowerShell tool cannot run; run it through the Bash tool instead, where it is sandboxed automatically`;
     return {

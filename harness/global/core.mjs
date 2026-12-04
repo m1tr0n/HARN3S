@@ -954,12 +954,18 @@ function validateSandboxPathArg(flag, val, protectedList, root) {
 }
 
 function findSandboxScriptIndex(bin, args) {
-  if ((bin !== "node" && bin !== "nodejs") || isInlineEvalCommand(bin, args)) return -1;
+  if (bin !== "node" && bin !== "nodejs") return -1;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--test") return -1;
     if (INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) i++;
-    else if (a === "--" || !a.startsWith("-")) { const j = a === "--" ? i + 1 : i; return /(?:^|[\\/])sandbox-run\.mjs$/i.test(String(args[j] ?? "")) ? j : -1; }
+    else if (a === "--" || !a.startsWith("-")) {
+      const j = a === "--" ? i + 1 : i;
+      // Fix 19: only node's own flags (before the script) can make it evaluate code; the runner's
+      // arguments after it (`pwsh -NoProfile -EncodedCommand …`) are not node flags.
+      if (isInlineEvalCommand(bin, args.slice(0, i))) return -1;
+      return /(?:^|[\\/])sandbox-run\.mjs$/i.test(String(args[j] ?? "")) ? j : -1;
+    }
   }
   return -1;
 }
@@ -1338,6 +1344,8 @@ function networkUploadOf(bin, args, tokens, part) {
 }
 
 const PS_EXEC_BINS = new Set(["iex", "invoke-expression", "start-process", "saps", "start-job", "sajb", "invoke-command", "icm"]);
+// Fix 19: the same cmdlets (and the `start` alias) anywhere in a PowerShell command.
+const PS_OPAQUE_EXEC_RE = new RegExp(String.raw`(?:^|[\s;|&({])(?:${[...PS_EXEC_BINS, "start"].join("|")})(?=[\s;|&)}]|$)`, "i");
 
 const TREE_SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"]);
 
@@ -1397,6 +1405,33 @@ export function projectCodeRunOf(bin, args = []) {
     if (m >= 0 && /^(?:pytest|pip|unittest|tox|nox|build|setup)$/.test(args[m + 1] ?? "")) return `'${bin} -m ${args[m + 1]}'`;
   }
   return null;
+}
+
+/**
+ * Fix 19: why a PowerShell command runs something the checks cannot see, or null. Cmdlets such as
+ * `Start-Process git -ArgumentList 'reset','--hard'`, `iex $s`, `Start-Job { … }` (and the `start` alias),
+ * and the call operators `& $cmd` / `& (…)` / `. $script`. These stay refused for the PowerShell tool: the
+ * sandbox keeps secrets and protected files, not the working tree, and their bash forms are refused
+ * outright where the payload is visible.
+ */
+export function powerShellOpaqueExec(command) {
+  const plain = deobfuscatePsToken(String(command ?? ""));
+  if (PS_OPAQUE_EXEC_RE.test(plain)) return "a PowerShell cmdlet that runs a command the harness cannot inspect";
+  if (/(?:^|[\s;|({])[&.]\s*[$(]/.test(plain)) return "a PowerShell call operator whose target is decided at run time";
+  return null;
+}
+
+/**
+ * Fix 19 (F33 follow-up): the sandbox rewrite for the PowerShell tool, or null where it stays refused.
+ * The POSIX `bash -c` form does not run in PowerShell; this one passes the command as `-EncodedCommand`
+ * (UTF-16LE base64: nothing to quote) and no `--`. Not on Windows, where the sandbox is user-space only.
+ */
+export function powerShellSandboxRewrite(command, wrappedCommand, platform = process.platform) {
+  if (platform === "win32" || powerShellOpaqueExec(command)) return null;
+  const m = /^node (\S+) (--[a-z-]+) -- /.exec(String(wrappedCommand ?? ""));
+  if (!m) return null;
+  const encoded = Buffer.from(String(command ?? ""), "utf16le").toString("base64");
+  return `node ${m[1]} ${m[2]} pwsh -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
 }
 
 // Fix 18 (F29 follow-up): installs that strict exec sandboxes and that need the package registry.

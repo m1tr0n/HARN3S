@@ -64,6 +64,14 @@
 - Under `HARNESS_STRICT_EXEC=1`, a lone install (`npm ci`, `pip install`, `uv sync`, `poetry install`, `cargo install`, `go get`, …) is wrapped with `--net-registry`; tests, builds and compound commands keep the network off.
 - Known limit: installs still fail on the sandbox's file rules (`node_modules` read-only, no new root files, `*.pem` in `.venv`); recorded as an owner decision in `docs/BACKLOG.md`.
 
+### macOS Seatbelt start-up (fixes 18b/18c, F36 new)
+- F36 (found by the fix 18 test on `macos-latest`): every Seatbelt-sandboxed command ended with SIGABRT and no output (fails closed, but the sandbox was unusable on macOS). 18b: system paths (`/System`, `/Library`, `/usr`, …) are readable and every path is listed both as given and resolved (`/var` → `/private/var`); the result carries `signal`. 18c: the profile allows signals to itself, ptys and ioctl on `/dev`, POSIX semaphores, `kern.grade_cputype` and `RootDomainUserClient`; on a macOS failure the test prints a bisect and the Seatbelt denials.
+
+### PowerShell sandbox (fix 19, F33 follow-up)
+- On Linux and macOS a PowerShell-tool command that needs the sandbox runs as `node <sandbox-run> <net flag> pwsh -NoProfile -NonInteractive -EncodedCommand <UTF-16LE base64>` instead of being refused; on Windows it stays refused (`SANDBOX_SHELL_UNSUPPORTED`: the sandbox there is user-space only).
+- Commands whose payload no check can see stay refused on every OS: `iex`, `Start-Process`/`start`, `Start-Job`, `Invoke-Command`, `& $x`, `& (…)`, `. $x`. `start git reset`, `& $cmd` and `& (Get-Command x)` were allowed outright before.
+- The sandbox-runner lookup reads node's eval flags only before the script name, so the runner's own `-NoProfile`/`-EncodedCommand` are not taken for `node -e`.
+
 ### Accepted risks
 - F08, F13, the rest of F26/F29 and the 15 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

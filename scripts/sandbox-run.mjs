@@ -628,6 +628,13 @@ export function buildSeatbeltProfile(policy = {}) {
     "(allow mach-lookup)",
     "(allow ipc-posix-shm)",
     "(allow file-read-metadata)",
+    // Fix 18c (F36): process operations a runtime needs at start; none reaches a file or the network.
+    "(allow signal (target self))",
+    "(allow ipc-posix-sem)",
+    "(allow pseudo-tty)",
+    '(allow file-ioctl (subpath "/dev"))',
+    '(allow sysctl-write (sysctl-name "kern.grade_cputype"))',
+    '(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))',
     // Fix 18: registry-only network = the local registry proxy's port and nothing else.
     policy.registryPort
       ? `(deny network*)\n(allow network-outbound (remote ip "localhost:${Number(policy.registryPort)}"))`

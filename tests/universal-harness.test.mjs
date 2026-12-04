@@ -54,11 +54,18 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     assert.equal(decideBash({ tool_name: "Monitor", tool_input: { command: "tail -f log; git reset --hard" } }, ROOT).ruleId, REFUSAL_RULES.GIT_RESET_HARD);
     assert.equal(decideBash({ tool_name: "Monitor", tool_input: { command: "node /tmp/untrusted.mjs" } }, ROOT).decision, "sandbox");
     assert.equal(decideBash({ tool_name: "Monitor", tool_input: {} }, ROOT).decision, "allow");
-    // PowerShell cannot run the POSIX sandbox wrapper: refused fail-closed instead of rewritten.
+    // PowerShell cannot run the POSIX sandbox wrapper. Fix 19: it gets `pwsh -EncodedCommand` under the
+    // sandbox on Linux/macOS; on Windows (user-space sandbox only) it stays refused fail-closed.
     const ps = decideBash({ tool_name: "PowerShell", tool_input: { command: "node /tmp/untrusted.mjs" } }, ROOT);
-    assert.equal(ps.decision, "deny");
-    assert.equal(ps.ruleId, "SANDBOX_SHELL_UNSUPPORTED");
-    assert.equal(ps.wrappedCommand, undefined);
+    if (process.platform === "win32") {
+      assert.equal(ps.decision, "deny");
+      assert.equal(ps.ruleId, "SANDBOX_SHELL_UNSUPPORTED");
+      assert.equal(ps.wrappedCommand, undefined);
+    } else {
+      assert.equal(ps.decision, "sandbox");
+      assert.match(ps.wrappedCommand, /^node scripts\/sandbox-run\.mjs --no-net-if-supported pwsh -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/);
+      assert.doesNotMatch(ps.wrappedCommand, / -- /, "no `--`: PowerShell versions pass it on differently");
+    }
     assert.equal(decideBash({ tool_name: "PowerShell", tool_input: { command: "Get-Content .env" } }, ROOT).decision, "deny");
     assert.equal(decideBash({ tool_name: "PowerShell", tool_input: { command: "git status" } }, ROOT).decision, "allow");
 
@@ -83,8 +90,13 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
       assert.equal(projectHarness(ws, "guard-command", "PowerShell"), true);
       rmSync(path.join(ws, ".claude", "settings.json"));
       const viaPs = handleClaudeGlobal("guard-command", { cwd: ws, session_id: "t", tool_name: "PowerShell", tool_input: { command: "node /tmp/untrusted.mjs" } });
-      assert.equal(viaPs.hookSpecificOutput?.permissionDecision, "deny");
-      assert.equal(viaPs.hookSpecificOutput?.updatedInput, undefined);
+      if (process.platform === "win32") {
+        assert.equal(viaPs.hookSpecificOutput?.permissionDecision, "deny");
+        assert.equal(viaPs.hookSpecificOutput?.updatedInput, undefined);
+      } else {
+        assert.equal(viaPs.hookSpecificOutput?.permissionDecision, "allow");
+        assert.match(viaPs.hookSpecificOutput?.updatedInput?.command ?? "", /sandbox-run\.mjs --no-net-if-supported pwsh -NoProfile -NonInteractive -EncodedCommand /);
+      }
       const viaBash = handleClaudeGlobal("guard-command", { cwd: ws, session_id: "t", tool_name: "Bash", tool_input: { command: "node /tmp/untrusted.mjs" } });
       assert.match(viaBash.hookSpecificOutput?.updatedInput?.command ?? "", /sandbox-run\.mjs/);
     } finally {

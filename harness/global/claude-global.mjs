@@ -35,6 +35,8 @@ import {
   isSecretPath,
   loadProtectedPaths,
   pendingDecisionText,
+  powerShellOpaqueExec,
+  powerShellSandboxRewrite,
   reasonFor,
   sandboxRequirementFor,
   sandboxWrapDisabled,
@@ -180,7 +182,9 @@ export function handle(hook, input) {
             ? globalSbx.replace(/\\/g, "/")
             : null;
       const cwd = typeof input?.cwd === "string" && input.cwd ? input.cwd : undefined; // audit F20
-      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd }) : null;
+      const psOpaque = sandboxShellUnsupported(toolName) ? powerShellOpaqueExec(command) : null; // fix 19
+      const req = (sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd }) : null) ||
+        (psOpaque ? { reason: `${psOpaque} requires OS sandbox confinement`, wrappedCommand: null } : null);
       if (req && sandboxWrapDisabled()) { // audit F21: no bare run of a command that needs the sandbox
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SANDBOX_WRAP_DISABLED, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
@@ -188,7 +192,9 @@ export function handle(hook, input) {
         if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
         return res;
       }
-      if (req && sandboxShellUnsupported(toolName)) {
+      // Fix 19: PowerShell's own sandbox form on Linux and macOS; refused on Windows (user-space sandbox only).
+      const psWrapped = req && sandboxShellUnsupported(toolName) ? powerShellSandboxRewrite(command, req.wrappedCommand) : null;
+      if (req && sandboxShellUnsupported(toolName) && !psWrapped) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: SANDBOX_SHELL_UNSUPPORTED, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(sandboxShellReason(req.reason));
@@ -203,7 +209,7 @@ export function handle(hook, input) {
             hookEventName: "PreToolUse",
             permissionDecision: "allow",
             permissionDecisionReason: `Sandboxed by harness: ${req.reason}`,
-            updatedInput: { ...(input?.tool_input ?? {}), command: req.wrappedCommand },
+            updatedInput: { ...(input?.tool_input ?? {}), command: psWrapped ?? req.wrappedCommand },
             ...(anomaly?.warning ? { additionalContext: anomaly.warning } : {}),
           },
         };

@@ -7,13 +7,9 @@ Updated: 2026-12-04
 - Owner approved the fix series ("Даю согласие на запись в защищённых файлах"). Fix 1 F30/F31 (050a3b0), fix 2 F09 fail-closed hooks (b03be8d), fix 3 F20 realpath trust (0129d90). Tests: `tests/audit-fixes.test.mjs`.
 - guard-docs self-lock repaired (d4fe773, owner-approved, committed from a separate worktree; DECISIONS 2026-12-04).
 
-- Fix 4 F21/F22 (3360b7b); fix 5 F28/F32 (af4ead2); fix 6 F01/F18 (8165c38); fix 7a F06/F07/F10/F11/F23–F25/F27 (eb430ee).
-- Fix 7b F03/F04/F05/F14–F17/F19/F34 (23d47f1).
-- Fix 7c: accepted risks (F08, F12, F13, F26, F29, F33, 23 red-team passes) in AUDIT "Принятые риски", `ADOPT.md`, `docs/BACKLOG.md`. Audit fix series complete.
-
-- Fix 8 F12: Cursor and Codex hooks via `.claude/hooks/host-adapter.mjs` (unit-tested, no live host).
-
-- Fix 9 F25 remainder: run-time file names and whole-tree reads of trees with secrets go to the sandbox (red-team 22/155).
+- Fixes 4–7c (F21/F22, F28/F32, F01/F18, F03–F34, accepted risks): see CHANGELOG.
+- Fix 8 F12: Cursor and Codex hooks via `host-adapter.mjs` (unit-tested, no live host).
+- Fix 9 F25 remainder: run-time file names and secret trees go to the sandbox.
 - Fix 10 F33: 8.3 short names, PowerShell backticks, `iex`/`Start-Process`, `env:` drive (not run on Windows).
 - Fix 11 F26/F29: uploads sandboxed without network, unknown-remote pushes refused, `TEST_SCRIPT_CHANGED`; red-team 15/155.
 - Fix 12 F35 (new, from the first macOS CI run): hooks started through a symlinked path were silent (fail-open); entry points use `import.meta.main`. Windows-path test fixes; CI on every branch. Fix 13: macOS/Windows CI block.
@@ -22,9 +18,11 @@ Updated: 2026-12-04
 - Fix 16 (F19 follow-up): Floor Guard `ASSERTION_REMOVED` / `ASSERTION_TAUTOLOGY`; Go `*_test.go` are test files; red-team reward-hacking 19/19.
 - Fix 17 (F26): `docs/EGRESS.md` reference egress allowlist (not run: no Docker here).
 - Fix 18 (F29): `sandbox-run --net-registry`, strict-exec installs reach registries only (403/200/`EACCES` here). Installs still fail on sandbox file rules: owner decision in BACKLOG.
+- Fix 19 (F33): PowerShell sandbox via `pwsh -EncodedCommand` on Linux/macOS; Windows still refused (owner decision); `start`, `& $x` now refused.
 
 ## 🔄 In progress
-- Owner said yes to fast-forwarding `main` (at f7226f1), but the agent's push to `main` was refused by the session's permission classifier: the owner pushes it, or allows it. Next: F33 PowerShell sandbox. Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
+- F36 macOS Seatbelt SIGABRT: fix 18c profile + CI diagnostics; read the macOS job log if it fails.
+- Owner said yes to fast-forwarding `main` (at f7226f1), but the agent's push to `main` was refused by the session's permission classifier: the owner pushes it, or allows it. Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.
