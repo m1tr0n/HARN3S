@@ -469,6 +469,11 @@ describe("Audit 2026-12-03 fixes", () => {
     for (const c of ["npm test", "npm run build", "cargo build", "pytest", "npx foo", "npm ci && npm test"]) assert.match(w(c), /--no-net-if-supported -- /, c);
     assert.equal(sandboxRequirementFor("npm ci", { root: ROOT, strictExec: false }), null, "strict exec off: unchanged");
 
+    // Fix 18d: the Seatbelt profile reads the root directory entry only, never the whole disk.
+    const { buildSeatbeltProfile: sbProfile } = await import("../scripts/sandbox-run.mjs");
+    const sb = sbProfile({ cwd: "/w", roPaths: ["/w"], noNet: true });
+    assert.match(sb, /\(allow file-read\* \(literal "\/"\)\)/);
+    assert.doesNotMatch(sb, /\(subpath "\/"\)|\(allow file-read\*\)\s*$|\(allow file-read\*\)\n/m);
     // A sandboxed probe asks the proxy for an unlisted and a listed host and tries a direct connection.
     const ws = mkdtempSync(path.join(os.tmpdir(), "harness-netreg-"));
     try {

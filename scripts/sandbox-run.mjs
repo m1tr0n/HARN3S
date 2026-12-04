@@ -635,6 +635,9 @@ export function buildSeatbeltProfile(policy = {}) {
     '(allow file-ioctl (subpath "/dev"))',
     '(allow sysctl-write (sysctl-name "kern.grade_cputype"))',
     '(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))',
+    // Fix 18d (F36): dyld reads the root directory entry itself at start (not its subtree); dtrace helper registration.
+    '(allow file-read* (literal "/"))',
+    '(allow file-write-data (literal "/dev/dtracehelper"))',
     // Fix 18: registry-only network = the local registry proxy's port and nothing else.
     policy.registryPort
       ? `(deny network*)\n(allow network-outbound (remote ip "localhost:${Number(policy.registryPort)}"))`

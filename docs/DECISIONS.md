@@ -275,3 +275,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** `(allow default)` with denials (a deny-list); `(allow file-read*)` for the whole disk (exposes the home directory's secrets outside the named denials).
 - **Verified by:** the fix 18 test on `macos-latest`; `npm test` on Ubuntu and Windows unchanged.
 - **Status:** active; if the macOS run still aborts, the next entry names the operation from the logged denials.
+
+## 2026-12-04 — Audit fix 18d (F36): Seatbelt lets a process read the root directory itself
+
+- **Decision:** Paths changed under this entry: `scripts/sandbox-run.mjs`. The fix 18c bisect on `macos-latest` (run 47327071705) showed that `/usr/bin/true` aborts under the profile, starts once `file-read*` is allowed anywhere, does not start with `file-map-executable` alone, and that the only denials logged for the sandboxed process are `file-read-data /` and `file-write-data /dev/dtracehelper`. The profile allows `file-read*` on the literal `/` (the root directory entry, not its subtree) and `file-write-data` on the literal `/dev/dtracehelper`. Owner approval: audit fix series, 2026-12-03.
+- **Why:** F36: every Seatbelt-sandboxed command aborted at start on macOS.
+- **Rejected alternatives:** `(allow file-read*)` for the whole disk (exposes home-directory secrets outside the named denials); `(subpath "/")` (the same thing).
+- **Verified by:** the fix 18 test on `macos-latest` (sandboxed probe through the registry proxy); `npm test` on Ubuntu and Windows.
+- **Status:** active.
