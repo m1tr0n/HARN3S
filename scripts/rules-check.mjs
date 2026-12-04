@@ -222,7 +222,8 @@ export function createUniversalChecks(root = ROOT) {
       run: () => {
         const wf = ".github/workflows/ci.yml";
         if (!exists(wf)) return "no CI workflow — the checks below run nowhere";
-        const s = read(wf);
+        // YAML comments do not run anything, so they do not count (phase 1B review).
+        const s = read(wf).split(/\r?\n/).map((l) => l.replace(/(^|\s)#.*$/, "")).join("\n");
         if (!s.includes("rules:check") && !s.includes("rules-check.mjs")) {
           return "the workflow no longer runs rules:check";
         }
@@ -236,7 +237,10 @@ export function createUniversalChecks(root = ROOT) {
             hasPkgTest = Boolean(JSON.parse(read("package.json"))?.scripts?.test);
           } catch {}
         }
-        if (hasPkgTest && !s.includes("npm test") && !s.includes("node --test")) {
+        // `node scripts/verify.mjs --full` runs the test script among its checks; trusted only when the
+        // project protects it. Not `npm run verify`: that runs package.json's unprotected entry.
+        const runsVerify = /^\s*(?:-\s*)?run:\s*node\s+scripts\/verify\.mjs(?=\s)[^\n]*\s--full\b/m.test(s) && protectedList().includes("scripts/verify.mjs");
+        if (hasPkgTest && !runsVerify && !s.includes("npm test") && !s.includes("node --test")) {
           return "the workflow no longer runs npm test";
         }
         if (hasPython && !s.includes("pytest")) {

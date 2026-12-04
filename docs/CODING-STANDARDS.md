@@ -24,5 +24,5 @@ Review rubric for zero-context antagonistic audits (`.agents/agents/argon-critic
 ## 4. Zero Suppression Floor
 - Prohibited across all languages: `@ts-ignore`, `@ts-nocheck`, bare `@ts-expect-error`, `eslint-disable`, `biome-ignore`, `.skip` / `.only` / `.todo`, `pytest.skip`, `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.importorskip`, `t.Skip`, `#[ignore]`, leftover `debugger` / `breakpoint()`, and early `exit(0)` inside tests.
 
-## 5. Live Hook Atomicity
-- Modules imported dynamically by `PreToolUse` / `PostToolUse` hooks (`harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/floor-guard.mjs`) must be updated atomically in a single `write_file(Overwrite: true)` call after reading the full file, never split across partial edits that could leave intermediate syntax errors during live tool execution.
+## 5. Live Hook Edits
+- Modules the hooks load (`harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/*.mjs`) must load after every single edit: add a new definition or import in one edit and its call in a second, never the call first. `guard-docs` refuses an edit after which the module would not parse (`WRITE_BREAKS_HOOK`), but a call to a name that does not exist yet still parses and locks the tools.

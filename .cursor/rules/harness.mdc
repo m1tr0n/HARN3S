@@ -1,5 +1,5 @@
 ---
-description: Universal harness routing, guards, and Goldfish review rules.
+description: Universal harness guards, checks and project map.
 alwaysApply: true
 ---
-Follow `AGENTS.md`, `docs/MODEL-RULES.md`, `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `docs/CODING-STANDARDS.md`. Review diffs via zero-context `.agents/agents/argon-critic.md`.
+Follow `AGENTS.md`. When a change touches it, read `docs/MODEL-RULES.md`, `docs/CONSTRAINTS.md`, `docs/CODING-STANDARDS.md` or `docs/GLOSSARY.md`.

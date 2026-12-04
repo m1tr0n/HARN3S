@@ -9,8 +9,11 @@
 
 ## Opus 5.5 plan (`docs/PLAN-OPUS-5-5.md`)
 - [x] Phase 1A: `npm run verify`, Stop gate on verify, quiet sensors, plan-mode plan file, `WRITE_BREAKS_HOOK`, SESSION.md at session start (DECISIONS 2026-12-04).
-- [ ] Phase 1B (entry B): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`; Gemini routing to `.agents/rules/model-routing.md`; DECISIONS index; CI runs `npm run verify -- --full`.
-- [ ] C13: model-surface test with message budgets.
+- [x] Phase 1B (entry B): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`; Gemini routing to `.agents/rules/model-routing.md`; DECISIONS index; CI runs `npm run verify -- --full`.
+- [ ] Windows CI: the red-team benchmark (`bench.ok`) failed once on `main` (run 47328907456) and passed on the next run with the same guards; likely the hook-process latency budget on a slow runner. Print which part of `bench.ok` failed, then decide whether the budget needs a margin on Windows.
+- [ ] Adopted projects: `harness/templates/AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md` and `agents/flash-worker.md` still carry the old routing and hook-edit text; the generated CI still runs `npm test` separately; `setup-model-routing.mjs` only warns (exit 0) when the routing file is missing (C14, phase 2).
+- [x] C13: model-surface test with message budgets (`tests/model-surface.test.mjs`: clean steps silent, a refusal ≤ 400 chars, fresh start note ≤ 5,000).
+- [ ] Start note with an earlier session's summary: `handoff.mjs` caps it at 9,000 chars (`START_NOTE_LIMIT`), above the plan's ~5,000; lowering it needs a DECISIONS entry (protected file).
 - [ ] Phase 2 (proposal for the owner): C8, C10, C14.
 - [ ] F37 remainder (owner decision): `git apply`, `git am`, `git stash apply|pop` after `git stash store`, `git update-index --cacheinfo` with `git checkout-index`, `git read-tree -u`, and moving the tree to another commit (`git checkout <commit>`, `git switch --detach`, `git reset --keep|--merge`) can rewrite protected files. Patch-based forms turn `npm run verify` red (rules-check) until DECISIONS changes; commit moves are not caught.
 - [ ] Independent-review limits (accepted risks in `docs/AUDIT-2026-12-03.md`): `rm`/`mv`/`cp` of a protected path given relative to a `cd` target; kill the Stop hook's verify process group on timeout and give the ZCode/Antigravity Stop hooks a larger budget; C9 checks syntax only, not missing exports; plan-mode file checks on Windows (8.3 names, case) and with `CLAUDE_CONFIG_DIR`.

@@ -1374,7 +1374,9 @@ export function classifyWriteSyntax(target, root, input = {}) {
   } else {
     let dir = "";
     try {
+      // Real path: node prints `/private/var/...` for a macOS temp file under `/var`.
       dir = mkdtempSync(path.join(os.tmpdir(), "harness-check-"));
+      dir = realpathSync(dir); // if this throws, `dir` still names the directory to remove
       const file = path.join(dir, path.basename(abs));
       writeFileSync(file, text);
       const r = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", timeout: 10_000 });

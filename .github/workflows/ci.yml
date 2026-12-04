@@ -22,8 +22,8 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/rules-check.mjs
-      - run: node scripts/floor-guard.mjs
-      - run: node scripts/ab-benchmark.mjs --redteam
-      - run: npm test
+      # Rules, session budget, Floor Guard, the test script, red-team and the audit probes in one
+      # run (DECISIONS 2026-12-04, phase 1B): the protected script itself, not the package.json entry.
+      - run: node scripts/verify.mjs --full
       - if: runner.os == 'Windows'
         run: node benchmarks/audit-2026-12-03/win-shortnames.mjs

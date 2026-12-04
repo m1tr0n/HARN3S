@@ -101,14 +101,18 @@ function main() {
     allPresent = false;
   }
 
-  const agentsMdPath = path.join(ROOT, "AGENTS.md");
-  if (existsSync(agentsMdPath)) {
-    const content = readFileSync(agentsMdPath, "utf8");
-    if (content.includes("Автоматический роутинг моделей") || content.includes("Quota-Aware Model Routing") || content.includes("flash_lite")) {
-      console.log("ok   AGENTS.md (contains Argon Brain -> Flash-Lite / Neon / Hydrogen Executors routing + invariants)");
-    } else {
-      console.warn("WARN AGENTS.md is missing the automatic model routing section");
-    }
+  // The routing lives in its own rule file (DECISIONS 2026-12-04, phase 1B), so a Claude session does
+  // not load it; GEMINI.md points Gemini sessions at it.
+  const routingPath = path.join(ROOT, ".agents", "rules", "model-routing.md");
+  const routing = existsSync(routingPath) ? readFileSync(routingPath, "utf8") : "";
+  if (routing.includes("Quota-Aware Model Routing") && routing.includes("flash_lite")) {
+    console.log("ok   .agents/rules/model-routing.md (Argon -> Flash-Lite / Neon / Hydrogen routing + invariants)");
+  } else {
+    console.warn("WARN .agents/rules/model-routing.md is missing the model routing matrix");
+  }
+  const geminiPath = path.join(ROOT, "GEMINI.md");
+  if (existsSync(geminiPath) && !readFileSync(geminiPath, "utf8").includes(".agents/rules/model-routing.md")) {
+    console.warn("WARN GEMINI.md does not point Gemini sessions at .agents/rules/model-routing.md");
   }
 
   // Link skills to .claude/skills/ as well

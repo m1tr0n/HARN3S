@@ -589,6 +589,7 @@ console.log(JSON.stringify({
   });
 
   it("F12: Cursor and Codex hooks run the harness guards and fail closed", () => {
+    assert.ok(UNAPPROVED_DOC, "every protected root document is named by a pending DECISIONS entry; the write-refusal checks need one that is not");
     const run = (host, event, payload) => {
       const res = spawnSync(process.execPath, [path.join(ROOT, ".claude", "hooks", "host-adapter.mjs"), host, event], {
         cwd: ROOT, input: typeof payload === "string" ? payload : JSON.stringify(payload), encoding: "utf8",
@@ -615,10 +616,10 @@ console.log(JSON.stringify({
     assert.equal(r.code, 2);
     assert.equal(JSON.parse(r.out).hookSpecificOutput.permissionDecision, "deny");
     assert.equal(run("codex", "pre-tool", { tool_name: "Bash", tool_input: { command: ["git", "status"] }, cwd: ROOT }).code, 0);
-    const patchBody = "*** Begin Patch\n*** Update File: AGENTS.md\n@@\n-a\n+b\n*** End Patch\n";
+    const patchBody = `*** Begin Patch\n*** Update File: ${UNAPPROVED_DOC}\n@@\n-a\n+b\n*** End Patch\n`;
     assert.equal(run("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patchBody } }).code, 2);
     assert.equal(run("codex", "pre-tool", { tool_name: "Bash", tool_input: { command: ["apply_patch", patchBody] } }).code, 2);
-    assert.equal(run("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patchBody.replace("AGENTS.md", "src/app.js") } }).code, 0);
+    assert.equal(run("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patchBody.replace(UNAPPROVED_DOC, "src/app.js") } }).code, 0);
     assert.equal(run("codex", "pre-tool", "").code, 2);
 
     // Audit F20 through the host cwd: a same-named script elsewhere is not the trusted repository script.

@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased] - Opus 5.5 plan, phase 1B
+### Changed
+- `AGENTS.md` is a host-neutral map: commands, where things live, the rules the hooks enforce, working with the owner. The Gemini/Antigravity quota routing moved to `.agents/rules/model-routing.md`, which `GEMINI.md` names; Claude Code no longer loads it.
+- `CLAUDE.md` adds only Claude Code specifics: reporting to the owner, scope, sub-agents. `docs/MODEL-RULES.md` drops what the hooks enforce and the "Live Hook Atomicity" line that contradicted the definition-first rule for live hooks.
+- CI runs `node scripts/verify.mjs --full` on Ubuntu, macOS and Windows instead of separate Floor Guard, red-team and test steps. `rules-check` accepts it as the test run only as a `run:` line with `--full` and with the script protected; `npm run verify` (an unprotected `package.json` entry) and YAML comments do not count.
+- `docs/CODING-STANDARDS.md` and the Gemini worker agent drop "Live Hook Atomicity" for the definition-first rule.
+### Added
+- `tests/model-surface.test.mjs` (C13): a clean read, edit, command and stop put no message in front of the model; a refusal is one message of at most 400 characters; a fresh session start note stays under 5,000 characters.
+- `docs/DECISIONS-INDEX.md` (`npm run decisions:index`): one line per decision with date, title, status and the paths it names; a unit test fails when it is stale.
+### Fixed
+- The C9 refusal quotes the failing line on macOS too (temp paths under `/var` are printed as `/private/var`).
+
 ## [Unreleased] - Opus 5.5 plan, phase 1A (`docs/PLAN-OPUS-5-5.md`)
 ### Added
 - `npm run verify` (`scripts/verify.mjs`): picks the checks from the paths changed since a base commit (documents: rules and session budget; code: also Floor Guard and tests; guards and hook wiring: also the red-team corpus and audit probes), caches a green tree by content hash outside the workspace, ends with `VERIFY GREEN <key>` and the critic-gate route or `VERIFY RED: <checks>`. Under `HARNESS_STRICT_EXEC=1` only the four protected harness scripts run outside the OS sandbox.

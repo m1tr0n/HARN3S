@@ -14,6 +14,8 @@ import { blockerOf, evaluate as evaluateStop } from "../.claude/hooks/stop-check
 import { evaluate as evaluateStart } from "../.claude/hooks/session-start.mjs";
 import { sessionFileNote } from "../.claude/hooks/handoff.mjs";
 import { CHECKS, changedPaths, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
+import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decisions-index.mjs";
+import { createUniversalChecks } from "../scripts/rules-check.mjs";
 
 const ROOT = process.cwd();
 
@@ -570,5 +572,78 @@ describe("C7/C12: session start", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("C11: the decisions index", () => {
+  it("is current with docs/DECISIONS.md (run npm run decisions:index after a new entry)", () => {
+    assert.equal(indexIsCurrent(ROOT), true, "docs/DECISIONS-INDEX.md is stale: run npm run decisions:index");
+  });
+
+  it("lists date, title, status and the repository paths a decision names", () => {
+    const text = [
+      "# Decision Log", "",
+      "## 2026-12-05 — Move the `x` check",
+      "- **Decision:** Paths changed: `src/a.mjs`, `docs/B.md`, `README.md`; not paths: `npm test`, `--full`, `~/.claude/x.json`, `https://e.x/a.md`, `2026-12-05`.",
+      "- **Why:** see `src/ignored.mjs` in the why.",
+      "- **Status:** superseded by the next entry; details.", "",
+    ].join("\n");
+    assert.deepEqual(parseDecisions(text), [{ date: "2026-12-05", title: "Move the x check", status: "superseded by the next entry", paths: ["README.md", "docs/B.md", "src/a.mjs"] }]);
+    assert.match(renderIndex(text), /^- 2026-12-05 — Move the x check · superseded by the next entry · `README\.md`, `docs\/B\.md`, `src\/a\.mjs`$/m);
+  });
+
+  it("lists every path, keeps version dots in a status, and ignores headings in code blocks", () => {
+    const many = Array.from({ length: 20 }, (_, i) => `\`src/f${i}.mjs\``).join(", ");
+    const text = `## 2026-12-06 — Many\n- **Decision:** ${many}.\n\n\`\`\`\n## not an entry\n\`\`\`\n- **Status:** active since v1.2. More.\n`;
+    const [entry, ...rest] = parseDecisions(text);
+    assert.equal(rest.length, 0, "a ## line in a code block is not an entry");
+    assert.equal(entry.paths.length, 20);
+    assert.equal(entry.status, "active since v1.2");
+    assert.doesNotMatch(renderIndex(text), /more/);
+  });
+});
+
+describe("Phase 1B: CI runs the protected verify script", () => {
+  const ciRule = (files) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "ci-rule-"));
+    try {
+      for (const [rel, text] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        writeFileSync(path.join(dir, rel), text);
+      }
+      return createUniversalChecks(dir).find((c) => c.name === "CI still runs the rule checks").run();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const pkg = JSON.stringify({ scripts: { test: "node --test" } });
+  const ci = (step) => `steps:\n  - run: node scripts/rules-check.mjs\n  - ${step}\n`;
+  const PROTECTS = "scripts/verify.mjs\n";
+
+  it("counts node scripts/verify.mjs --full as the test run only when the project protects it", () => {
+    assert.equal(ciRule({ "package.json": pkg, "docs/PROTECTED.txt": PROTECTS, ".github/workflows/ci.yml": ci("run: node scripts/verify.mjs --full") }), null);
+    const NO_TESTS = "the workflow no longer runs npm test";
+    for (const [why, step, protects] of [
+      ["not protected", "run: node scripts/verify.mjs --full", "AGENTS.md\n"],
+      ["package.json's unprotected verify entry", "run: npm run verify -- --full", PROTECTS],
+      ["without --full a clean checkout runs no tests", "run: node scripts/verify.mjs", PROTECTS],
+      ["another script", "run: node scripts/verify.mjs-lite --full", PROTECTS],
+      ["a comment runs nothing", "run: node scripts/rules-check.mjs  # npm test and node scripts/verify.mjs --full", PROTECTS],
+    ]) {
+      assert.equal(ciRule({ "package.json": pkg, "docs/PROTECTED.txt": protects, ".github/workflows/ci.yml": ci(step) }), NO_TESTS, why);
+    }
+    assert.equal(
+      ciRule({ "package.json": "{}", "docs/PROTECTED.txt": PROTECTS, ".github/workflows/ci.yml": ci("run: node scripts/verify.mjs --full") }),
+      "the workflow does not run any test suite",
+      "verify skips a missing test script, so the workflow still needs a test command",
+    );
+  });
+
+  it("this repository's CI runs verify on every OS and Claude Code no longer loads the Gemini routing", () => {
+    assert.match(readFileSync(path.join(ROOT, ".github", "workflows", "ci.yml"), "utf8"), /run: node scripts\/verify\.mjs --full/);
+    for (const rel of ["AGENTS.md", "CLAUDE.md", "docs/MODEL-RULES.md"]) {
+      assert.doesNotMatch(readFileSync(path.join(ROOT, rel), "utf8"), /invoke_subagent|flash_lite|Argon|Hydrogen/, rel);
+    }
+    assert.match(readFileSync(path.join(ROOT, "GEMINI.md"), "utf8"), /\.agents\/rules\/model-routing\.md/);
   });
 });
