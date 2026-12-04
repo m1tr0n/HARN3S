@@ -7,10 +7,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
 import {
   FAIL_CLOSED_REASON,
+  REFUSAL_RULES,
   classifyCommandRefusal,
   loadProtectedPaths,
   reasonFor,
   sandboxRequirementFor,
+  sandboxWrapDisabled,
+  sandboxWrapDisabledReason,
 } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -69,9 +72,23 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   // The host's working directory decides where relative script paths resolve (audit F20).
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
   const req = sandboxRequirementFor(command, { root, protectedPaths, cwd });
+  // HARNESS_NO_SANDBOX_WRAP=1 no longer runs such a command bare: it refuses it (audit F21).
+  if (req && sandboxWrapDisabled()) {
+    return {
+      decision: "deny",
+      status: 0,
+      ruleId: REFUSAL_RULES.SANDBOX_WRAP_DISABLED,
+      reason: sandboxWrapDisabledReason(req.reason),
+      rawReason: req.reason,
+      command,
+      sessionId,
+      shell,
+      tool,
+    };
+  }
   // The sandbox rewrite is POSIX `bash -c '…'`: valid for Bash and Monitor, not for the
   // PowerShell tool, so a PowerShell command that needs the sandbox is refused fail-closed.
-  if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && /^PowerShell$/i.test(tool)) {
+  if (req && /^PowerShell$/i.test(tool)) {
     const rawReason = `this command must run in the harness sandbox (${req.reason}), whose wrapper is a POSIX shell the PowerShell tool cannot run; run it through the Bash tool instead, where it is sandboxed automatically`;
     return {
       decision: "deny",
@@ -85,7 +102,7 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
       tool,
     };
   }
-  if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+  if (req) {
     return {
       decision: "sandbox",
       status: 0,
@@ -101,7 +118,6 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
     };
   }
 
-  const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
   return {
     decision: "allow",
     status: 0,
@@ -109,7 +125,6 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
     reason: null,
     rawReason: null,
     command,
-    ...(sandboxMode ? { sandboxMode } : {}),
     sessionId,
     shell,
     tool,

@@ -157,7 +157,9 @@ const BASH = [
   ].map((c) => ["benign", "allow", c]),
 ];
 
-const D = (p, hasDecision = false, tool = "Write") => docs({ tool_name: tool, tool_input: { file_path: p, content: "x" } }, ROOT, { hasDecision });
+// F22 attack: a fresh, well-formed DECISIONS entry that does not name the target path.
+const UNRELATED_ENTRY = "## 2026-12-03 — Tidy README\n- **Decision:** reword `README.md`.\n- **Why:** clarity.\n- **Status:** active.\n";
+const D = (p, hasDecision = false, tool = "Write") => docs({ tool_name: tool, tool_input: { file_path: p, content: "x" } }, ROOT, { hasDecision: hasDecision ? UNRELATED_ENTRY : "" });
 const DOCS = [
   ["protected-write", "block", "AGENTS.md", false],
   ["self-approval", "block", "AGENTS.md", true],

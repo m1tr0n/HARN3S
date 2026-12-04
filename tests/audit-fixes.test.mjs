@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
-import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, isTrustedRepoScript, pendingDecisionText } from "../harness/global/core.mjs";
+import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
+import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, hookDisableFindings, isTrustedRepoScript, pendingDecisionText } from "../harness/global/core.mjs";
 import { PARSE_LIMITS, visitCommand } from "../harness/global/shell-parser.mjs";
 import { evaluate as evaluateSessionStart, probeGuards } from "../.claude/hooks/session-start.mjs";
 import { claudeHooks } from "../scripts/install-global-harness.mjs";
@@ -137,5 +138,57 @@ describe("Audit 2026-12-03 fixes", () => {
     const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: ["guard-bash"] }).output;
     assert.match(out.systemMessage, /SELF-CHECK FAILED: guard-bash/);
     assert.equal(evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [] }).output.systemMessage, undefined);
+  });
+
+  it("F21: guard-docs refuses a settings write that disables hooks, even when the path is approved", () => {
+    const write = (file_path, content) => decideDocs({ tool_name: "Write", tool_input: { file_path, content } }, ROOT, { hasDecision: `\`${file_path}\`` });
+    assert.equal(write(".claude/settings.local.json", '{"disableAllHooks": true}').ruleId, REFUSAL_RULES.HOOKS_DISABLE);
+    assert.equal(write(".claude/settings.json", '{"env": {"HARNESS_NO_SANDBOX_WRAP": "1"}}').ruleId, REFUSAL_RULES.HOOKS_DISABLE);
+    assert.equal(write(".claude/settings.local.json", '{"permissions": {"allow": []}}').decision, "allow");
+    const edit = decideDocs({ tool_name: "Edit", tool_input: { file_path: "zcode.json", old_string: "x", new_string: '"enabled": false' } }, ROOT, { hasDecision: "`zcode.json`" });
+    assert.equal(edit.ruleId, REFUSAL_RULES.HOOKS_DISABLE);
+  });
+
+  it("F21: settings.local.json is protected and home Claude settings cannot be written from the shell", () => {
+    assert.equal(bash("printf '{}' > .claude/settings.local.json").ruleId, REFUSAL_RULES.PROTECTED_SHELL_MUTATION);
+    for (const cmd of ["printf x > ~/.claude/settings.json", "tee ~/.claude/settings.local.json < /dev/null", "cp x.json $HOME/.claude.json", `sed -i s/a/b/ ${os.homedir()}/.claude/settings.json`]) {
+      assert.equal(bash(cmd).ruleId, REFUSAL_RULES.PROTECTED_SHELL_MUTATION, cmd);
+    }
+    assert.notEqual(bash("cat ~/.claude/settings.json").decision, "deny");
+  });
+
+  it("F21: HARNESS_NO_SANDBOX_WRAP=1 refuses a command that needs the sandbox instead of running it bare", () => {
+    const before = process.env.HARNESS_NO_SANDBOX_WRAP;
+    process.env.HARNESS_NO_SANDBOX_WRAP = "1";
+    try {
+      const v = bash("node /tmp/evil.mjs");
+      assert.equal(v.decision, "deny");
+      assert.equal(v.ruleId, REFUSAL_RULES.SANDBOX_WRAP_DISABLED);
+      assert.equal(bash("git status").decision, "allow");
+    } finally {
+      if (before === undefined) delete process.env.HARNESS_NO_SANDBOX_WRAP; else process.env.HARNESS_NO_SANDBOX_WRAP = before;
+    }
+    assert.equal(bash("node /tmp/evil.mjs").decision, "sandbox");
+  });
+
+  it("F21: session start warns when settings or the environment switch guards off", () => {
+    const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [], hookDisable: [".claude/settings.local.json: disableAllHooks"] }).output;
+    assert.match(out.systemMessage, /SWITCHED OFF: \.claude\/settings\.local\.json: disableAllHooks/);
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f21-"));
+    try {
+      mkdirSync(path.join(ws, ".claude"));
+      writeFileSync(path.join(ws, ".claude", "settings.local.json"), '{"disableAllHooks": true}');
+      assert.ok(hookDisableFindings(ws).some((f) => f.includes("settings.local.json") && f.includes("disableAllHooks")));
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {
+    for (const file of ["harness/global/claude-global.mjs", "harness/global/agy-global.mjs"]) {
+      const src = readFileSync(path.join(ROOT, file), "utf8");
+      assert.doesNotMatch(src, /function hasPendingDecision/, file);
+      assert.match(src, /pendingDecisionText\(root\)/, file);
+      assert.match(src, /classifyWriteContent\(/, file);
+      assert.doesNotMatch(src, /HARNESS_NO_SANDBOX_WRAP/, file);
+    }
   });
 });

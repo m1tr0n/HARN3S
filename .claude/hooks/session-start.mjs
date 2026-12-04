@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
-import { updateJsonState } from "../../harness/global/core.mjs";
+import { hookDisableFindings, updateJsonState } from "../../harness/global/core.mjs";
 
 let recoverOrphanedVaults = null;
 try {
@@ -102,14 +102,19 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const guardWarning = broken.length
     ? `HARNESS GUARD SELF-CHECK FAILED: ${broken.join(", ")} did not refuse a known-bad call. These guards fail closed, so the tools they cover will be blocked until the cause is fixed (run \`node .claude/hooks/${broken[0]}.mjs < /dev/null\` to see the error). Tell the owner.`
     : "";
+  const disabled = Array.isArray(opts?.hookDisable) ? opts.hookDisable : [];
+  const disableWarning = disabled.length
+    ? `HARNESS GUARDS MAY BE SWITCHED OFF: ${disabled.join("; ")}. The harness never sets these itself (audit F21); tell the owner before doing anything else.`
+    : "";
+  const warning = [guardWarning, disableWarning].filter(Boolean).join("\n");
   return {
     status: 0,
     output: {
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.${guardWarning ? `\n${guardWarning}` : ""}`,
+        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.${warning ? `\n${warning}` : ""}`,
       },
-      ...(guardWarning ? { systemMessage: guardWarning } : {}),
+      ...(warning ? { systemMessage: warning } : {}),
     },
   };
 }
@@ -123,7 +128,11 @@ async function main() {
   const apiHealth = hasBackend ? await checkFastApiHealth() : undefined;
   let brokenGuards = [];
   try { brokenGuards = probeGuards(DEFAULT_ROOT); } catch { brokenGuards = ["guard self-check"]; }
-  const { output } = evaluate(payload, DEFAULT_ROOT, { brokenGuards, ...(apiHealth !== undefined ? { apiHealth } : {}) });
+  let hookDisable = [];
+  try { hookDisable = hookDisableFindings(DEFAULT_ROOT); } catch { hookDisable = []; }
+  if (process.env.HARNESS_NO_SANDBOX_WRAP === "1") hookDisable.push("environment: HARNESS_NO_SANDBOX_WRAP=1");
+  if (process.env.RULES_BASE_REF) hookDisable.push("environment: RULES_BASE_REF is set");
+  const { output } = evaluate(payload, DEFAULT_ROOT, { brokenGuards, hookDisable, ...(apiHealth !== undefined ? { apiHealth } : {}) });
   process.stdout.write(JSON.stringify(output));
 }
 

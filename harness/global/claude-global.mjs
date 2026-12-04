@@ -17,7 +17,7 @@
 // Claude Code's contract: a refusal is `hookSpecificOutput.permissionDecision: "deny"`;
 // `{}` lets the tool run. Any failure here prints `{}` — a broken global guard must
 // not stop work in every project on the machine.
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,14 +27,18 @@ import {
   REFUSAL_RULES,
   SECRET_READ,
   classifyCommandRefusal,
+  classifyWriteContent,
   classifyWriteRefusal,
   extractReadCandidates,
   gitLine,
   handoff,
   isSecretPath,
   loadProtectedPaths,
+  pendingDecisionText,
   reasonFor,
   sandboxRequirementFor,
+  sandboxWrapDisabled,
+  sandboxWrapDisabledReason,
 } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -141,26 +145,8 @@ const handoffInput = (event, input) => ({
   shell: "claude-code",
 });
 
-function hasPendingDecision(ws) {
-  try {
-    const decPath = path.join(ws, "docs", "DECISIONS.md");
-    if (!existsSync(decPath)) return false;
-    const text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
-    const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
-      cwd: ws,
-      encoding: "utf8",
-    });
-    const addedHeadings = [...diff.matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim());
-    if (addedHeadings.length === 0) return false;
-    const sections = text.split(/^(?=## )/m);
-    return addedHeadings.some((h) => {
-      const sec = sections.find((s) => s.split("\n")[0].trim() === h);
-      return sec && /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec);
-    });
-  } catch {
-    return false; /* fail-closed when git diff is unavailable */
-  }
-}
+/** New text a write would put into the file (Write content, Edit new_string, MultiEdit edits). */
+const newTextsOf = (inp) => [inp?.content, inp?.new_string, ...(Array.isArray(inp?.edits) ? inp.edits.map((e) => e?.new_string) : [])].filter((t) => typeof t === "string");
 
 export function handle(hook, input) {
   const t0 = performance.now();
@@ -195,14 +181,21 @@ export function handle(hook, input) {
             : null;
       const cwd = typeof input?.cwd === "string" && input.cwd ? input.cwd : undefined; // audit F20
       const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd }) : null;
-      if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1" && sandboxShellUnsupported(toolName)) {
+      if (req && sandboxWrapDisabled()) { // audit F21: no bare run of a command that needs the sandbox
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SANDBOX_WRAP_DISABLED, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
+        const res = denyRaw(sandboxWrapDisabledReason(req.reason));
+        if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
+        return res;
+      }
+      if (req && sandboxShellUnsupported(toolName)) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: SANDBOX_SHELL_UNSUPPORTED, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(sandboxShellReason(req.reason));
         if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
         return res;
       }
-      if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+      if (req) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "sandbox", reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);
         return {
@@ -215,9 +208,8 @@ export function handle(hook, input) {
           },
         };
       }
-      const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
       const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
-      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, auditRoot);
+      safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", command, durationMs: performance.now() - t0 }, auditRoot);
       return allowAnomaly?.warning
         ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: allowAnomaly.warning } }
         : {};
@@ -240,7 +232,8 @@ export function handle(hook, input) {
       const inputObj = input?.tool_input ?? input?.toolCall?.args ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
-      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => hasPendingDecision(root) });
+      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => pendingDecisionText(root) }) ||
+        classifyWriteContent(target, root, newTextsOf(inputObj));
       if (refusal) {
         const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, reason: refusal.reason, targetRel: target, durationMs: performance.now() - t0 }, root);

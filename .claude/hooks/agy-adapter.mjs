@@ -163,7 +163,7 @@ export function toAgyOutput(hook, child) {
       if (child.status === 2) return deny(String(child.stderr || "Refused by " + hook).trim());
       const specific = out?.hookSpecificOutput;
       if (specific?.permissionDecision === "deny") return deny(specific.permissionDecisionReason ?? "Refused by " + hook);
-      if (hook === "guard-bash" && specific?.updatedInput?.command && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+      if (hook === "guard-bash" && specific?.updatedInput?.command) {
         return deny(`${specific.permissionDecisionReason ?? "Sandboxed by harness"}. Rerun using: ${specific.updatedInput.command}`);
       }
       return allow;
@@ -330,7 +330,7 @@ export function handle(hook, raw) {
     let reason = "";
     if (isPre) {
       const spec = child.output?.hookSpecificOutput;
-      if (hook === "guard-bash" && spec?.updatedInput?.command && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+      if (hook === "guard-bash" && spec?.updatedInput?.command) {
         decision = "sandbox";
         reason = spec.permissionDecisionReason ?? "Sandboxed by harness";
       } else if (agyOut?.decision === "deny") {

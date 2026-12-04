@@ -30,6 +30,9 @@ const stateDir = () => path.join(harnessHome(), "state");
 export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it was refused and why, and change approach.";
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";
 export const reasonFor = (why) => `Refused by the harness: ${why}. ${REFUSAL_TAIL}`;
+/** `HARNESS_NO_SANDBOX_WRAP=1` refuses commands that need the sandbox instead of running them bare (audit F21). */
+export const sandboxWrapDisabled = () => process.env.HARNESS_NO_SANDBOX_WRAP === "1";
+export const sandboxWrapDisabledReason = (why) => reasonFor(`this command needs the harness sandbox (${why}), but HARNESS_NO_SANDBOX_WRAP=1 switches the sandbox off, so it is not run at all`);
 export const SECRET_READ = "that file holds secrets (.env, private key, credentials); ask the owner for the specific non-secret configuration instead";
 
 export const REFUSAL_RULES = Object.freeze({
@@ -313,6 +316,17 @@ const matchesProtectedPath = (token, target, root = null) => {
 };
 const findProtectedHit = (tok, protectedList, root) => protectedList.find((t) => matchesProtectedPath(tok, t, root)) ?? null;
 
+/** Claude Code settings in the home directory that can switch hooks off (audit F21); the shell may not write them. */
+const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude.json"];
+function homeHookFileHit(token) {
+  const home = os.homedir().replace(/\\/g, "/");
+  const raw = expandHomePath(stripNtfsArtifacts(String(token ?? "")).replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
+  if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
+  const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
+  const f = HOME_HOOK_FILES.find((p) => abs === path.join(home, p).replace(/\\/g, "/").toLowerCase());
+  return f ? `~/${f}` : null;
+}
+
 function parseCopyTargets(args) {
   let targetDir = null;
   const positional = [];
@@ -373,7 +387,7 @@ function parsePowerShellPathArgs(args) {
 function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
   const hitOf = (tok) => {
     const norm = deobfuscatePsToken(tok);
-    return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root);
+    return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root) || homeHookFileHit(norm);
   };
   const firstPosHit = (arr, skip = null) => {
     for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
@@ -727,7 +741,9 @@ export function classifyCommandRefusal(command, options = {}) {
         return {
           result: {
             ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION,
-            reason: `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
+            reason: protHit.startsWith("~/")
+              ? `${protHit} holds Claude Code settings that can switch harness hooks off; only the owner changes it, by hand`
+              : `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
           },
         };
       }

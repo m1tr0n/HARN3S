@@ -2,8 +2,6 @@
 // PreToolUse on Write|Edit. Blocks edits to paths listed in docs/PROTECTED.txt
 // unless a dated entry (`## YYYY-MM-DD — ...`) exists in docs/DECISIONS.md.
 // Exports `evaluate(payload, root)` for zero-spawn in-process execution.
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
@@ -66,7 +64,7 @@ export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   let refusal;
   try {
     const hasDecision = opts?.hasDecision !== undefined ? opts.hasDecision : () => decisionsEntryAdded(root);
-    refusal = classifyWriteRefusal(target, root, { hasDecision });
+    refusal = classifyWriteRefusal(target, root, { hasDecision }) || classifyWriteContent(target, root, newTextsOf(input));
   } catch {
     return {
       decision: "deny",

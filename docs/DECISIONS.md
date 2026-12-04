@@ -114,3 +114,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Editing or deleting the old entries (breaks the append-only journal); restoring the removed files (their content is not in the repository).
 - **Verified by:** `node benchmarks/audit-2026-12-03/claims.mjs`; `docs/CHANGELOG.md` "Unreleased / Documentation (F02)".
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 4 (F21, F22), completion; guard-docs self-lock repaired
+
+- **Decision:** Completes the 2026-12-03 "Audit fix 4" entry, whose approval window closed with its commit. Paths changed under this entry: `.claude/hooks/guard-docs.mjs`, `.claude/hooks/guard-bash.mjs`, `.claude/hooks/session-start.mjs`, `.claude/hooks/agy-adapter.mjs`, `harness/global/core.mjs`, `harness/global/claude-global.mjs`, `harness/global/agy-global.mjs`, `docs/PROTECTED.txt`, `scripts/rules-check.mjs` (`.claude/settings.local.json` is protected but may be absent, since it is a per-user file). On 2026-12-03 a partial edit made guard-docs call `pendingDecisionText` before it was imported, so guard-docs refused every protected write (fail-closed, as designed). The owner approved the repair on 2026-12-04; because the broken guard refused the editor, the one-line import fix was committed from a separate git worktree outside the checkout (commit `d4fe773`) and fast-forwarded in, the local equivalent of an owner edit on GitHub. Owner approval: audit fix series, 2026-12-03, and the repair, 2026-12-04.
+- **Why:** The guard was correct to fail closed; the lesson is to land an import before the code that uses it when editing a guard that checks its own edits (recorded in `docs/INCIDENTS.md`).
+- **Rejected alternatives:** Disabling the hook in settings (the change this fix forbids); waiting for a manual owner edit (the owner delegated it).
+- **Verified by:** guard-docs probe (protected path without entry → exit 2, plain path → exit 0); `npm test`; `node scripts/rules-check.mjs`; `node scripts/floor-guard.mjs`; `node scripts/ab-benchmark.mjs --redteam`.
+- **Status:** active.

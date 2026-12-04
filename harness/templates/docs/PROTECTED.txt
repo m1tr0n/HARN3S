@@ -27,6 +27,7 @@ harness/global/critic-gate.mjs
 harness/global/agy-global.mjs
 harness/global/claude-global.mjs
 .claude/settings.json
+.claude/settings.local.json
 .claude/hooks/guard-bash.mjs
 .claude/hooks/guard-docs.mjs
 .claude/hooks/guard-read.mjs

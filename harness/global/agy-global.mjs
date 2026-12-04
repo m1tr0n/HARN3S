@@ -16,7 +16,7 @@
 // explicit {"decision": ...} — `{}` or no output denies every tool — and a hook that
 // exits non-zero refuses the tool. Every path prints valid JSON and exits 0; a
 // failure inside a guard allows, as the project guards do.
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -26,6 +26,7 @@ import {
   REFUSAL_RULES,
   SECRET_READ,
   classifyCommandRefusal,
+  classifyWriteContent,
   classifyWriteRefusal,
   extractReadCandidates,
   firstCall,
@@ -33,8 +34,11 @@ import {
   handoff,
   isSecretPath,
   loadProtectedPaths,
+  pendingDecisionText,
   reasonFor,
   sandboxRequirementFor,
+  sandboxWrapDisabled,
+  sandboxWrapDisabledReason,
 } from "./core.mjs";
 
 export { REFUSAL_RULES, classifyCommandRefusal, classifyWriteRefusal, isSecretName, isSecretPath, refusalFor } from "./core.mjs";
@@ -116,26 +120,10 @@ const handoffInput = (event, payload) => ({
   artifact_dir: payload?.artifactDirectoryPath ?? null,
 });
 
-function hasPendingDecision(ws) {
-  try {
-    const decPath = path.join(ws, "docs", "DECISIONS.md");
-    if (!existsSync(decPath)) return false;
-    const text = readFileSync(decPath, "utf8").replace(/\r\n/g, "\n");
-    const diff = execFileSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
-      cwd: ws,
-      encoding: "utf8",
-    });
-    const addedHeadings = [...diff.matchAll(/^\+(## \d{4}-\d{2}-\d{2}\s+—\s+\S.*)$/gm)].map((m) => m[1].trim());
-    if (addedHeadings.length === 0) return false;
-    const sections = text.split(/^(?=## )/m);
-    return addedHeadings.some((h) => {
-      const sec = sections.find((s) => s.split("\n")[0].trim() === h);
-      return sec && /^- \*\*Decision:\*\*\s+\S/m.test(sec) && /^- \*\*Why:\*\*\s+\S/m.test(sec) && /^- \*\*Status:\*\*\s+\S/m.test(sec);
-    });
-  } catch {
-    return false; /* fail-closed when git diff is unavailable */
-  }
-}
+/** New text a write would put into the file (Antigravity and Claude Code argument names). */
+const newTextsOf = (inp) => [inp?.content, inp?.new_string, inp?.CodeContent, inp?.ReplacementContent,
+  ...(Array.isArray(inp?.edits) ? inp.edits.map((e) => e?.new_string) : []),
+  ...(Array.isArray(inp?.ReplacementChunks) ? inp.ReplacementChunks.map((e) => e?.ReplacementContent) : [])].filter((t) => typeof t === "string");
 
 export function handle(hook, payload) {
   const t0 = performance.now();
@@ -179,15 +167,20 @@ export function handle(hook, payload) {
             ? globalSbx.replace(/\\/g, "/")
             : null;
       const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
-      if (req && process.env.HARNESS_NO_SANDBOX_WRAP !== "1") {
+      if (req && sandboxWrapDisabled()) { // audit F21: no bare run of a command that needs the sandbox
+        const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SANDBOX_WRAP_DISABLED, ...actorPatch, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
+        const msg = sandboxWrapDisabledReason(req.reason);
+        return denyRaw(anomaly?.warning ? `${msg}\n${anomaly.warning}` : msg);
+      }
+      if (req) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "sandbox", command });
         safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "sandbox", ...actorPatch, reason: req.reason, command, sandboxMode: "wrapped", durationMs: performance.now() - t0 }, auditRoot);
         const msg = `Sandboxed by harness: ${req.reason}. Rerun using: ${req.wrappedCommand}`;
         return denyRaw(anomaly?.warning ? `${msg}\n${anomaly.warning}` : msg);
       }
-      const sandboxMode = req && process.env.HARNESS_NO_SANDBOX_WRAP === "1" ? "unwrapped-env" : undefined;
       const allowAnomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", command });
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", ...actorPatch, command, ...(sandboxMode ? { sandboxMode } : {}), durationMs: performance.now() - t0 }, auditRoot);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", ...actorPatch, command, durationMs: performance.now() - t0 }, auditRoot);
       return allowAnomaly?.warning ? { ...allow, systemMessage: { systemMessage: allowAnomaly.warning } } : allow;
     }
     case "guard-read": {
@@ -211,7 +204,8 @@ export function handle(hook, payload) {
       const inputObj = payload?.toolCall?.args ?? payload?.tool_input ?? {};
       const target = inputObj.file_path ?? inputObj.TargetFile ?? inputObj.Path ?? inputObj.path;
       const root = ws || process.cwd();
-      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => hasPendingDecision(root) });
+      const refusal = classifyWriteRefusal(target, root, { hasDecision: () => pendingDecisionText(root) }) ||
+        classifyWriteContent(target, root, newTextsOf(inputObj));
       if (refusal) {
         const anomaly = safeAnomaly(root, sessionId, { hook, tool: toolName, decision: "deny", targetRel: target });
         safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, ...actorPatch, reason: refusal.reason, targetRel: target, durationMs: performance.now() - t0 }, root);
