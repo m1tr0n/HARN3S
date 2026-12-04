@@ -20,8 +20,9 @@ Updated: 2026-12-04
 - Fix 18 (F29): `sandbox-run --net-registry`, strict-exec installs reach registries only (403/200/`EACCES` here). Installs still fail on sandbox file rules: owner decision in BACKLOG.
 - Fix 19 (F33): PowerShell sandbox via `pwsh -EncodedCommand` on Linux/macOS; Windows still refused (owner decision); `start`, `& $x` now refused.
 
+- Fix 18b–18d (F36): macOS Seatbelt aborted every command; cause = read of `/` itself (CI bisect). Run 47327271989: all 3 OSes green, fix 18 passes in `darwin-seatbelt`.
+
 ## 🔄 In progress
-- F36 macOS Seatbelt SIGABRT: fix 18c profile + CI diagnostics; read the macOS job log if it fails.
 - Owner said yes to fast-forwarding `main` (at f7226f1), but the agent's push to `main` was refused by the session's permission classifier: the owner pushes it, or allows it. Owner steps: branch protection needs GitHub Pro or a public repo (F13, API 403), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker

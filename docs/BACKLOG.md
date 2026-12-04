@@ -20,7 +20,7 @@
 - [x] F33 follow-up: short-name checks on a real Windows runner (fix 15, `win-shortnames.mjs` in the Windows CI job; 32/32 in run 47311392136).
 - [x] F33 follow-up: PowerShell-native sandbox wrapper on Linux/macOS (fix 19, `pwsh -EncodedCommand` under `sandbox-run`; opaque cmdlets and `& $x` stay refused).
 - [ ] Owner decision: Windows PowerShell commands that need the sandbox stay refused (`SANDBOX_SHELL_UNSUPPORTED`). Wrapping them would run `iex (iwr …)` under a user-space-only sandbox with the agent's rights; the alternative is WSL2 or a container (`ADOPT.md`).
-- [ ] F36: confirm the Seatbelt profile on `macos-latest` (fix 18c); if it still aborts, add the operation the logged denials name.
+- [x] F36: Seatbelt start-up on `macos-latest` (fix 18d: read of the literal `/`; run 47327271989 green).
 - [x] F19 follow-up: detect weakened assertions (fix 16: `ASSERTION_REMOVED`, `ASSERTION_TAUTOLOGY`).
 - [ ] F19 follow-up: weakened matchers (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`) and in-file Rust `#[cfg(test)]` modules are not caught; mutation testing would be the full answer.
 
