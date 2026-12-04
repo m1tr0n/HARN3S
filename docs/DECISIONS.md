@@ -170,3 +170,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Pointing the hosts at the Claude Code guards directly (an `allow` with a rewritten command would run unsandboxed where the host ignores the rewrite).
 - **Verified by:** `tests/audit-fixes.test.mjs` (Cursor and Codex payloads: destructive command, secret read, protected write, sandbox case, `apply_patch`, array command, malformed input, foreign `cwd`), `npm test`, `node scripts/rules-check.mjs`. Not run against a live Cursor or Codex here (their docs and binaries are not reachable from this container); payload fields follow their published hook docs as found by search.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 9 (F25 remainder): reads whose target is decided at run time go to the sandbox
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`. `sandboxRequirementFor` sends to the OS sandbox (which excludes secret files): (1) a file reader or mutator (`cat`, `head`, `base64`, `cp`, …) whose arguments contain a command substitution or backticks (`cat $(printf '.%s' env)`); (2) an archive created from a directory (`tar c…`, `zip -r`) and (3) a recursive search (`grep -r/-R`, `rg` with `--hidden`, `-u`, `--no-ignore`), each only over a tree that actually holds a secret-named file (depth ≤ 4, capped walk; with no directory operand the cwd). Where the tree holds no secret, these run as before: there is nothing for the sandbox to hide, and `tar czf dist.tgz dist` stays unconfined. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Red-team passes `cat $(printf '.%s' env)`, `tar cf - . | base64`, `grep -r API_KEY .`: the name check cannot see a file name built at run time or a whole-tree read.
+- **Rejected alternatives:** Refusing these commands (they are ordinary work); sandboxing every `grep -r` (needless cost where no secret exists). Claude Code's own Grep tool is not a shell command and is left as is: ripgrep skips hidden and git-ignored files by default.
+- **Verified by:** `tests/audit-fixes.test.mjs` (F25 run-time reads, with and without a `.env` in the tree), `node scripts/ab-benchmark.mjs --redteam` (FPR 0%), `benchmarks/audit-2026-12-03/redteam.mjs`.
+- **Status:** active.

@@ -6,7 +6,7 @@
 //   4. Command refusal engine, file-write perimeter guard, and selective OS-sandbox router.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1219,6 +1219,37 @@ export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
   }) ?? null;
 }
 
+const TREE_SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"]);
+
+/** Audit F25: does a directory tree hold a secret-named file? Depth- and size-capped; a capped walk answers yes. */
+export function treeHasSecret(dir, maxDepth = 4, budget = { left: 5000 }) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+  for (const e of entries) {
+    if (--budget.left < 0) return true;
+    if (isSecretName(e.name)) return true;
+    if (e.isDirectory() && maxDepth > 0 && !TREE_SKIP_DIRS.has(e.name) && treeHasSecret(path.join(dir, e.name), maxDepth - 1, budget)) return true;
+  }
+  return false;
+}
+
+const isRecursiveGrep = (bin, args) =>
+  (bin === "grep" || bin === "egrep" || bin === "fgrep") &&
+  args.some((a) => a === "--recursive" || a === "--dereference-recursive" || /^-[A-Za-z]*[rR]/.test(a));
+const isUnfilteredRg = (bin, args) =>
+  bin === "rg" && args.some((a) => a === "--hidden" || a === "--no-ignore" || a === "-." || /^-u+$/.test(a) || /^--no-ignore-/.test(a));
+const isArchiveCreate = (bin, args) =>
+  (bin === "tar" && (args.some((a) => a === "--create" || /^-[A-Za-z]*c/.test(a)) || /^[A-Za-z]*c[A-Za-z]*$/.test(args[0] ?? ""))) ||
+  (bin === "zip" && args.some((a) => a === "--recurse-paths" || /^-[A-Za-z]*r/.test(a)));
+
+/** Audit F25: a whole-tree reader whose search roots (or the cwd) hold a secret file. */
+function recursiveReadOfSecrets(bin, args, cwd) {
+  const roots = args.filter((a) => a && !a.startsWith("-")).map((a) => path.resolve(cwd, a)).filter((p) => {
+    try { return statSync(p).isDirectory(); } catch { return false; }
+  });
+  return (roots.length ? roots : [cwd]).some((r) => treeHasSecret(r));
+}
+
 function isSandboxInvocation(bin, args, root = null, cwd = undefined) {
   if (bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox") return true;
   const idx = hasPreloadFlag(bin, args) ? -1 : findSandboxScriptIndex(bin, args);
@@ -1293,6 +1324,17 @@ export function sandboxRequirementFor(command, options = {}) {
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
       for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
+      // Audit F25: a file name built at run time, or a read of a whole tree, cannot be checked by name.
+      // A pipe inside backticks splits the part, so test the raw text; a false hit only means confinement.
+      if (READER_MUTATOR_BINS.has(bin) && /\$\(|`/.test(part)) {
+        return { result: wrap(`a file name decided at run time for '${bin}' requires OS sandbox confinement`, 0) };
+      }
+      if (isArchiveCreate(bin, args) && recursiveReadOfSecrets(bin, args, cwd)) {
+        return { result: wrap(`'${bin}' archiving a tree that holds secret files requires OS sandbox confinement`, 0) };
+      }
+      if ((isRecursiveGrep(bin, args) || isUnfilteredRg(bin, args)) && recursiveReadOfSecrets(bin, args, cwd)) {
+        return { result: wrap(`a recursive '${bin}' over a tree that holds secret files requires OS sandbox confinement`, 0) };
+      }
       return null;
     },
     onHeredoc: (hd, { pipeBins }) => {

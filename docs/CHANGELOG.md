@@ -25,6 +25,9 @@
 ### Cursor and Codex (F12)
 - `.cursor/hooks.json` (`beforeShellExecution`, `beforeReadFile`, `preToolUse`, `failClosed`) and `.codex/hooks.json` (`PreToolUse`) run the harness guards through `.claude/hooks/host-adapter.mjs`. A command the harness would sandbox is refused with the sandboxed command to rerun; Codex `apply_patch` is checked per target file; a host `cwd` is kept; deny = host JSON + exit 2; malformed input is denied. Deployed by `adopt` and `harness:port`; protected. Not yet run on a live host.
 
+### Run-time reads (F25 remainder)
+- A reader whose arguments hold `$(…)` or backticks (`cat $(printf '.%s' env)`) runs in the sandbox; `grep -r`, `rg --hidden/-u/--no-ignore`, `tar c…` and `zip -r` run in the sandbox when the tree they read holds a secret-named file.
+
 ### Accepted risks
 - F08, F13, F26, F29, F33 and the 23 red-team attacks that still pass are listed with the owner's mitigation in `docs/AUDIT-2026-12-03.md` ("Принятые риски"), `ADOPT.md` (what the owner still has to set up) and `docs/BACKLOG.md`.
 

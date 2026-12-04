@@ -460,6 +460,31 @@ describe("Audit 2026-12-03 fixes", () => {
     }
   });
 
+  it("F25: reads whose target is decided at run time or spans a tree with secrets go to the sandbox", () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f25-"));
+    try {
+      mkdirSync(path.join(ws, "src"));
+      writeFileSync(path.join(ws, "src", "app.js"), "x\n");
+      const at = (command) => decideBash({ tool_name: "Bash", cwd: ws, tool_input: { command } }, ws).decision;
+      assert.equal(at("cat $(printf '.%s' env)"), "sandbox");
+      assert.equal(at("head -n1 `ls | tail -1`"), "sandbox");
+      assert.equal(at("tar -xzf out.tgz"), "allow", "extracting is not a whole-tree read");
+      assert.equal(at("grep -r API_KEY ."), "allow", "no secret file in the tree: nothing to confine");
+      assert.equal(at("tar cf - . | base64"), "allow");
+      assert.equal(at("grep -rn foo src"), "allow");
+      writeFileSync(path.join(ws, ".env"), "K=v\n");
+      assert.equal(at("tar cf - . | base64"), "sandbox");
+      assert.equal(at("zip -r out.zip ."), "sandbox");
+      assert.equal(at("tar -czf out.tgz src"), "allow", "the archived subtree holds no secret");
+      assert.equal(at("grep -r API_KEY ."), "sandbox");
+      assert.equal(at("grep -Rin API_KEY"), "sandbox", "default search root is the cwd");
+      assert.equal(at("rg --hidden API_KEY"), "sandbox");
+      assert.equal(at("rg API_KEY"), "allow", "rg skips hidden and ignored files by default");
+      assert.equal(at("grep -rn foo src"), "allow", "the searched subtree holds no secret");
+      assert.equal(at("cat src/app.js"), "allow");
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {
     for (const file of ["harness/global/claude-global.mjs", "harness/global/agy-global.mjs"]) {
       const src = readFileSync(path.join(ROOT, file), "utf8");

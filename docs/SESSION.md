@@ -13,8 +13,10 @@ Updated: 2026-12-04
 
 - Fix 8 F12: Cursor and Codex hooks via `.claude/hooks/host-adapter.mjs` (unit-tested, no live host).
 
+- Fix 9 F25 remainder: run-time file names and whole-tree reads of trees with secrets go to the sandbox (red-team 22/155).
+
 ## 🔄 In progress
-- Remaining red-team secret reads with run-time names (`cat $(…)`, `tar | base64`, `grep -r`). Owner steps: merge to `main` (F08), branch protection (F13), `git config core.hooksPath .githooks` in this clone (session-start warns).
+- None. Owner steps: merge to `main` (F08), branch protection (F13), live check of Cursor/Codex hooks (F12), `git config core.hooksPath .githooks` in each new clone (set in this one).
 
 ## ⏸ Blocker
 - None.
