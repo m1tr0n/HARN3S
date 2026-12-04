@@ -7,14 +7,16 @@ Updated: 2026-12-04
 - Owner approved the fix series ("Даю согласие на запись в защищённых файлах"). Fix 1 F30/F31 (050a3b0), fix 2 F09 fail-closed hooks (b03be8d), fix 3 F20 realpath trust (0129d90). Tests: `tests/audit-fixes.test.mjs`.
 - guard-docs self-lock repaired (d4fe773, owner-approved, committed from a separate worktree; DECISIONS 2026-12-04).
 
+- Fix 4 F21/F22 (3360b7b); fix 5 F28/F32 (realpath + glob, builtin protected list).
+
 ## 🔄 In progress
-- Fix 4 F21/F22 completion under DECISIONS 2026-12-04: guard-docs content check, `~/.claude/settings*.json` + `~/.claude.json` shell refusal, HARNESS_NO_SANDBOX_WRAP → deny `SANDBOX_WRAP_DISABLED`, claude-global/agy-global use `pendingDecisionText`, `.claude/settings.local.json` in PROTECTED.txt, session-start warning. Then fixes 5 (F28/F32, `tests/pending/fix5.test.mjs`), 6 (F01/F18, `tests/pending/fix6.test.mjs`), 7 (rest), report status. Each pending DECISIONS entry must name every protected file it edits (F22 rule).
+- Fix 6 F01/F18 (`tests/pending/fix6.test.mjs`), then fix 7 (rest), report status. Each pending DECISIONS entry must name every protected file it edits (F22 rule).
 
 ## ⏸ Blocker
 - None.
 
 ## ❌ Problem
-- Open critical until fixed: F01/F18 (port/adopt overwrite guards, adopt auto-unlocks), F28 (symlink/glob to protected file), F32 (no PROTECTED.txt → nothing protected).
+- Open critical until fixed: F01/F18 (port/adopt overwrite guards, adopt auto-unlocks).
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).

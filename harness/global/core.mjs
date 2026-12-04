@@ -6,7 +6,7 @@
 //   4. Command refusal engine, file-write perimeter guard, and selective OS-sandbox router.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -139,8 +139,18 @@ export function updateJsonState(filePath, mutator, fallback = {}) {
 }
 
 /** Reads non-comment repository-relative paths listed in `docs/PROTECTED.txt`. */
+/** Harness control files that stay protected when `docs/PROTECTED.txt` is missing or unreadable (audit F32). */
+export const BUILTIN_PROTECTED = Object.freeze([
+  "AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/PROTECTED.txt", "docs/MODEL-RULES.md",
+  ".claude/settings.json", ".claude/settings.local.json", "zcode.json", ".agents/hooks.json",
+  ...["guard-bash", "guard-docs", "guard-read", "agy-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
+  ...["core", "shell-parser", "audit", "claude-global", "agy-global", "critic-gate"].map((m) => `harness/global/${m}.mjs`),
+  ...["rules-check", "project-rules", "floor-guard", "sandbox-run", "adopt", "harness-sync", "install-global-harness"].map((s) => `scripts/${s}.mjs`),
+  ".githooks/pre-commit", ".github/workflows/ci.yml",
+]);
+
 export function loadProtectedPaths(root) {
-  try { return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.replace(/#.*/, "").trim()).filter(Boolean); } catch { return []; }
+  try { return readFileSync(path.join(root, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.replace(/#.*/, "").trim()).filter(Boolean); } catch { return [...BUILTIN_PROTECTED]; }
 }
 
 // --- 2. Secrets Classification ----------------------------------------------
@@ -310,11 +320,73 @@ function isProtectedGitPath(token, root = null) {
   return m ? m[1] : null;
 }
 
-const matchesProtectedPath = (token, target, root = null) => {
-  const rel = resolveRelToken(token, root);
-  return rel ? rel.replace(/\/+$/, "").toLowerCase() === target.toLowerCase() : false;
+/** Real path of `abs`, resolving symlinks through its deepest existing ancestor (the rest is appended as is). */
+export function realpathThroughAncestor(abs, depth = 0) {
+  let cur = path.resolve(abs);
+  const rest = [];
+  for (;;) {
+    try { return path.join(realpathSync(cur), ...rest); } catch {}
+    // A dangling symlink still names its future target.
+    try {
+      if (depth < 40 && lstatSync(cur).isSymbolicLink()) return realpathThroughAncestor(path.join(path.resolve(path.dirname(cur), readlinkSync(cur)), ...rest), depth + 1);
+    } catch {}
+    const up = path.dirname(cur);
+    if (up === cur) return path.resolve(abs);
+    rest.unshift(path.basename(cur));
+    cur = up;
+  }
+}
+
+const GLOB_CHARS_RE = /[*?[]/;
+/** Shell glob (`*`, `?`, `[...]`) over a workspace-relative path to an anchored, case-insensitive RegExp. */
+function globToRegExp(glob) {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") out += "[^/]*";
+    else if (c === "?") out += "[^/]";
+    else if (c === "[") {
+      const end = glob.indexOf("]", i + 2);
+      if (end < 0) { out += "\\["; continue; }
+      let cls = glob.slice(i + 1, end);
+      if (cls.startsWith("!")) cls = `^${cls.slice(1)}`;
+      out += `[${cls.replace(/\\/g, "\\\\")}]`;
+      i = end;
+    } else out += c.replace(/[.+^${}()|\\/\]]/g, "\\$&");
+  }
+  return new RegExp(`^${out}$`, "i");
+}
+
+/**
+ * Workspace-relative forms a shell token can name: the lexical path, its real path (symlinks
+ * resolved, audit F28), or, for a glob token, a RegExp over workspace-relative paths.
+ */
+function tokenTargets(token, root) {
+  const raw = stripNtfsArtifacts(token);
+  if (!raw || raw.startsWith("-")) return { rels: [], glob: null };
+  const norm = raw.replace(/\\/g, "/");
+  if (GLOB_CHARS_RE.test(norm)) {
+    if (!root) return { rels: [], glob: null };
+    const relGlob = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
+    return { rels: [], glob: relGlob.startsWith("..") ? null : globToRegExp(relGlob) };
+  }
+  const rels = [];
+  const lexical = resolveRelToken(token, root);
+  if (lexical) rels.push(lexical.replace(/\/+$/, "").toLowerCase());
+  if (root) {
+    try {
+      const real = path.relative(realpathThroughAncestor(root), realpathThroughAncestor(path.resolve(root, norm))).split(path.sep).join("/").toLowerCase();
+      if (real && !rels.includes(real)) rels.push(real);
+    } catch {}
+  }
+  return { rels, glob: null };
+}
+
+const findProtectedHit = (tok, protectedList, root) => {
+  const { rels, glob } = tokenTargets(tok, root);
+  if (glob) return protectedList.find((t) => glob.test(t.replace(/^\.\//, ""))) ?? null;
+  return rels.length ? protectedList.find((t) => rels.includes(t.replace(/^\.\//, "").toLowerCase())) ?? null : null;
 };
-const findProtectedHit = (tok, protectedList, root) => protectedList.find((t) => matchesProtectedPath(tok, t, root)) ?? null;
 
 /** Claude Code settings in the home directory that can switch hooks off (audit F21); the shell may not write them. */
 const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude.json"];
@@ -408,7 +480,8 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
   };
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
-    if (bin === "mv") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
+    // `mv` removes the source name; `ln` gives a protected file a second, unprotected name (audit F28).
+    if (bin === "mv" || bin === "ln") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
     if (targetDir) return hitOf(targetDir) || joinedHit(targetDir, positional);
     if (positional.length >= 2) { const dst = positional[positional.length - 1]; return (bin === "mv" ? null : hitOf(dst)) || joinedHit(dst, positional.slice(0, -1)); }
     return bin === "ln" && positional.length === 1 ? hitOf(baseBin(positional[0])) : null;
@@ -802,13 +875,26 @@ export function classifyWriteRefusal(target, root, { hasDecision = false } = {})
   const brainRelRaw = path.relative(path.resolve(os.homedir(), ".gemini", "antigravity", "brain"), absTarget);
   const brainRel = brainRelRaw.split(path.sep).join("/");
   if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretPath(absTarget)) return null;
-  const relRaw = path.relative(baseRoot, absTarget), rel = relRaw.split(path.sep).join("/");
-  if (rel.startsWith("..") || path.isAbsolute(relRaw) || path.posix.isAbsolute(rel)) {
+  const relRaw = path.relative(baseRoot, absTarget);
+  const outside = (r, raw) => r.startsWith("..") || path.isAbsolute(raw) || path.posix.isAbsolute(r);
+  // A symlink may point the write elsewhere: check the real path as well (audit F28).
+  let realRelRaw = relRaw;
+  try { realRelRaw = path.relative(realpathThroughAncestor(baseRoot), realpathThroughAncestor(absTarget)); } catch {}
+  const lexRel = relRaw.split(path.sep).join("/"), realRel = realRelRaw.split(path.sep).join("/");
+  if (outside(lexRel, relRaw) || outside(realRel, realRelRaw)) {
     return {
       ruleId: REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE,
-      reason: `Blocked: ${target} is outside the workspace root (${baseRoot}); modifying host or global harness files is refused.`,
+      reason: `Blocked: ${target} is outside the workspace root (${baseRoot})${outside(lexRel, relRaw) ? "" : " through a symlink"}; modifying host or global harness files is refused.`,
     };
   }
+  for (const rel of lexRel === realRel ? [lexRel] : [lexRel, realRel]) {
+    const refusal = classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot);
+    if (refusal) return refusal;
+  }
+  return null;
+}
+
+function classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot) {
   if (GIT_INTERNAL_RE.test(rel)) {
     return {
       ruleId: REFUSAL_RULES.WRITE_GIT_INTERNAL,
@@ -879,8 +965,11 @@ const HOOK_DISABLE_RE = /disableAllHooks|HARNESS_NO_SANDBOX_WRAP|RULES_BASE_REF|
 /** Refuses new text for a hook-control file that switches guards off, approval or not (audit F21). */
 export function classifyWriteContent(target, root, texts = []) {
   const baseRoot = root ? path.resolve(root) : process.cwd();
-  const rel = path.relative(baseRoot, path.resolve(baseRoot, stripNtfsArtifacts(String(target ?? "")).replace(/\\/g, "/"))).split(path.sep).join("/");
-  if (!HOOK_CONTROL_FILE_RE.test(rel)) return null;
+  const abs = path.resolve(baseRoot, stripNtfsArtifacts(String(target ?? "")).replace(/\\/g, "/"));
+  let realRel = "";
+  try { realRel = path.relative(realpathThroughAncestor(baseRoot), realpathThroughAncestor(abs)).split(path.sep).join("/"); } catch {}
+  const rel = [path.relative(baseRoot, abs).split(path.sep).join("/"), realRel].find((r) => HOOK_CONTROL_FILE_RE.test(r));
+  if (!rel) return null;
   const hit = texts.map((t) => String(t ?? "")).join("\n").match(HOOK_DISABLE_RE);
   return hit ? { ruleId: REFUSAL_RULES.HOOKS_DISABLE, reason: `Blocked: writing \`${hit[0]}\` into ${rel} would switch harness guards off; only the owner may do that, by hand` } : null;
 }

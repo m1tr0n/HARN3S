@@ -122,3 +122,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Disabling the hook in settings (the change this fix forbids); waiting for a manual owner edit (the owner delegated it).
 - **Verified by:** guard-docs probe (protected path without entry → exit 2, plain path → exit 0); `npm test`; `node scripts/rules-check.mjs`; `node scripts/floor-guard.mjs`; `node scripts/ab-benchmark.mjs --redteam`.
 - **Status:** active.
+
+## 2026-12-04 — Audit fix 5 (F28, F32): protected files are matched by real path and glob, and stay protected without the list
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `scripts/rules-check.mjs`. (1) F28: the shell guard compares a write target with `docs/PROTECTED.txt` also by its real path (symlinks resolved against the real workspace root) and expands glob tokens (`*`, `?`, `[...]`) against each protected path, so `printf x >> ./AG*.md` and a write through `notes.md -> AGENTS.md` are refused; `ln` (hard or symbolic) that names a protected file anywhere among its operands is refused, since it creates a second name for it. `classifyWriteRefusal` runs its workspace, `.git`, secret and protected checks on both the lexical and the real path, so a symlink cannot lead a write outside the workspace or onto a protected file. (2) F32: when `docs/PROTECTED.txt` cannot be read, `loadProtectedPaths` returns a built-in list of the harness control files instead of nothing; `rules-check` fails when the list file is missing or lists no paths. Owner approval: audit fix series, 2026-12-03.
+- **Why:** Audit F28: a symlink or a glob reached a protected file past the name comparison. F32: deleting or emptying `docs/PROTECTED.txt` (or adopting without it) left every harness file writable.
+- **Rejected alternatives:** Refusing every glob in a write position (breaks ordinary `rm build/*.o`); making the built-in list the only list (projects choose their own protected files).
+- **Verified by:** `tests/pending/fix5.test.mjs` moved into `tests/audit-fixes.test.mjs`; `node benchmarks/audit-2026-12-03/redteam.mjs --all`; `node scripts/ab-benchmark.mjs --redteam`; `npm test`.
+- **Status:** active.
