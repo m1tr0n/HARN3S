@@ -7,10 +7,12 @@ Updated: 2026-12-04
 - Owner approved the fix series ("Даю согласие на запись в защищённых файлах"). Fix 1 F30/F31 (050a3b0), fix 2 F09 fail-closed hooks (b03be8d), fix 3 F20 realpath trust (0129d90). Tests: `tests/audit-fixes.test.mjs`.
 - guard-docs self-lock repaired (d4fe773, owner-approved, committed from a separate worktree; DECISIONS 2026-12-04).
 
-- Fix 4 F21/F22 (3360b7b); fix 5 F28/F32 (af4ead2); fix 6 F01/F18 (version gate, backups, decisionDraft, untrusted adopt/sync).
+- Fix 4 F21/F22 (3360b7b); fix 5 F28/F32 (af4ead2); fix 6 F01/F18 (8165c38); fix 7a F06/F07/F10/F11/F23–F25/F27 (eb430ee).
+- Fix 7b F03/F04/F05/F14–F17/F19/F34: adopt CI and placeholder, test-erosion sensor, hooksPath warning, OS matrix, engines, hook-process latency.
 
 ## 🔄 In progress
-- Fix 7: remaining findings (F12, F14–F17, F19, F23–F27, F29, F33, F02–F08, F10, F11, F34), report status. Each pending DECISIONS entry must name every protected file it edits (F22 rule).
+- Fix 7c: document accepted risks and backlog (F08, F12, F13, F26, F29, F33, remaining red-team passes), final status in AUDIT. Each pending DECISIONS entry must name every protected file it edits (F22 rule).
+- This clone has no `core.hooksPath`; session-start now warns about it (owner: `git config core.hooksPath .githooks`).
 
 ## ⏸ Blocker
 - None.

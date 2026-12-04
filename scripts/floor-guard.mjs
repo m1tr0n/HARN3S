@@ -632,6 +632,84 @@ export function scanDiff(diffText, options = {}) {
   return violations;
 }
 
+// Audit F19: one test case per match (JS/TS, Python, Go, Rust, Dart). `.skip`/`.only` are TEST_SKIP_OR_ONLY's job.
+const TEST_CASE_RES = [
+  /(?:^|[^\w.$])(?:it|test|testWidgets)(?:\.each\s*\([^)]*\)\s*)?\s*\(/g,
+  /^\s*(?:async\s+)?def\s+test_?\w*\s*\(/g,
+  /^\s*func\s+Test\w*\s*\(/g,
+  /#\[(?:tokio::)?test\]/g,
+];
+
+const countTestCases = (lines) => {
+  let n = 0;
+  for (const line of lines) for (const re of TEST_CASE_RES) n += (line.match(re) || []).length;
+  return n;
+};
+
+/** Text added to docs/DECISIONS.md by this diff (the entry that may approve removing a test). */
+function addedDecisionText(diffText) {
+  const out = [];
+  let inDecisions = false;
+  for (const rawLine of String(diffText ?? "").split(/\r?\n/)) {
+    if (rawLine.startsWith("+++ ")) { inDecisions = rawLine.slice(4).trim() === "b/docs/DECISIONS.md"; continue; }
+    if (inDecisions && rawLine.startsWith("+")) out.push(rawLine.slice(1));
+  }
+  return out.join("\n");
+}
+
+/**
+ * Audit F19: refuses a diff that deletes a test file or lowers the number of test cases in one,
+ * unless a DECISIONS entry added in the same change names that file.
+ */
+export function scanTestErosion(diffText, options = {}) {
+  const decisionText = `${addedDecisionText(diffText)}\n${options.decisionText ?? ""}`;
+  const files = new Map();
+  let cur = null;
+  let oldPath = null;
+  for (const rawLine of String(diffText ?? "").split(/\r?\n/)) {
+    if (rawLine.startsWith("diff --git ")) { cur = null; oldPath = null; continue; }
+    if (rawLine.startsWith("--- ")) { const p = rawLine.slice(4).trim(); oldPath = p === "/dev/null" ? null : p.replace(/^a\//, ""); continue; }
+    if (rawLine.startsWith("+++ ")) {
+      const p = rawLine.slice(4).trim();
+      const deleted = p === "/dev/null";
+      const rel = deleted ? oldPath : p.replace(/^b\//, "");
+      cur = rel && isTestFilePath(rel) && CODE_EXT.test(rel) ? rel : null;
+      if (cur && !files.has(cur)) files.set(cur, { removed: [], added: [], deleted: false });
+      if (cur && deleted) files.get(cur).deleted = true;
+      continue;
+    }
+    if (!cur || rawLine.startsWith("@@")) continue;
+    if (rawLine.startsWith("-")) files.get(cur).removed.push(rawLine.slice(1));
+    else if (rawLine.startsWith("+")) files.get(cur).added.push(rawLine.slice(1));
+  }
+  const violations = [];
+  for (const [file, f] of files) {
+    const lost = countTestCases(f.removed) - countTestCases(f.added);
+    if (!f.deleted && lost <= 0) continue;
+    if (decisionText.includes(file)) continue;
+    violations.push({
+      file,
+      rule: "TEST_REMOVED",
+      message: f.deleted
+        ? "Deleted a test file without a DECISIONS entry naming it"
+        : `Removed ${lost} test case(s) without a DECISIONS entry naming this file`,
+      snippet: (f.removed.find((l) => countTestCases([l]) > 0) ?? f.removed[0] ?? "").trim().replace(/\s+/g, " ").slice(0, 100),
+    });
+  }
+  return violations;
+}
+
+function decisionsDiffText(root, staged) {
+  const args = staged
+    ? ["diff", "--cached", "--unified=0", "--no-color", "--", "docs/DECISIONS.md"]
+    : ["diff", process.env.RULES_BASE_REF || "HEAD", "--unified=0", "--no-color", "--", "docs/DECISIONS.md"];
+  try {
+    return addedDecisionText(execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 }));
+  } catch {
+    return "";
+  }
+}
+
 const SINGLE_LINE_COMMENT_RE = /^\s*(?:\/\/|#)/;
 const COMMENTED_CODE_SYNTAX_RE =
   /(?:;\s*$|^\s*(?:\/\/|#)\s*(?:const|let|var|function|return|if|for|while|def|class|import|from)\b)/;
@@ -733,6 +811,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const hasDecision = hasDatedDecisionInRepo(ROOT, stagedOnly);
     const violations = [
       ...scanDiff(diff, { root: ROOT, staged: stagedOnly, hasDecision }),
+      ...scanTestErosion(diff, { decisionText: decisionsDiffText(ROOT, stagedOnly) }),
       ...(stagedOnly ? [] : scanUntrackedFiles(ROOT, { hasDecision })),
     ];
 

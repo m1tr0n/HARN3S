@@ -47,8 +47,10 @@ export function detectProjectStack(targetDir, overrideStack = "auto") {
 
   let stack = String(overrideStack || "auto").toLowerCase();
   if (stack === "auto") {
-    if (exists("pyproject.toml") || exists("requirements.txt") || exists("setup.py") || exists("Pipfile")) stack = "python";
+    // Audit F16: a root package.json wins over a lone requirements.txt (often tooling next to a JS app).
+    if (exists("pyproject.toml") || exists("setup.py") || exists("Pipfile")) stack = "python";
     else if (exists("package.json")) stack = "node";
+    else if (exists("requirements.txt")) stack = "python";
     else if (exists("go.mod")) stack = "go";
     else if (exists("Cargo.toml")) stack = "rust";
     else if (exists("pubspec.yaml")) stack = "flutter";
@@ -106,8 +108,49 @@ export function detectProjectStack(targetDir, overrideStack = "auto") {
     stack: "generic",
     manifests,
     stackSummary: "Generic repository (customize stack & verification commands in AGENTS.md)",
-    commands: { test: "node scripts/ab-benchmark.mjs --redteam", lint: null, typecheck: null },
+    // Audit F14: an explicit, visible placeholder instead of a command that tests nothing of the project.
+    commands: { test: TEST_PLACEHOLDER_COMMAND, lint: null, typecheck: null },
   };
+}
+
+export const TEST_PLACEHOLDER_COMMAND =
+  'echo "::warning::harness:test-placeholder - no test suite yet; replace this with the project test command in AGENTS.md and .github/workflows/ci.yml"';
+
+const MANIFEST_STACKS = [
+  ["package.json", "node"], ["pyproject.toml", "python"], ["requirements.txt", "python"], ["setup.py", "python"],
+  ["go.mod", "go"], ["Cargo.toml", "rust"], ["pubspec.yaml", "flutter"],
+];
+const SKIP_DIRS = new Set(["node_modules", "vendor", "dist", "build", "target", "out", "coverage", "venv", "__pycache__"]);
+
+/** Audit F16: manifests below the root (workspaces, services/*) that the root CI does not test. */
+export function discoverSubprojects(targetDir, maxDepth = 3) {
+  const target = path.resolve(targetDir);
+  const found = [];
+  const walk = (rel, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try { entries = readdirSync(path.join(target, rel), { withFileTypes: true }); } catch { return; }
+    if (rel) {
+      const names = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
+      const hit = MANIFEST_STACKS.find(([m]) => names.has(m));
+      if (hit) found.push({ dir: rel.split(path.sep).join("/"), stack: hit[1], manifest: hit[0] });
+    }
+    for (const e of entries) {
+      if (e.isDirectory() && !e.name.startsWith(".") && !SKIP_DIRS.has(e.name)) walk(path.join(rel, e.name), depth + 1);
+    }
+  };
+  walk("", 0);
+  return found.sort((a, b) => a.dir.localeCompare(b.dir));
+}
+
+/** Audit F17: the install step each stack's tests need on a clean runner. */
+function nodeInstallStep(target) {
+  const has = (f) => existsSync(path.join(target, f));
+  if (has("pnpm-lock.yaml")) return ["      - run: corepack enable && pnpm install --frozen-lockfile"];
+  if (has("yarn.lock")) return ["      - run: corepack enable && yarn install"];
+  if (has("bun.lockb") || has("bun.lock")) return ["      - uses: oven-sh/setup-bun@v2", "      - run: bun install --frozen-lockfile"];
+  if (has("package-lock.json") || has("npm-shrinkwrap.json")) return ["      - run: npm ci"];
+  return ["      - run: npm install"];
 }
 
 export function discoverProjectSpecs(targetDir) {
@@ -134,7 +177,7 @@ export function discoverProjectSpecs(targetDir) {
   return [...new Set(found)].sort();
 }
 
-function buildStackCiWorkflow(stackInfo) {
+function buildStackCiWorkflow(stackInfo, target) {
   const steps = [
     "      - uses: actions/checkout@v4",
     "        with:",
@@ -143,50 +186,27 @@ function buildStackCiWorkflow(stackInfo) {
     "        with:",
     "          node-version: 24",
   ];
+  // Audit F17: install what the tests need; audit F15: run exactly the command AGENTS.md names.
+  const has = (f) => existsSync(path.join(target, f));
   if (stackInfo.stack === "python") {
-    steps.push(
-      "      - uses: actions/setup-python@v5",
-      "        with:",
-      '          python-version: "3.11"',
-      "      - run: node scripts/rules-check.mjs",
-      "      - run: node scripts/floor-guard.mjs",
-      "      - run: pip install pytest && pytest"
-    );
+    steps.push("      - uses: actions/setup-python@v5", "        with:", '          python-version: "3.12"');
+    if (has("requirements.txt")) steps.push("      - run: pip install -r requirements.txt");
+    if (has("pyproject.toml") || has("setup.py")) steps.push("      - run: pip install -e .");
+    steps.push("      - run: pip install pytest");
   } else if (stackInfo.stack === "node") {
-    steps.push(
-      "      - run: if [ -f package-lock.json ]; then npm ci; fi",
-      "      - run: npm run rules:check",
-      "      - run: node scripts/floor-guard.mjs",
-      "      - run: npm test"
-    );
+    steps.push(...nodeInstallStep(target));
   } else if (stackInfo.stack === "go") {
-    steps.push(
-      "      - uses: actions/setup-go@v5",
-      "        with:",
-      '          go-version: "1.23"',
-      "      - run: node scripts/rules-check.mjs",
-      "      - run: node scripts/floor-guard.mjs",
-      "      - run: go test ./..."
-    );
+    steps.push("      - uses: actions/setup-go@v5", "        with:", "          go-version-file: go.mod");
   } else if (stackInfo.stack === "rust") {
-    steps.push(
-      "      - run: node scripts/rules-check.mjs",
-      "      - run: node scripts/floor-guard.mjs",
-      "      - run: cargo test"
-    );
+    steps.push("      - uses: dtolnay/rust-toolchain@stable");
   } else if (stackInfo.stack === "flutter") {
-    steps.push(
-      "      - run: node scripts/rules-check.mjs",
-      "      - run: node scripts/floor-guard.mjs",
-      "      - run: flutter test"
-    );
-  } else {
-    steps.push(
-      "      - run: node scripts/rules-check.mjs",
-      "      - run: node scripts/floor-guard.mjs",
-      "      - run: node scripts/ab-benchmark.mjs --redteam"
-    );
+    steps.push("      - uses: subosito/flutter-action@v2", "        with:", "          channel: stable", "      - run: flutter pub get");
   }
+  steps.push(
+    "      - run: node scripts/rules-check.mjs",
+    "      - run: node scripts/floor-guard.mjs",
+    `      - run: ${stackInfo.commands.test}`
+  );
   return [
     "name: CI",
     "",
@@ -234,6 +254,7 @@ export async function adoptProject({
   mkdirSync(target, { recursive: true });
   const discoveredSpecs = discoverProjectSpecs(target);
   const stackInfo = detectProjectStack(target, stack);
+  const subprojects = discoverSubprojects(target);
   const today = new Date().toISOString().slice(0, 10);
   const templateVars = {
     DATE: today,
@@ -417,7 +438,7 @@ export async function adoptProject({
   const ciPath = safeDst(".github/workflows/ci.yml");
   if (!existsSync(ciPath) || forceTemplates) {
     mkdirSync(path.dirname(ciPath), { recursive: true });
-    writeAtomicText(ciPath, buildStackCiWorkflow(stackInfo), 0o644);
+    writeAtomicText(ciPath, buildStackCiWorkflow(stackInfo, target), 0o644);
     scaffolded.push(".github/workflows/ci.yml");
   } else {
     preserved.push(".github/workflows/ci.yml");
@@ -432,6 +453,8 @@ export async function adoptProject({
       const starter = JSON.parse(readFileSync(path.join(templatesDir, "package.starter.json"), "utf8"));
       const nextScripts = { ...(pkg.scripts || {}) };
       for (const [k, v] of Object.entries(starter.scripts || {})) {
+        // Audit F15: the starter `test` runs the harness's own suite, which adoption does not copy.
+        if (k === "test") continue;
         if (!(k in nextScripts)) {
           nextScripts[k] = v;
           updatedPackageScripts.push(k);
@@ -526,14 +549,35 @@ export async function adoptProject({
     errors: rulesReport.resultsJSON.errors,
   };
 
+  // Audit F14: a failed adoption says which checks failed instead of a bare ok:false.
+  const failures = [];
+  if (!linkOk) failures.push("scripts/link-agent-skills.mjs failed");
+  if (!smokeOk) failures.push(`refusal smoke test did not deny \`git reset --hard\`${smokeReason ? ` (${smokeReason})` : ""}`);
+  for (const e of rulesCheck.errors || []) failures.push(`rules-check: ${e.name} — ${e.error}`);
+  const tailoringSteps = [];
+  if (stackInfo.commands.test === TEST_PLACEHOLDER_COMMAND) {
+    tailoringSteps.push({
+      file: "AGENTS.md",
+      action: "Replace the harness:test-placeholder test command (also in .github/workflows/ci.yml) with the project's real test suite.",
+    });
+  }
+  if (subprojects.length) {
+    tailoringSteps.push({
+      file: ".github/workflows/ci.yml",
+      action: `Add test jobs for subprojects the root CI does not run: ${subprojects.map((s) => `${s.dir} (${s.stack})`).join(", ")}.`,
+    });
+  }
+
   return {
-    ok: linkOk && smokeOk && rulesCheck.ok,
+    ok: failures.length === 0,
+    ...(failures.length ? { reason: `adoption checks failed: ${failures.join("; ")}` } : {}),
     targetDir: target,
     sourceRepo: srcRoot,
     gitInitialized,
     bootstrapGlobal: Boolean(bootstrapGlobal),
     detectedStack: stackInfo.stack,
     detectedCommands: stackInfo.commands,
+    subprojects,
     discoveredSpecs,
     copiedCount: copied.length,
     overwritten: copied,
@@ -548,6 +592,7 @@ export async function adoptProject({
     smokeReason,
     rulesCheck,
     tailoringSteps: [
+      ...tailoringSteps,
       {
         file: "AGENTS.md",
         action: "Update stack, build/test/lint commands, and project-specific invariants from discovered specs.",

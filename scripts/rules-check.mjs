@@ -226,8 +226,10 @@ export function createUniversalChecks(root = ROOT) {
         if (!s.includes("rules:check") && !s.includes("rules-check.mjs")) {
           return "the workflow no longer runs rules:check";
         }
-        const hasPython = exists("backend/tests") || exists("pyproject.toml") || exists("requirements.txt");
         const hasPkg = exists("package.json");
+        // Audit F16: a root package.json wins over a lone requirements.txt, as in adopt's stack detection.
+        const hasPython = exists("backend/tests") || exists("pyproject.toml") || exists("setup.py") ||
+          (exists("requirements.txt") && !hasPkg);
         let hasPkgTest = false;
         if (hasPkg) {
           try {
@@ -240,7 +242,8 @@ export function createUniversalChecks(root = ROOT) {
         if (hasPython && !s.includes("pytest")) {
           return "the workflow no longer runs pytest";
         }
-        if (!hasPkgTest && !hasPython && !/(?:npm test|node --test|pytest|go test|cargo test|flutter test)/.test(s)) {
+        // Audit F14: `harness:test-placeholder` is the visible stand-in adopt writes for a project with no suite yet.
+        if (!hasPkgTest && !hasPython && !/(?:npm test|node --test|pytest|go test|cargo test|flutter test|harness:test-placeholder)/.test(s)) {
           return "the workflow does not run any test suite";
         }
         return null;

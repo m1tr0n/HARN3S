@@ -45,6 +45,18 @@ const GUARD_PROBES = [
   ["guard-read", { tool_name: "Read", tool_input: { file_path: ".env" } }],
   ["guard-docs", { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }],
 ];
+/** Audit F03: `.githooks/pre-commit` does nothing unless git is pointed at it. Returns a problem or null. */
+export function hooksPathProblem(root = DEFAULT_ROOT) {
+  if (!existsSync(path.join(root, ".githooks", "pre-commit"))) return null;
+  const opts = { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 5000 };
+  if (spawnSync("git", ["rev-parse", "--git-dir"], opts).status !== 0) return null; // not a repository
+  const res = spawnSync("git", ["config", "--get", "core.hooksPath"], opts);
+  if (res.error || (res.status !== 0 && res.status !== 1)) return null;
+  const value = String(res.stdout || "").trim().replace(/[\\/]+$/, "");
+  if (value === ".githooks" || (value && path.resolve(root, value) === path.resolve(root, ".githooks"))) return null;
+  return `core.hooksPath is ${value ? `\`${value}\`` : "unset"}, not \`.githooks\``;
+}
+
 export function probeGuards(root = DEFAULT_ROOT) {
   const broken = [];
   for (const [hook, payload] of GUARD_PROBES) {
@@ -106,7 +118,10 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const disableWarning = disabled.length
     ? `HARNESS GUARDS MAY BE SWITCHED OFF: ${disabled.join("; ")}. The harness never sets these itself (audit F21); tell the owner before doing anything else.`
     : "";
-  const warning = [guardWarning, disableWarning].filter(Boolean).join("\n");
+  const hooksWarning = opts?.hooksPathWarning
+    ? `PRE-COMMIT HOOK NOT ACTIVE: ${opts.hooksPathWarning}. Commits skip the rule and Floor Guard checks until the owner runs \`git config core.hooksPath .githooks\`.`
+    : "";
+  const warning = [guardWarning, disableWarning, hooksWarning].filter(Boolean).join("\n");
   return {
     status: 0,
     output: {
@@ -132,7 +147,11 @@ async function main() {
   try { hookDisable = hookDisableFindings(DEFAULT_ROOT); } catch { hookDisable = []; }
   if (process.env.HARNESS_NO_SANDBOX_WRAP === "1") hookDisable.push("environment: HARNESS_NO_SANDBOX_WRAP=1");
   if (process.env.RULES_BASE_REF) hookDisable.push("environment: RULES_BASE_REF is set");
-  const { output } = evaluate(payload, DEFAULT_ROOT, { brokenGuards, hookDisable, ...(apiHealth !== undefined ? { apiHealth } : {}) });
+  let hooksPathWarning = null;
+  try { hooksPathWarning = hooksPathProblem(DEFAULT_ROOT); } catch { hooksPathWarning = null; }
+  const { output } = evaluate(payload, DEFAULT_ROOT, {
+    brokenGuards, hookDisable, hooksPathWarning, ...(apiHealth !== undefined ? { apiHealth } : {}),
+  });
   process.stdout.write(JSON.stringify(output));
 }
 

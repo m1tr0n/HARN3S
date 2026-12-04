@@ -7,7 +7,8 @@ import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideRead } from "../.claude/hooks/guard-read.mjs";
 import { REFUSAL_RULES, classifyCommandRefusal, classifyWriteContent, classifyWriteRefusal, decisionCoversPath, hookDisableFindings, isTrustedRepoScript, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
 import { PARSE_LIMITS, visitCommand } from "../harness/global/shell-parser.mjs";
-import { evaluate as evaluateSessionStart, probeGuards } from "../.claude/hooks/session-start.mjs";
+import { evaluate as evaluateSessionStart, hooksPathProblem, probeGuards } from "../.claude/hooks/session-start.mjs";
+import { scanTestErosion } from "../scripts/floor-guard.mjs";
 import { claudeHooks } from "../scripts/install-global-harness.mjs";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -337,6 +338,77 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.equal(ok.decision, "allow");
     const out = evaluateBash({ tool_name: "Bash", tool_input: { command: "node /tmp/x.mjs" } }, ROOT, { audit: false }).output;
     assert.match(out.hookSpecificOutput.additionalContext, /whole command ran in the harness sandbox/);
+  });
+
+  it("F14/F15/F16/F17: adoption passes its own checks on generic, no-git, node-without-test and monorepo projects", async () => {
+    const fixtures = {
+      generic: { "README.md": "# demo\n" },
+      nodeNoTest: { "package.json": JSON.stringify({ name: "demo", version: "1.0.0", scripts: { build: "echo build" } }) },
+      monorepo: {
+        "package.json": JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"] }),
+        "requirements.txt": "requests\n", "services/api/go.mod": "module api\n\ngo 1.23\n", "packages/web/package.json": "{\"name\":\"web\"}",
+      },
+    };
+    for (const [name, files] of Object.entries(fixtures)) {
+      const ws = mkdtempSync(path.join(os.tmpdir(), `harness-${name}-`));
+      try {
+        for (const [rel, text] of Object.entries(files)) { mkdirSync(path.dirname(path.join(ws, rel)), { recursive: true }); writeFileSync(path.join(ws, rel), text); }
+        const res = await adoptProject({ targetDir: ws, sourceRepo: ROOT });
+        assert.equal(res.ok, true, `${name}: ${res.reason ?? ""} ${JSON.stringify(res.rulesCheck?.errors ?? [])}`);
+        const ci = readFileSync(path.join(ws, ".github", "workflows", "ci.yml"), "utf8");
+        const agents = readFileSync(path.join(ws, "AGENTS.md"), "utf8");
+        assert.ok(agents.includes(res.detectedCommands.test), `${name}: AGENTS.md names the test command`);
+        assert.ok(ci.includes(res.detectedCommands.test), `${name}: CI runs the test command AGENTS.md names`);
+        if (name === "nodeNoTest") {
+          const pkg = JSON.parse(readFileSync(path.join(ws, "package.json"), "utf8"));
+          assert.equal(pkg.scripts.test, undefined, "no test script pointing at a file that was not copied");
+          assert.match(ci, /npm ci|npm install/);
+        }
+        if (name === "generic") assert.match(ci, /harness:test-placeholder/);
+        if (name === "monorepo") {
+          assert.equal(res.detectedStack, "node");
+          for (const sub of ["services/api", "packages/web"]) assert.ok(res.subprojects.some((s) => s.dir === sub), sub);
+        }
+      } finally { rmSync(ws, { recursive: true, force: true }); }
+    }
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f14-reason-"));
+    try {
+      mkdirSync(path.join(ws, ".github", "workflows"), { recursive: true });
+      writeFileSync(path.join(ws, ".github", "workflows", "ci.yml"), "name: CI\non: push\njobs: {}\n");
+      const res = await adoptProject({ targetDir: ws, sourceRepo: ROOT });
+      assert.equal(res.ok, false);
+      assert.match(res.reason, /rules-check: CI still runs the rule checks/);
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it("F19: Floor Guard refuses deleted tests and a shrinking test count unless DECISIONS names the file", () => {
+    const del = "diff --git a/tests/a.test.mjs b/tests/a.test.mjs\n--- a/tests/a.test.mjs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-it(\"a\", () => {});\n-it(\"b\", () => {});\n";
+    assert.equal(scanTestErosion(del)[0]?.rule, "TEST_REMOVED");
+    const shrink = "diff --git a/tests/a.test.mjs b/tests/a.test.mjs\n--- a/tests/a.test.mjs\n+++ b/tests/a.test.mjs\n@@ -1,2 +1,1 @@\n it(\"a\", () => {});\n-it(\"b\", () => {});\n";
+    assert.equal(scanTestErosion(shrink)[0]?.rule, "TEST_REMOVED");
+    const py = "diff --git a/tests/test_x.py b/tests/test_x.py\n--- a/tests/test_x.py\n+++ b/tests/test_x.py\n@@ -1,4 +1,2 @@\n-def test_one():\n-    assert x == 1\n";
+    assert.equal(scanTestErosion(py)[0]?.rule, "TEST_REMOVED");
+    const moved = `${shrink}diff --git a/tests/b.test.mjs b/tests/b.test.mjs\n--- a/tests/b.test.mjs\n+++ b/tests/b.test.mjs\n@@ -1 +1,2 @@\n+it("b", () => {});\n`;
+    assert.equal(scanTestErosion(moved).length, 1, "a test moved to another file still shrinks a.test.mjs");
+    const named = `${shrink}diff --git a/docs/DECISIONS.md b/docs/DECISIONS.md\n--- a/docs/DECISIONS.md\n+++ b/docs/DECISIONS.md\n@@ -1 +1,3 @@\n+## 2026-12-04 — Drop flaky test\n+- **Decision:** remove case b from \`tests/a.test.mjs\`.\n`;
+    assert.equal(scanTestErosion(named).length, 0);
+    const grow = "diff --git a/tests/a.test.mjs b/tests/a.test.mjs\n--- a/tests/a.test.mjs\n+++ b/tests/a.test.mjs\n@@ -1 +1,2 @@\n+it(\"c\", () => {});\n";
+    assert.equal(scanTestErosion(grow).length, 0);
+  });
+
+  it("F03: session start warns when the pre-commit hook is not active", () => {
+    const out = evaluateSessionStart({}, ROOT, { audit: false, brokenGuards: [], hooksPathWarning: "core.hooksPath is not .githooks" }).output;
+    assert.match(out.systemMessage, /pre-commit/i);
+    assert.equal(typeof hooksPathProblem, "function");
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f03-"));
+    try {
+      mkdirSync(path.join(ws, ".githooks"));
+      writeFileSync(path.join(ws, ".githooks", "pre-commit"), "#!/bin/sh\n");
+      execFileSync("git", ["init", "-q"], { cwd: ws });
+      assert.match(String(hooksPathProblem(ws)), /core\.hooksPath/);
+      execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd: ws });
+      assert.equal(hooksPathProblem(ws), null);
+    } finally { rmSync(ws, { recursive: true, force: true }); }
   });
 
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {
