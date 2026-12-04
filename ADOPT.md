@@ -27,6 +27,12 @@ What `adopt.mjs` does deterministically (zero external dependencies):
 - Scaffolds missing governance docs and subagents from `harness/templates/` with today's date (`YYYY-MM-DD`) **without overwriting existing domain docs**; safely merges missing harness scripts into an existing `package.json` without touching existing dependencies or scripts.
 - Links skills, runs the `agy-adapter.mjs` refusal smoke test, runs `rules-check.mjs`, and prints the JSON **Agent Tailoring Manifest**.
 
+**Re-adopting or porting into a project that already has the harness** (`adopt.mjs` again, or `node scripts/harness-sync.mjs --apply-project .`):
+- The installed version (`harness/global/VERSION`) is compared with the source; an older or unversioned source is refused unless the owner passes `--allow-downgrade`.
+- Every harness file whose content changes is first copied to `.harness-backup/<timestamp>/` (listed as `backupDir` in the manifest; `.harness-backup/` is git-ignored).
+- `adopt.mjs` does **not** write an approval entry into `docs/DECISIONS.md`. It prints the entry as `decisionDraft`, naming the replaced paths; the owner reviews the diff and adds it.
+- Both scripts run inside the harness sandbox when an agent starts them (protected files are read-only there), so replacing harness files in an adopted project is an owner step.
+
 ---
 
 ## Step 2: Tailor to the User's Project Plan (AI Agent Phase)

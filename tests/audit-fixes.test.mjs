@@ -10,7 +10,10 @@ import { claudeHooks } from "../scripts/install-global-harness.mjs";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { adoptProject } from "../scripts/adopt.mjs";
+import { applyHarnessToProject } from "../scripts/harness-sync.mjs";
 
 const ROOT = process.cwd();
 const bash = (command, tool = "Bash") => decideBash({ tool_name: tool, tool_input: { command } }, ROOT);
@@ -190,6 +193,11 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.equal(bash("printf x > docs/PROTECTE[CD].txt").decision, "deny");
     assert.equal(bash("printf x >> ./notes*.md").decision, "allow");
     assert.equal(bash("rm build/*.o").decision, "allow");
+    // An invalid bracket class must not crash the guard into a fail-closed refusal.
+    const sedOnProtected = bash("sed -i.orig '12s|\\[--dry-run\\]|[--dry-run] [--allow-downgrade]|' scripts/harness-sync.mjs");
+    assert.equal(sedOnProtected.ruleId, REFUSAL_RULES.PROTECTED_SHELL_MUTATION);
+    assert.equal(bash("printf x > '[z-a]'").decision, "allow");
+    assert.equal(bash("printf x > docs/[P]ROTECTED.txt").decision, "deny");
     const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f28-"));
     try {
       mkdirSync(path.join(ws, "docs"), { recursive: true });
@@ -214,6 +222,62 @@ describe("Audit 2026-12-03 fixes", () => {
       for (const p of ["AGENTS.md", "docs/PROTECTED.txt", ".claude/settings.json", ".claude/settings.local.json", "harness/global/core.mjs", ".claude/hooks/guard-bash.mjs"]) assert.ok(list.includes(p), p);
       assert.equal(classifyWriteRefusal("AGENTS.md", ws, { hasDecision: false })?.ruleId, REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION);
     } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it("F18: re-adopting backs files up and never writes an approval entry itself", async () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f18-"));
+    const git = (...args) => execFileSync("git", args, { cwd: ws, stdio: "pipe" });
+    try {
+      writeFileSync(path.join(ws, "pyproject.toml"), '[project]\nname = "demo"\nversion = "0.1.0"\n');
+      git("init", "-q");
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+      assert.equal((await adoptProject({ targetDir: ws, sourceRepo: ROOT })).ok, true);
+      git("add", "-A");
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--no-verify", "-m", "adopt");
+      writeFileSync(path.join(ws, "harness", "global", "core.mjs"), "// locally changed\n");
+      const before = readFileSync(path.join(ws, "docs", "DECISIONS.md"), "utf8");
+      const res = await adoptProject({ targetDir: ws, sourceRepo: ROOT });
+      assert.equal(readFileSync(path.join(ws, "docs", "DECISIONS.md"), "utf8"), before);
+      assert.match(String(res.decisionDraft ?? ""), /^## \d{4}-\d{2}-\d{2} — /m);
+      assert.match(String(res.decisionDraft), /`harness\/global\/core\.mjs`/);
+      assert.ok(res.backupDir && existsSync(path.join(res.backupDir, "harness", "global", "core.mjs")));
+      assert.equal(readFileSync(path.join(res.backupDir, "harness", "global", "core.mjs"), "utf8"), "// locally changed\n");
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it("F01/F18: a newer installed harness is not replaced by an older source", async () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-f01-"));
+    try {
+      writeFileSync(path.join(ws, "pyproject.toml"), '[project]\nname = "demo"\nversion = "0.1.0"\n');
+      assert.equal((await adoptProject({ targetDir: ws, sourceRepo: ROOT })).ok, true);
+      assert.equal(readFileSync(path.join(ws, "harness", "global", "VERSION"), "utf8"), readFileSync(path.join(ROOT, "harness", "global", "VERSION"), "utf8"));
+      writeFileSync(path.join(ws, "harness", "global", "VERSION"), "99.0.0\n");
+      const res = await adoptProject({ targetDir: ws, sourceRepo: ROOT });
+      assert.equal(res.ok, false);
+      assert.match(String(res.reason), /downgrade/i);
+      const port = applyHarnessToProject({ targetDir: ws, sourceRepo: ROOT });
+      assert.equal(port.ok, false);
+      assert.match(String(port.reason), /downgrade/i);
+      assert.equal(readFileSync(path.join(ws, "harness", "global", "VERSION"), "utf8"), "99.0.0\n");
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it("importing install-global-harness installs nothing (tests import claudeHooks)", () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "harness-home-"));
+    try {
+      const env = { ...process.env, HOME: home, USERPROFILE: home };
+      delete env.AGENT_HARNESS_HOME;
+      const r = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(path.join(ROOT, "scripts", "install-global-harness.mjs"))});`], { env, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(existsSync(path.join(home, ".agent-harness")), false);
+      assert.equal(existsSync(path.join(home, ".claude", "settings.json")), false);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("F18: adopt and harness-sync are no longer trusted by the shell guard", () => {
+    assert.equal(bash("node scripts/adopt.mjs --target ../x").decision, "sandbox");
+    assert.equal(bash("node scripts/harness-sync.mjs --apply-project .").decision, "sandbox");
+    assert.equal(bash("node scripts/rules-check.mjs").decision, "allow");
   });
 
   it("F22: the global Claude and Antigravity write guards use the path-naming approval", () => {

@@ -16,3 +16,4 @@ dist/
 build/
 *.log
 .agents/teamwork/
+.harness-backup/

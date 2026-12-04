@@ -19,7 +19,11 @@ const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
 const SYNC_URL = new URL("./harness-sync.mjs", import.meta.url);
+const VERSION_URL = existsSync(new URL("./version.mjs", import.meta.url))
+  ? new URL("./version.mjs", import.meta.url)
+  : new URL("../harness/global/version.mjs", import.meta.url);
 const { HOME, writeAtomicText } = await import(CORE_URL);
+const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
 const { PROJECT_SCRIPTS, UNIVERSAL_SKILLS, resolveRepoDir } = await import(SYNC_URL);
 
 const defaultHarnessHome = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
@@ -214,6 +218,7 @@ export async function adoptProject({
   bootstrapGlobal = false,
   stack = "auto",
   forceTemplates = false,
+  allowDowngrade = false,
 } = {}) {
   const target = path.resolve(targetDir);
   const srcRoot = resolveSourceRepo(sourceRepo);
@@ -221,6 +226,10 @@ export async function adoptProject({
   if (!existsSync(templatesDir)) {
     return { ok: false, reason: `harness/templates not found in sourceRepo: ${srcRoot}` };
   }
+  // Audit F01/F18: never replace a newer installed harness with an older one silently.
+  const downgrade = existsSync(target) ? downgradeRefusal(srcRoot, target, { allowDowngrade }) : null;
+  if (downgrade) return { ok: false, reason: downgrade, targetDir: target, sourceRepo: srcRoot };
+  const backupDir = backupDirFor(target);
 
   mkdirSync(target, { recursive: true });
   const discoveredSpecs = discoverProjectSpecs(target);
@@ -281,19 +290,10 @@ export async function adoptProject({
     }
     return path.join(target, ...segs);
   };
-  /** Keeps a one-time `<file>.pre-harness.bak` of a non-identical, pre-existing file before the harness overwrites it. */
+  /** Copies a pre-existing, different file to `.harness-backup/<timestamp>/` before the harness overwrites it (audit F18). */
   const backupIfForeign = (dstRel, dstAbs, nextContent) => {
-    try {
-      const cur = readFileSync(dstAbs);
-      if (Buffer.compare(cur, Buffer.from(nextContent)) === 0) return;
-      const bakAbs = safeDst(`${dstRel}.pre-harness.bak`);
-      if (!existsSync(bakAbs)) {
-        copyFileSync(dstAbs, bakAbs);
-        backedUp.push(`${dstRel}.pre-harness.bak`);
-      }
-    } catch (err) {
-      if (/^adopt:/.test(String(err?.message))) throw err;
-    }
+    safeDst(path.relative(target, path.join(backupDir, dstRel)));
+    if (backupIfChanged(target, dstRel, nextContent, backupDir)) backedUp.push(path.relative(target, path.join(backupDir, dstRel)).split(path.sep).join("/"));
   };
 
   const listMjs = (relDir) => {
@@ -343,6 +343,7 @@ export async function adoptProject({
     overwrite: true,
   });
   copyFileRel(path.join(srcRoot, ".githooks", "pre-commit"), ".githooks/pre-commit", { overwrite: true });
+  copyFileRel(path.join(srcRoot, VERSION_FILE), VERSION_FILE, { overwrite: true });
 
   for (const skill of UNIVERSAL_SKILLS) {
     const rel = `.agents/skills/${skill}`;
@@ -457,30 +458,22 @@ export async function adoptProject({
     }
   }
 
-  // 5. If target had a committed DECISIONS.md and protected files were touched, append adoption ADR
+  // 5. Re-adoption over a committed DECISIONS.md: draft the approval entry for the owner, never write it
+  //    (audit F18: a self-written entry would unlock every protected file until the next commit).
   const hasHeadCommit = spawnSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: target, stdio: "pipe" }).status === 0;
+  let decisionDraft = null;
   if (hasHeadCommit && preserved.includes("docs/DECISIONS.md")) {
-    const decDiff = spawnSync("git", ["diff", "--unified=0", "HEAD", "--", "docs/DECISIONS.md"], {
-      cwd: target,
-      encoding: "utf8",
-      stdio: "pipe",
-    }).stdout || "";
-    if (!/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(decDiff)) {
-      const decAbs = safeDst("docs/DECISIONS.md");
-      const existingDec = readFileSync(decAbs, "utf8");
-      const adoptionEntry = [
-        "",
-        `## ${today} — Adopt Universal OO-Harness v5.4`,
-        "",
-        "- **Decision:** Deployed Universal OO-Harness v5.4 executable guards, hooks, RLM slicer, and verification suite.",
-        "- **Why:** Enforce zero-trust command/write/secret guards and mechanical rule checks across shells.",
-        "- **Rejected alternatives:** Relying on unguarded prompts without pre-tool hooks or `rules:check`.",
-        "- **Verified by:** `node scripts/rules-check.mjs` and `.claude/hooks/agy-adapter.mjs` smoke test.",
-        "- **Status:** active.",
-        "",
-      ].join("\n");
-      writeAtomicText(decAbs, existingDec.replace(/\n*$/, "\n") + adoptionEntry, 0o644);
-    }
+    const version = readFileSync(path.join(srcRoot, VERSION_FILE), "utf8").trim();
+    const named = copied.filter((rel) => !rel.startsWith(".agents/skills/")).map((rel) => `\`${rel}\``).join(", ");
+    decisionDraft = [
+      `## ${today} — Adopt Universal OO-Harness ${version}`,
+      "",
+      `- **Decision:** Deploy Universal OO-Harness ${version} executable guards, hooks and verification suite. Paths replaced: ${named}.`,
+      "- **Why:** Enforce zero-trust command/write/secret guards and mechanical rule checks across shells.",
+      "- **Rejected alternatives:** Relying on unguarded prompts without pre-tool hooks or `rules:check`.",
+      "- **Verified by:** `node scripts/rules-check.mjs` and `.claude/hooks/agy-adapter.mjs` smoke test.",
+      "- **Status:** active.",
+    ].join("\n");
   }
 
   // 6. Link skills + Codex metadata + .githooks/pre-commit
@@ -545,6 +538,8 @@ export async function adoptProject({
     copiedCount: copied.length,
     overwritten: copied,
     backedUp,
+    backupDir: backedUp.length ? backupDir : null,
+    decisionDraft,
     scaffolded,
     preserved,
     updatedPackageScripts,
@@ -597,9 +592,13 @@ if (isCliEntry) {
     bootstrapGlobal: has("--bootstrap-global"),
     stack: val("--stack") || "auto",
     forceTemplates: has("--force-templates"),
+    allowDowngrade: has("--allow-downgrade"),
   })
     .then((manifest) => {
       console.log(JSON.stringify(manifest, null, 2));
+      if (manifest.decisionDraft) {
+        console.error(`\nProtected harness files were replaced. Ask the owner to review the diff and append this entry to docs/DECISIONS.md:\n\n${manifest.decisionDraft}\n`);
+      }
       if (!manifest.ok) process.exit(1);
     })
     .catch((err) => {

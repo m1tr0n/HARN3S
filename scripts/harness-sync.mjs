@@ -9,7 +9,7 @@
 //   node scripts/harness-sync.mjs --consolidate-sim [--json]
 //   node scripts/harness-sync.mjs --privacy-check [--base main] [--json]
 //   node scripts/harness-sync.mjs --bundle-export <file.bundle> | --bundle-import <file.bundle>
-//   node scripts/harness-sync.mjs --apply-project <dir> [--source <repo>] [--no-init-docs] [--dry-run]
+//   node scripts/harness-sync.mjs --apply-project <dir> [--source <repo>] [--no-init-docs] [--dry-run] [--allow-downgrade]
 //   node scripts/harness-sync.mjs --export-sterile <dir> [--source <repo>] [--json]
 //   node scripts/harness-sync.mjs --background-check
 import { execFileSync, spawnSync } from "node:child_process";
@@ -28,12 +28,18 @@ const INCIDENT_URL = existsSync(new URL("./harness-incident.mjs", import.meta.ur
   ? new URL("./harness-incident.mjs", import.meta.url)
   : new URL("./harness-incident.mjs", import.meta.url);
 
+const VERSION_URL = existsSync(new URL("./version.mjs", import.meta.url))
+  ? new URL("./version.mjs", import.meta.url)
+  : new URL("../harness/global/version.mjs", import.meta.url);
+
 const { acquireLock, HOME, readJsonSafe, writeAtomicJson, writeAtomicText } = await import(CORE_URL);
+const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
 const { listIncidents, machineHash, recordIncident, scanTextForPrivacyLeaks } = await import(INCIDENT_URL);
 
 const GLOBAL_RUNTIME_FILES = [
   "shell-parser.mjs",
   "core.mjs",
+  "version.mjs",
   "audit.mjs",
   "critic-gate.mjs",
   "agy-global.mjs",
@@ -1045,12 +1051,18 @@ export function applyHarnessToProject({
   sourceRepo = null,
   initDocs = true,
   dryRun = false,
+  allowDowngrade = false,
 } = {}) {
   const target = path.resolve(targetDir);
   const srcRoot = path.resolve(sourceRepo || resolveRepoDir());
   if (!existsSync(srcRoot)) {
     return { ok: false, reason: `sourceRepo not found: ${srcRoot}` };
   }
+  // Audit F01: never replace a newer installed harness with an older one silently.
+  const downgrade = downgradeRefusal(srcRoot, target, { allowDowngrade });
+  if (downgrade) return { ok: false, reason: downgrade, targetDir: target, sourceRepo: srcRoot };
+  const backupDir = backupDirFor(target);
+  const backedUp = [];
 
   const listMjs = (relDir) => {
     const dir = path.join(srcRoot, relDir);
@@ -1069,6 +1081,7 @@ export function applyHarnessToProject({
     ...MODEL_ROUTING_FILES.filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...(existsSync(path.join(srcRoot, ".githooks", "pre-commit")) ? [".githooks/pre-commit"] : []),
     ...(existsSync(path.join(srcRoot, ".cursor", "rules", "harness.mdc")) ? [".cursor/rules/harness.mdc"] : []),
+    ...(existsSync(path.join(srcRoot, VERSION_FILE)) ? [VERSION_FILE] : []),
   ];
 
   const copied = [];
@@ -1088,6 +1101,8 @@ export function applyHarnessToProject({
       return;
     }
     if (!dryRun) {
+      // Audit F01: keep the replaced file in .harness-backup/<timestamp>/ when it differs.
+      if (overwrite && backupIfChanged(target, rel, readFileSync(src), backupDir)) backedUp.push(rel);
       mkdirSync(path.dirname(dst), { recursive: true });
       copyFileSync(src, dst);
     }
@@ -1190,6 +1205,8 @@ export function applyHarnessToProject({
     copied,
     scaffolded,
     skipped,
+    backedUp,
+    backupDir: backedUp.length ? backupDir : null,
     linkOk,
     smokeOk,
     smokeReason,
@@ -1597,6 +1614,7 @@ async function mainCli() {
       sourceRepo: val("--source") || val("--repo"),
       initDocs: !has("--no-init-docs"),
       dryRun: has("--dry-run"),
+      allowDowngrade: has("--allow-downgrade"),
     });
   } else if (val("--export-sterile")) {
     out = exportSterileHarnessRepo({

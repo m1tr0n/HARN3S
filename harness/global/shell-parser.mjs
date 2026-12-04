@@ -19,9 +19,10 @@ export const TRUSTED_REPO_SCRIPTS = new Set([
   "scripts/rules-check.ts", "scripts/rules-check.mjs", "scripts/floor-guard.mjs",
   "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs",
   "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs",
-  "harness/global/critic-gate.mjs", "scripts/bootstrap.mjs", "scripts/harness-sync.mjs",
+  "harness/global/critic-gate.mjs", "scripts/bootstrap.mjs",
   "scripts/harness-incident.mjs", "scripts/docs-index.ts", "scripts/setup-model-routing.mjs",
-  "scripts/rlm-slice.mjs", "scripts/adopt.mjs",
+  "scripts/rlm-slice.mjs",
+  // scripts/adopt.mjs and scripts/harness-sync.mjs overwrite harness files: sandboxed for agents (audit F18).
 ]);
 export const SAFE_RUNTIME_VARS = new Set(["HOME", "PWD", "TMPDIR"]);
 export const XARGS_VALUE_FLAGS = new Set(["-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-s", "-a"]);

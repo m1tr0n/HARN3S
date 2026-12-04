@@ -41,6 +41,7 @@ export const GROUP = "agent-harness-global";
 const FILES = [
   ["harness/global/shell-parser.mjs", "shell-parser.mjs"],
   ["harness/global/core.mjs", "core.mjs"],
+  ["harness/global/version.mjs", "version.mjs"],
   ["harness/global/audit.mjs", "audit.mjs"],
   ["harness/global/critic-gate.mjs", "critic-gate.mjs"],
   ["harness/global/agy-global.mjs", "agy-global.mjs"],
@@ -167,7 +168,10 @@ function check() {
   process.exit(wired && claudeWired && current && skills ? 0 : 1);
 }
 
-const arg = process.argv[2];
-if (arg === "--uninstall") uninstall();
-else if (arg === "--check") check();
-else install();
+// Run only as a script: importing this module (tests read `claudeHooks`) must not install anything.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const arg = process.argv[2];
+  if (arg === "--uninstall") uninstall();
+  else if (arg === "--check") check();
+  else install();
+}
