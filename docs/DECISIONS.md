@@ -443,3 +443,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** a signal rule for child processes in the Seatbelt profile (a change to the protected sandbox for every sandboxed command, unverifiable here); a CPU-time limit per probe (does not end an idle hang).
 - **Verified by:** `npm run verify -- --full` here and CI on 3 OSes as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-05 — Sixth review of the guard smoke check: no secret through a symlink in the probe copy
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`; outside the protected list the tests and the docs. The sixth review (of adef388, verdict REJECTED) found that the probe copy followed symlinks with the user's rights: an untracked link named like an ordinary file but pointing at `.env` was copied as a regular file, and proposed code could print its text into the refusal reason and the audit log. The copy now takes a symlink only when its real path stays inside the repository, outside `.git`, and is not a secret path; otherwise the file is left out. The two `guard-agent` probes use separate sessions, so they no longer wait on one counter lock. The review's claim that Linux CI cannot give a verdict is contradicted by CI run 47567433064 (green on `ubuntu-latest`, which asserts a verdict on Linux CI); on hosts that forbid unprivileged user namespaces (Ubuntu 24.04 desktops by default) the probe gives no verdict, as recorded. Known limit, an existing `sandbox-run.mjs` gap that every sandboxed command shares: on Linux, Landlock without its socket rule does not stop `connect()` to a Unix socket at a path such as the user's D-Bus or Docker socket, and `/proc` shows host processes; a fix belongs in the sandbox and needs its own decision. Owner approval: "Выполняй всё по шагам" on 2026-12-05.
+- **Why:** The smoke check must not open a way to read secrets that guard-read refuses.
+- **Rejected alternatives:** leaving all symlinks out (an earlier review asked that a hook module reached through a symlink still be probed).
+- **Verified by:** a unit test with a link to a secret file in `tests/plan-opus-5-5.test.mjs`; `npm run verify -- --full` and CI on 3 OSes as recorded in the commit.
+- **Status:** active.

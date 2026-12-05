@@ -9,6 +9,7 @@
 - Fourth review fixes: each probe copy is a git repository with a pending DECISIONS entry approving a protected probe module, and the guards write and edit it (`edits`, `replace_all`), so a break in the approval or Edit path is refused before it locks every later fix; untracked files git does not ignore are copied too; the copy's time counts against the probe's timeout. Known limits are listed in DECISIONS. About 0.9 s per hook-module write, nothing on other calls.
 - Fifth review fixes (security): on Linux the probe starts proposed code only inside its own network and PID namespaces (the runner must be PID 1); where `sandbox-run` falls back to Landlock alone, which holds TCP only, the probe gives no verdict. `main` at 8cc2321 lacks this. The guards also probe a write of a new module in `.claude/hooks/`; copying and git calls stop at the probe's deadline.
 - The smoke check runs on Linux only: on macOS the Seatbelt profile lets the runner signal only itself, so a hung probe stayed alive (CI run 47566982362); macOS and Windows give no verdict. The probe's cost is an exception in CONSTRAINTS and CODING-STANDARDS.
+- Sixth review fix (security): the probe copy follows a symlink only when its real path stays inside the repository, outside `.git`, and is no secret path, so a link to `.env` can no longer bring the secret into the refusal text; the two `guard-agent` probes use separate sessions.
 
 ## [Unreleased] - phase 2 follow-ups
 ### Added

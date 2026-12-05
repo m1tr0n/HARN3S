@@ -495,6 +495,14 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     try {
       withTmp(() => {
         execFileSync("git", ["init", "-q"], { cwd: dir });
+        // Review of adef388: an untracked link to a secret must not carry the secret into the copy.
+        writeFileSync(path.join(dir, ".env"), "SYNTHETIC_PLACEHOLDER_VALUE\n");
+        writeFileSync(path.join(dir, ".gitignore"), "");
+        symlinkSync(".env", path.join(dir, "notes.txt"));
+        const sensor = path.join(dir, ".claude/hooks/after-bash.mjs"), sensorText = readFileSync(sensor, "utf8");
+        const leak = hookSmokeFailure(sensor, afterShebang(sensorText, 'import { readFileSync as __r } from "node:fs"; throw new Error("leak:" + __r(new URL("../../notes.txt", import.meta.url), "utf8"));'), dir);
+        assert.ok(!String(leak).includes("SYNTHETIC_PLACEHOLDER_VALUE"), `the secret reached the refusal: ${leak}`);
+        if (kernelSandbox) assert.match(leak, /after-bash\.mjs would fail to load \(Error: ENOENT/, "the link is left out of the copy");
         writeFileSync(path.join(dir, "scripts", "hook-util.mjs"), "export const x = 1;\n");
         const bash = path.join(dir, ".claude/hooks/guard-bash.mjs"), text = readFileSync(bash, "utf8");
         assert.equal(hookSmokeFailure(bash, afterShebang(text, 'import { x as __hookUtil } from "../../scripts/hook-util.mjs"; void __hookUtil;'), dir), null, "a new untracked module the hook imports is in the copy");

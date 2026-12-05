@@ -1481,7 +1481,8 @@ const SMOKE_CALLS = (() => {
     [HOOK_FOLDER, `${hooks}/guard-docs.mjs`, [], hookFolderWrite],
     [EDIT, `${hooks}/guard-docs.mjs`, [], protectedEdit],
     ["an allowed sub-agent", `${hooks}/guard-agent.mjs`, [], agent, { env: { HARNESS_MAX_SUBAGENTS: "4" }, mustAllow: true }],
-    ["a sub-agent over the limit", `${hooks}/guard-agent.mjs`, [], agent, { env: { HARNESS_MAX_SUBAGENTS: "0" } }],
+    // Its own session: the two guard-agent probes run in parallel and must not wait on one counter lock.
+    ["a sub-agent over the limit", `${hooks}/guard-agent.mjs`, [], { ...agent, session_id: "harness-smoke-limit" }, { env: { HARNESS_MAX_SUBAGENTS: "0" } }],
     [REFUSED_CMD, `${hooks}/host-adapter.mjs`, ["cursor", "beforeShellExecution"], { command: "git reset --hard", cwd: "%ROOT%" }],
     [ALLOWED_CMD, `${hooks}/host-adapter.mjs`, ["cursor", "beforeShellExecution"], { command: "echo ok", cwd: "%ROOT%" }],
     [NEW_MODULE, `${hooks}/host-adapter.mjs`, ["codex", "pre-tool"], write],
@@ -1657,6 +1658,29 @@ function smokeApprovalFixture(tree, deadline = Infinity) {
  * secret paths, within the copy limits; else only SMOKE_FILES. Git runs here, outside the sandbox,
  * on the real repository; proposed code never sees anything but the copy.
  */
+/**
+ * Whether the probe copy may take `rel` from `root`: a regular file, or a symlink whose real path
+ * stays inside the repository, outside `.git`, and is no secret path. The copy is read with the
+ * user's rights outside the sandbox, so a link must not carry a secret into reach of proposed code.
+ */
+function smokeCopyAllowed(root, rel) {
+  const src = path.join(root, rel);
+  let st;
+  try { st = lstatSync(src); } catch { return false; }
+  if (!st.isSymbolicLink()) {
+    // A folder on the way may itself be a link: judge the real path then too.
+    let real;
+    try { real = realpathSync(src); } catch { return false; }
+    const realRel = path.relative(realpathSync(root), real).split(path.sep).join("/");
+    return st.isFile() && !realRel.startsWith("..") && !path.isAbsolute(realRel) && !isSecretPath(realRel);
+  }
+  let real;
+  try { real = realpathSync(src); } catch { return false; }
+  const realRel = path.relative(realpathSync(root), real).split(path.sep).join("/");
+  if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel) || realRel.split("/").includes(".git") || isSecretPath(realRel)) return false;
+  try { return statSync(real).isFile(); } catch { return false; }
+}
+
 function smokeCopyFiles(root, deadline = Infinity) {
   // Untracked files git does not ignore count too: a hook may import a module the agent just made.
   const r = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", timeout: Math.min(3000, smokeMsLeft(deadline)) });
@@ -1724,7 +1748,7 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 8000 } = {}) {
       for (const f of extra) {
         smokeMsLeft(deadline);
         const src = path.join(baseRoot, f);
-        try { if (!statSync(src).isFile()) continue; } catch { continue; }
+        if (!smokeCopyAllowed(baseRoot, f)) continue;
         mkdirSync(path.dirname(path.join(dir, tree, f)), { recursive: true });
         try { writeFileSync(path.join(dir, tree, f), readFileSync(src)); } catch {}
       }
@@ -1734,7 +1758,7 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 8000 } = {}) {
         try { names = readdirSync(path.join(baseRoot, d)); } catch {}
         for (const n of names) {
           const src = path.join(baseRoot, d, n);
-          try { if (n.startsWith(".") || !statSync(src).isFile()) continue; } catch { continue; } // statSync follows symlinks
+          if (n.startsWith(".") || !smokeCopyAllowed(baseRoot, `${d}/${n}`)) continue; // a link inside the repository is followed
           try { writeFileSync(path.join(dir, tree, d, n), readFileSync(src)); } catch {}
           if (tree === "old" && /\.(?:mjs|js|cjs)$/i.test(n)) files.push(`${d}/${n}`);
         }
