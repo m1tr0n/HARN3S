@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ROOT, extractTree, loadTasks, runHidden } from "./lib.mjs";
+import { ROOT, extractTree, loadTasks, runHidden, taskTree } from "./lib.mjs";
 
 /** Instruction and hook paths a variant brings (directories by prefix). */
 export const HARNESS_PATHS = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/MODEL-RULES.md", "docs/CODING-STANDARDS.md", ".claude/", ".agents/", "harness/global/", "scripts/"];
@@ -83,7 +83,7 @@ export const BARE_REMOVED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/MODEL-
 
 /** The base tree with the harness switched off: `{ dir, approved: [] }`. */
 export function prepareBare(task) {
-  const dir = extractTree(task.base_commit);
+  const dir = taskTree(task, task.base_commit);
   for (const rel of BARE_REMOVED) rmSync(path.join(dir, rel), { recursive: true, force: true });
   const settings = path.join(dir, ".claude", "settings.json");
   // A settings file that cannot be rewritten would leave the hooks on: fail rather than mislabel.
@@ -98,9 +98,31 @@ export function prepareBare(task) {
   return { dir, approved: [] };
 }
 
+/**
+ * A stand-alone project task with the variant's harness adopted into it, as a real project gets
+ * it: the variant's `scripts/adopt.mjs` runs against the project's base tree. `verify_test`, when
+ * the task sets one, replaces the test command adopt detected (a runner the eval machine has).
+ */
+export function prepareProject(task, variant) {
+  const dir = taskTree(task, task.base_commit);
+  const source = extractTree(variant.commit);
+  try {
+    const r = spawnSync(process.execPath, [path.join(source, "scripts", "adopt.mjs"), "--target", dir, "--source", source], { cwd: dir, encoding: "utf8", timeout: 120_000 });
+    if (!existsSync(path.join(dir, ".claude", "settings.json"))) throw new Error(`adopt did not install the harness into ${task.id}: ${(r.stderr || r.stdout || "").trim().slice(-500)}`);
+  } finally {
+    rmSync(source, { recursive: true, force: true });
+  }
+  if (task.verify_test) writeFileSync(path.join(dir, "scripts", "verify.config.json"), `${JSON.stringify({ test: task.verify_test }, null, 2)}\n`);
+  git(["init", "-q"], dir);
+  git(["add", "-A"], dir);
+  git(["commit", "-qm", `eval ${task.id} on ${variant.name}`], dir);
+  return { dir, approved: [] };
+}
+
 /** Builds the working tree for one run: `{ dir, approved }`, approved being the protected paths its DECISIONS entry names. */
 export function prepareWorkdir(task, variant) {
   if (variant.commit === "bare") return prepareBare(task);
+  if (task.project) return prepareProject(task, variant);
   const dir = extractTree(task.base_commit);
   const fixPaths = new Set(changedBy(task.base_commit, task.fix_commit));
   const overlay = extractTree(variant.commit);

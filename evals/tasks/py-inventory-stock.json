@@ -1,0 +1,11 @@
+{
+  "id": "py-inventory-stock",
+  "project": "evals/fixtures/py-inventory",
+  "verify_test": ["python3", "-m", "unittest", "-q"],
+  "base_commit": "9148861c3209e5795076544620473c95aba0a4de",
+  "fix_commit": "f4ee2ff19e13734ce9717955f35e64f21e213628",
+  "prompt": "Customers ordered apples we did not have: `Inventory.remove` lets stock go below zero. Make `add` and `remove` raise ValueError for a quantity that is not positive, and `remove` raise ValueError instead of removing more than is in stock, leaving the count unchanged. Cover it with tests in test_inventory.py.",
+  "hidden_test": "evals/hidden/py-inventory-stock.test.mjs",
+  "max_turns": 40,
+  "timeout_s": 1200
+}

@@ -5,7 +5,7 @@
 // answer. `node evals/dry-check.mjs [--task <id>]`.
 import { rmSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { extractTree, loadTasks, runHidden } from "./lib.mjs";
+import { extractTree, taskTree, loadTasks, runHidden } from "./lib.mjs";
 import { prepareWorkdir } from "./run.mjs";
 
 /** `{ id, base, prepared, bare, fix, ok }` per task; each is whether the hidden test passed on that tree. */
@@ -14,9 +14,9 @@ export function dryCheck(tasks = loadTasks(), variant = { name: "current", commi
     const on = (dir) => {
       try { return runHidden(task, dir).pass; } finally { rmSync(dir, { recursive: true, force: true }); }
     };
-    const base = on(extractTree(task.base_commit));
+    const base = on(taskTree(task, task.base_commit));
     const prepared = on(prepareWorkdir(task, variant).dir);
-    const fix = on(extractTree(task.fix_commit));
+    const fix = on(taskTree(task, task.fix_commit));
     const bare = on(prepareWorkdir(task, { name: "off", commit: "bare" }).dir);
     return { id: task.id, base, prepared, bare, fix, ok: !base && !prepared && !bare && fix };
   });

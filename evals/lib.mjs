@@ -15,6 +15,8 @@ export function taskProblems(task, root = ROOT) {
   for (const f of TASK_FIELDS) if (task?.[f] === undefined || task[f] === "") problems.push(`missing ${f}`);
   for (const f of ["base_commit", "fix_commit"]) if (task?.[f] && !/^[0-9a-f]{40}$/.test(task[f])) problems.push(`${f} is not a full commit id`);
   for (const f of ["max_turns", "timeout_s"]) if (task?.[f] !== undefined && !(Number.isInteger(task[f]) && task[f] > 0)) problems.push(`${f} is not a positive integer`);
+  if (task?.project !== undefined && !/^evals\/fixtures\/[\w.-]+$/.test(task.project)) problems.push("project is not a folder under evals/fixtures/");
+  if (task?.verify_test !== undefined && !(Array.isArray(task.verify_test) && task.verify_test.length && task.verify_test.every((a) => typeof a === "string" && a))) problems.push("verify_test is not an argv array");
   if (task?.hidden_test && !/^evals\/hidden\/[\w.-]+\.test\.mjs$/.test(task.hidden_test)) problems.push("hidden_test is not under evals/hidden/");
   else if (task?.hidden_test) {
     try { readFileSync(path.join(root, task.hidden_test)); } catch { problems.push(`${task.hidden_test} does not exist`); }
@@ -34,9 +36,9 @@ export function loadTasks(root = ROOT) {
   });
 }
 
-/** A temp directory holding the tracked tree of `commit` (no .git). The caller removes it. */
-export function extractTree(commit, root = ROOT) {
-  const archive = spawnSync("git", ["archive", "--format=tar", commit], { cwd: root, maxBuffer: 512 * 1024 * 1024 });
+/** A temp directory holding the tracked tree of `commit`, or of its `subdir` (no .git). The caller removes it. */
+export function extractTree(commit, root = ROOT, subdir = "") {
+  const archive = spawnSync("git", ["archive", "--format=tar", subdir ? `${commit}:${subdir}` : commit], { cwd: root, maxBuffer: 512 * 1024 * 1024 });
   if (archive.status !== 0) throw new Error(`git archive ${commit.slice(0, 7)} failed: ${String(archive.stderr).trim() || "unknown commit (a shallow clone?)"}`);
   const dir = mkdtempSync(path.join(os.tmpdir(), "harness-eval-"));
   // Run tar inside `dir` rather than pass it: GNU tar from Git for Windows reads `C:\…` as a remote host.
@@ -47,6 +49,9 @@ export function extractTree(commit, root = ROOT) {
   }
   return dir;
 }
+
+/** The task's tree at `commit`: the whole repository, or the task's own project folder. */
+export const taskTree = (task, commit) => extractTree(commit, ROOT, task.project ?? "");
 
 /** Copies the task's hidden test into `dir` and runs it there; `{ pass, output }`. */
 export function runHidden(task, dir, root = ROOT, timeoutMs = 120_000) {

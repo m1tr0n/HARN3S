@@ -17,6 +17,9 @@ describe("C10: evals without paid runs", () => {
     assert.deepEqual(taskProblems({ id: "x", base_commit: "abc", fix_commit: "", prompt: "p", hidden_test: "../x.mjs", max_turns: 0, timeout_s: 5 }).sort(), [
       "base_commit is not a full commit id", "hidden_test is not under evals/hidden/", "max_turns is not a positive integer", "missing fix_commit",
     ]);
+    const ok = loadTasks().find((t) => t.id === "py-inventory-stock");
+    assert.deepEqual(taskProblems(ok), []);
+    assert.deepEqual(taskProblems({ ...ok, project: "../outside", verify_test: "python3 -m unittest" }).sort(), ["project is not a folder under evals/fixtures/", "verify_test is not an argv array"]);
   });
 
   it("the runner plans without --live and never starts claude", () => {
