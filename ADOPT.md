@@ -24,7 +24,7 @@ What `adopt.mjs` does deterministically (zero external dependencies):
 - Auto-detects the project stack (`python`, `node`, `go`, `rust`, `flutter`, `generic`) and locates existing plans/specs (`PLAN.md`, `SPEC.md`, `README.md`, `docs/*.md`).
 - Initializes `.git` (`main`) and `.githooks` if absent.
 - Installs `harness/global/*.mjs`, `.claude/hooks/*.mjs`, `scripts/*.mjs` (including `verify.mjs`, which the Stop hook runs, and `decisions-index.mjs`), the Claude Code agents `.claude/agents/explorer.md` and `reviewer.md`, universal `.agents/skills/*`, and `.agents/rules/model-routing.md` (Gemini/Antigravity routing, named by `GEMINI.md`; Claude Code does not load it).
-- Builds `docs/DECISIONS-INDEX.md` from the project's `docs/DECISIONS.md`. The generated CI keeps the project's own test command: `verify.mjs` runs only a `package.json` test script.
+- Builds `docs/DECISIONS-INDEX.md` from the project's `docs/DECISIONS.md`. The generated CI keeps the project's own test command. For a Python, Go, Rust or Flutter project, adoption also writes `scripts/verify.config.json` (`{"test": ["pytest"]}` and the like, protected), so `verify.mjs` and the Stop hook run the project's tests; a Node project keeps its `package.json` test script.
 - Scaffolds missing governance docs and subagents from `harness/templates/` with today's date (`YYYY-MM-DD`) **without overwriting existing domain docs**; safely merges missing harness scripts into an existing `package.json` without touching existing dependencies or scripts.
 - Links skills, runs the `agy-adapter.mjs` refusal smoke test, runs `rules-check.mjs`, and prints the JSON **Agent Tailoring Manifest**.
 

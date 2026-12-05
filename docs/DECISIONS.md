@@ -371,3 +371,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** a full JavaScript parser (a dependency or a large hand-written parser in the fail-closed core).
 - **Verified by:** unit tests for each finding in `tests/plan-opus-5-5.test.mjs`; `npm test` and `npm run verify -- --full` as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-05 — verify runs the project's tests on any stack
+
+- **Decision:** Paths changed under this entry: `scripts/verify.mjs`, `scripts/adopt.mjs`, `ADOPT.md`; outside the protected list `harness/templates/docs/PROTECTED.txt` and the tests. `verify` reads an optional `scripts/verify.config.json` (`{"test": ["argv", ...]}`); when it holds a test command, the `tests` check runs it instead of the `package.json` test script, without a shell, in the OS sandbox under `HARNESS_STRICT_EXEC=1`; a missing runner is named in the excerpt; on Windows a `.cmd`/`.bat` runner goes through `cmd.exe /d /c`. Adoption writes the file for a non-Node stack from the detected test command and the template protected list names it, so the agent cannot swap the command for one that always passes. The file only fills in for a missing `package.json` test script and never replaces one (independent review: otherwise an agent-written file would turn this repository's and every Node project's tests into a no-op); a present but invalid file makes the `tests` check red; a runner not found on PATH is named on the sandboxed path too; Windows looks up `.cmd`/`.bat` runners on PATH only, never in the project. This repository has no such file. Owner approval: the plan "Разбор статьи про «95–100% автономного кода»" approved on 2026-12-05, step 2.
+- **Why:** The Stop hook let a Python, Go, Rust or Flutter project finish a turn with failing tests: `verify` knew only `package.json`.
+- **Rejected alternatives:** a shell command string (quoting differs by OS and opens injection); reading the command from AGENTS.md (free text the agent edits).
+- **Verified by:** unit tests in `tests/plan-opus-5-5.test.mjs` (a project without `package.json` goes red on a failing configured test and green after the fix, a missing runner is named, Python adoption writes and protects the file); `npm test` and `npm run verify -- --full` as recorded in the commit.
+- **Status:** active.

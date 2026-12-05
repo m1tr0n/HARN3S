@@ -57,6 +57,7 @@ scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
 scripts/rlm-slice.mjs
 scripts/verify.mjs
+scripts/verify.config.json
 scripts/adopt.mjs
 .githooks/pre-commit
 zcode.json

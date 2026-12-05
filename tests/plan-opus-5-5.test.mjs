@@ -14,7 +14,7 @@ import { evaluate as evaluateAfterBash } from "../.claude/hooks/after-bash.mjs";
 import { blockerOf, evaluate as evaluateStop } from "../.claude/hooks/stop-checks.mjs";
 import { evaluate as evaluateStart } from "../.claude/hooks/session-start.mjs";
 import { sessionFileNote } from "../.claude/hooks/handoff.mjs";
-import { CHECKS, changedPaths, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
+import { CHECKS, changedPaths, configuredTestCommand, planChecks, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
 import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decisions-index.mjs";
 import { createUniversalChecks } from "../scripts/rules-check.mjs";
 
@@ -139,6 +139,37 @@ describe("C6: npm run verify", () => {
     for (const p of ["tests/x.test.mjs", "package.json", "scripts/adopt.mjs", ".gitignore", "evals/run.mjs"]) assert.equal(levelOf(p), 1, p);
     for (const p of ["harness/global/core.mjs", ".claude/hooks/after-bash.mjs", ".claude/settings.json", "docs/PROTECTED.txt", "scripts/sandbox-run.mjs", "scripts/verify.mjs", "benchmarks/audit-2026-12-03/redteam.mjs", ".githooks/pre-commit"]) {
       assert.equal(levelOf(p), 2, p);
+    }
+  });
+
+  it("runs a configured test command when the project has no package.json test script", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verify-config-"));
+    try {
+      mkdirSync(path.join(dir, "scripts"));
+      writeFileSync(path.join(dir, "check.test.mjs"), 'import test from "node:test"; import assert from "node:assert"; test("adds", () => assert.equal(1 + 1, 3));\n');
+      writeFileSync(path.join(dir, "scripts", "verify.config.json"), JSON.stringify({ test: [process.execPath, "--test", "check.test.mjs"] }));
+      const plan = planChecks(dir, 1);
+      assert.deepEqual(plan.find((c) => c.name === "tests")?.argv, [process.execPath, "--test", "check.test.mjs"]);
+      const red = await runVerify(dir, { full: true, cache: false });
+      const tests = red.checks.find((c) => c.name === "tests");
+      assert.equal(tests.ok, false);
+      assert.match(tests.excerpt, /not ok 1 - adds/);
+      writeFileSync(path.join(dir, "check.test.mjs"), 'import test from "node:test"; import assert from "node:assert"; test("adds", () => assert.equal(1 + 1, 2));\n');
+      assert.equal((await runVerify(dir, { full: true, cache: false })).checks.find((c) => c.name === "tests").ok, true);
+      writeFileSync(path.join(dir, "scripts", "verify.config.json"), JSON.stringify({ test: ["no-such-runner-xyz"] }));
+      const gone = (await runVerify(dir, { full: true, cache: false })).checks.find((c) => c.name === "tests");
+      assert.match(gone.excerpt, /test command not found: no-such-runner-xyz/);
+      for (const bad of ['{"test": []}', '{"test": "pytest"}', "not json"]) {
+        writeFileSync(path.join(dir, "scripts", "verify.config.json"), bad);
+        assert.equal(configuredTestCommand(dir), null, bad);
+        const broken = (await runVerify(dir, { full: true, cache: false })).checks.find((c) => c.name === "tests");
+        assert.equal(broken.ok, false, `${bad}: a present but invalid config fails closed`);
+      }
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test check.test.mjs" } }));
+      writeFileSync(path.join(dir, "scripts", "verify.config.json"), JSON.stringify({ test: [process.execPath, "-e", "0"] }));
+      assert.equal(planChecks(dir, 1).find((c) => c.name === "tests").argv, undefined, "the config never replaces a package.json test script");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -773,7 +804,8 @@ describe("C14: an adopted project gets the phase 1 and 2 harness", () => {
           assert.ok(existsSync(path.join(dir, rel)), rel);
         }
         const listed = readFileSync(path.join(dir, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).map((l) => l.trim());
-        for (const rel of ["scripts/verify.mjs", ".claude/hooks/guard-agent.mjs", ".claude/agents/explorer.md", ".claude/agents/reviewer.md"]) assert.ok(listed.includes(rel), `${rel} protected`);
+        for (const rel of ["scripts/verify.mjs", "scripts/verify.config.json", ".claude/hooks/guard-agent.mjs", ".claude/agents/explorer.md", ".claude/agents/reviewer.md"]) assert.ok(listed.includes(rel), `${rel} protected`);
+        assert.deepEqual(JSON.parse(readFileSync(path.join(dir, "scripts", "verify.config.json"), "utf8")), { test: ["pytest"] }, "verify runs the Python tests");
         const agents = readFileSync(path.join(dir, "AGENTS.md"), "utf8");
         assert.doesNotMatch(agents, /invoke_subagent|flash_lite|Argon|Hydrogen|\{\{/);
         assert.ok(agents.includes(res.detectedCommands.test), "AGENTS.md names the project's test command");

@@ -139,11 +139,45 @@ function recordRun(root, result) {
   }
 }
 
+/** The test argv from `scripts/verify.config.json` (protected in adopted projects), or null. */
+export function configuredTestCommand(root) {
+  try {
+    const argv = JSON.parse(readFileSync(path.join(root, "scripts", "verify.config.json"), "utf8"))?.test;
+    return Array.isArray(argv) && argv.length > 0 && argv.every((a) => typeof a === "string" && a !== "") ? argv : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Checks for a level, without the ones this repository does not have. */
 export function planChecks(root, level) {
   let scripts = {};
   try { scripts = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))?.scripts ?? {}; } catch {}
-  return CHECKS.filter((c) => c.level <= level && (c.packageScript ? typeof scripts[c.packageScript] === "string" : existsSync(path.join(root, c.script))));
+  // The config only fills in for a missing package.json test script: it never replaces one, so an
+  // agent-written config cannot swap a Node project's tests for a command that always passes.
+  const hasScript = typeof scripts.test === "string";
+  const configPresent = !hasScript && existsSync(path.join(root, "scripts", "verify.config.json"));
+  const testArgv = configPresent ? configuredTestCommand(root) : null;
+  return CHECKS.filter((c) => c.level <= level && (c.packageScript ? hasScript || configPresent : existsSync(path.join(root, c.script))))
+    .map((c) => (c.packageScript && configPresent ? { ...c, argv: testArgv, invalidConfig: !testArgv } : c));
+}
+
+/** The file a runner name resolves to on PATH (or as a path), or null. */
+function resolveRunner(name, root) {
+  if (name.includes("/") || name.includes("\\")) return existsSync(path.resolve(root, name)) ? path.resolve(root, name) : null;
+  const exts = process.platform === "win32" ? [".exe", ".com", ".cmd", ".bat", ""] : [""];
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    for (const ext of exts) if (dir && existsSync(path.join(dir, name + ext))) return path.join(dir, name + ext);
+  }
+  return null;
+}
+const onPath = (name, root) => resolveRunner(name, root) !== null;
+
+/** argv as spawned: a Windows `.cmd`/`.bat` runner found on PATH (never in the project) needs cmd.exe. */
+function spawnArgv(argv, root) {
+  if (process.platform !== "win32") return argv;
+  const file = resolveRunner(argv[0], root);
+  return file && /\.(?:cmd|bat)$/i.test(file) ? ["cmd.exe", "/d", "/c", ...argv] : argv;
 }
 
 /** The failing part of a check's output: `not ok` blocks of a TAP run, otherwise the last lines. */
@@ -159,11 +193,14 @@ export function failureExcerpt(text, maxLines = 40) {
 
 async function runCheck(root, check, timeoutMs) {
   const t0 = Date.now();
+  if (check.invalidConfig) {
+    return { name: check.name, ok: false, ms: 0, excerpt: 'scripts/verify.config.json is not {"test": ["<runner>", "<arg>", ...]}: no tests ran.' };
+  }
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   // Strict exec decides the sandbox below; the checks themselves test the guards in the default mode.
   delete env.HARNESS_STRICT_EXEC;
-  const argv = check.packageScript ? [process.execPath, "--run", check.packageScript] : [process.execPath, check.script, ...check.args];
+  const argv = check.argv ? spawnArgv(check.argv, root) : check.packageScript ? [process.execPath, "--run", check.packageScript] : [process.execPath, check.script, ...check.args];
   let res;
   if (check.trusted !== true && process.env.HARNESS_STRICT_EXEC === "1") {
     // Project code runs in the OS sandbox under strict exec, as it would from the agent's shell.
@@ -173,7 +210,8 @@ async function runCheck(root, check, timeoutMs) {
     res = spawnSync(argv[0], argv.slice(1), { cwd: root, env, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
   }
   const ok = res.status === 0;
-  const out = `${res.stdout ?? ""}${res.stderr ? `\n${res.stderr}` : ""}${res.error ? `\n${res.error.message}` : ""}`;
+  const missing = check.argv && !res.ok && (res.error?.code === "ENOENT" || !onPath(check.argv[0], root)) ?`\ntest command not found: ${check.argv[0]} (set in scripts/verify.config.json)` : "";
+  const out = `${res.stdout ?? ""}${res.stderr ? `\n${res.stderr}` : ""}${res.error ? `\n${res.error.message}` : ""}${missing}`;
   return { name: check.name, ok, ms: Date.now() - t0, excerpt: ok ? "" : failureExcerpt(out) };
 }
 

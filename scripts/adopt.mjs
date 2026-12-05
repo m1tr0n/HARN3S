@@ -426,6 +426,13 @@ export async function adoptProject({
   for (const [srcAbs, dstRel, render] of templatePairs) {
     copyFileRel(srcAbs, dstRel, { overwrite: forceTemplates, render });
   }
+  // verify runs a non-Node project's tests from this file (protected through the template list).
+  const verifyConfig = safeDst("scripts/verify.config.json");
+  if (!["node", "generic"].includes(stackInfo.stack) && stackInfo.commands.test && (forceTemplates || !existsSync(verifyConfig))) {
+    mkdirSync(path.dirname(verifyConfig), { recursive: true });
+    writeAtomicText(verifyConfig, `${JSON.stringify({ test: stackInfo.commands.test.split(/\s+/).filter(Boolean) }, null, 2)}\n`, 0o644);
+    scaffolded.push("scripts/verify.config.json");
+  }
   // A scratch folder for one-off scripts: it must exist, since the sandbox opens only existing folders.
   const keep = safeDst(".scratch/.gitkeep");
   if (!existsSync(keep)) {

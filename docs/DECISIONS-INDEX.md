@@ -48,3 +48,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-04 — The start-up self-check covers the sub-agent guard; the global harness gets no sub-agent limit · active · `.claude/hooks/session-start.mjs`
 - 2026-12-05 — Agent interface: import check for hook modules, a scratch folder, a short sandbox note · active · `.claude/hooks`, `.claude/hooks/guard-bash.mjs`, `.scratch/.gitkeep`, `AGENTS.md`, `harness/global`, `harness/global/core.mjs`, `harness/templates/AGENTS.md`, `scripts/adopt.mjs`
 - 2026-12-05 — Review findings on the hook import check · active · `.claude/hooks/guard-bash.mjs`, `harness/global/core.mjs`, `scripts/adopt.mjs`
+- 2026-12-05 — verify runs the project's tests on any stack · active · `ADOPT.md`, `harness/templates/docs/PROTECTED.txt`, `package.json`, `scripts/adopt.mjs`, `scripts/verify.config.json`, `scripts/verify.mjs`
