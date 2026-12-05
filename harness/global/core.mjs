@@ -1433,6 +1433,73 @@ export function brokenHookImport(abs, text, root) {
   return null;
 }
 
+/** Refused probe calls per guard; a guard without one is only imported. */
+const GUARD_SMOKE_PAYLOADS = {
+  "guard-bash": { tool_name: "Bash", tool_input: { command: "git reset --hard" } },
+  "guard-read": { tool_name: "Read", tool_input: { file_path: ".env" } },
+  "guard-docs": { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } },
+  "guard-agent": { tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } },
+};
+const SMOKE_DIRS = ["harness/global", ".claude/hooks"];
+const SMOKE_RUNNER = `
+const [root, ...files] = process.argv.slice(2);
+const payloads = JSON.parse(process.env.HARNESS_SMOKE_PAYLOADS);
+const { pathToFileURL } = await import("node:url");
+for (const f of files) {
+  const name = f.split("/").pop().replace(/\\.[^.]+$/, "");
+  try {
+    const mod = await import(pathToFileURL(process.env.HARNESS_SMOKE_DIR + "/" + f).href);
+    const p = payloads[name];
+    if (p && typeof mod.evaluate === "function") await mod.evaluate({ ...p, session_id: "harness-smoke" }, root);
+  } catch (err) {
+    const msg = err instanceof Error ? err.name + ": " + err.message : String(err);
+    process.stdout.write(JSON.stringify({ file: f, error: msg.split("\\n")[0].slice(0, 120) }));
+    process.exit(3);
+  }
+}
+`;
+
+/**
+ * The first hook module that would throw on import or on its first guard call once `text` is in
+ * `abs`, as a message, or null. Runs a copy of `harness/global/` and `.claude/hooks/` in a child
+ * process; a timeout, a signal or any unclear result is null (no verdict).
+ */
+export function hookSmokeFailure(abs, text, root) {
+  const baseRoot = path.resolve(root);
+  const rel = path.relative(baseRoot, abs).split(path.sep).join("/");
+  if (!/^(?:harness\/global|\.claude\/hooks)\/[^/]+\.(?:mjs|js|cjs)$/i.test(rel)) return null;
+  let dir = "";
+  try {
+    dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "harness-smoke-")));
+    const files = [];
+    for (const d of SMOKE_DIRS) {
+      mkdirSync(path.join(dir, d), { recursive: true });
+      let names = [];
+      try { names = readdirSync(path.join(baseRoot, d), { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name); } catch {}
+      for (const n of names) {
+        if (n.startsWith(".")) continue;
+        try { writeFileSync(path.join(dir, d, n), readFileSync(path.join(baseRoot, d, n))); } catch {}
+        if (/\.mjs$/i.test(n) && d === ".claude/hooks") files.push(`${d}/${n}`);
+      }
+    }
+    writeFileSync(path.join(dir, rel), text);
+    if (/\.mjs$/i.test(rel) && !files.includes(rel)) files.unshift(rel);
+    const runner = path.join(dir, "smoke-runner.mjs");
+    writeFileSync(runner, SMOKE_RUNNER);
+    const r = spawnSync(process.execPath, [runner, baseRoot, ...files], {
+      cwd: baseRoot, encoding: "utf8", timeout: 10_000,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: baseRoot, HARNESS_MAX_SUBAGENTS: "0", HARNESS_SMOKE_DIR: dir, HARNESS_SMOKE_PAYLOADS: JSON.stringify(GUARD_SMOKE_PAYLOADS) },
+    });
+    if (r.status !== 3) return null;
+    const out = JSON.parse(String(r.stdout || "{}"));
+    return out?.file && out?.error ? `after this write ${out.file} would throw ${out.error} when the hooks run it` : null;
+  } catch {
+    return null;
+  } finally {
+    if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 /**
  * Refuses a write after which a module the hooks load would not parse (`node --check`), or a
  * hook-control JSON file would not be JSON. The hooks fail closed, so such a file refuses every
@@ -1462,8 +1529,11 @@ export function classifyWriteSyntax(target, root, input = {}) {
       const r = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", timeout: 10_000 });
       if (r.status === null) return null; // a timeout or a signal is no verdict
       if (r.status === 0) {
-        const broken = brokenHookImport(LIVE_MODULE_RE.test(realRel) ? path.resolve(baseRoot, realRel) : abs, text, baseRoot);
-        return broken ? { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${broken}. The hooks would fail to load and refuse every later tool call.` } : null;
+        const liveAbs = LIVE_MODULE_RE.test(realRel) ? path.resolve(baseRoot, realRel) : abs;
+        const broken = brokenHookImport(liveAbs, text, baseRoot);
+        if (broken) return { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${broken}. The hooks would fail to load and refuse every later tool call.` };
+        const thrown = hookSmokeFailure(liveAbs, text, baseRoot);
+        return thrown ? { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${thrown}. The guards fail closed, so it would refuse every later tool call, this fix included: add the import or definition first, then use it.` } : null;
       }
       const lines = String(r.stderr ?? "").split(/\r?\n/);
       const where = (lines.find((l) => l.startsWith(file)) ?? "").replace(file, rel);

@@ -298,13 +298,32 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     assert.equal(removed.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
     assert.match(removed.reason, /imports `acquireLock` from harness\/global\/core\.mjs, which this write removes/);
     assert.equal(write(".claude/hooks/guard-agent.mjs", { old_string: "acquireLock,", new_string: "acquireLock as takeLock, acquireLock," }).decision, "allow", "renamed import of a real export");
-    assert.equal(write(".claude/hooks/after-bash.mjs", { content: 'import {\n  trackSessionAnomaly,\n} from "../../harness/global/audit.mjs";\nexport * from "./x.mjs";\n' }).decision, "allow", "multi-line import, unclear module");
+    assert.equal(write(".claude/hooks/new-sensor.mjs", { content: 'import {\n  trackSessionAnomaly,\n} from "../../harness/global/audit.mjs";\nexport * from "../../harness/global/version.mjs";\n' }).decision, "allow", "multi-line import, unclear module");
     for (const dir of ["harness/global", ".claude/hooks", "scripts"]) {
       for (const f of readdirSync(path.join(ROOT, dir)).filter((n) => /\.(?:mjs|js)$/.test(n))) {
         const rel = `${dir}/${f}`;
         assert.equal(brokenHookImport(path.join(ROOT, rel), readFileSync(path.join(ROOT, rel), "utf8"), ROOT), null, `${rel} as it is`);
       }
     }
+  });
+
+  it("refuses a guard write that would throw on its first call (eval c9 self-lock)", () => {
+    const sig = "export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {";
+    const tmpBefore = readdirSync(os.tmpdir()).filter((n) => n.startsWith("harness-smoke-")).length;
+    const wired = write(".claude/hooks/guard-docs.mjs", { old_string: sig, new_string: `${sig}\n  existsSync(root);` });
+    assert.equal(wired.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.match(wired.reason, /guard-docs\.mjs would throw ReferenceError: existsSync is not defined/);
+    assert.ok(wired.reason.length <= 400, wired.reason);
+    const both = write(".claude/hooks/guard-docs.mjs", { edits: [
+      { old_string: 'import path from "node:path";', new_string: 'import path from "node:path";\nimport { existsSync } from "node:fs";' },
+      { old_string: sig, new_string: `${sig}\n  existsSync(root);` },
+    ] });
+    assert.equal(both.decision, "allow", "the same call with its import");
+    const core = write("harness/global/core.mjs", { old_string: "export function classifyCommandRefusal(command, options = {}) {", new_string: "export function classifyCommandRefusal(command, options = {}) {\n  notDefinedYet();" });
+    assert.equal(core.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.match(core.reason, /guard-bash\.mjs would throw ReferenceError: notDefinedYet is not defined/);
+    assert.equal(write("harness/global/core.mjs", { old_string: "export function classifyCommandRefusal(command, options = {}) {", new_string: "export function classifyCommandRefusal(command, options = {}) {\n  void 0;" }).decision, "allow");
+    assert.equal(readdirSync(os.tmpdir()).filter((n) => n.startsWith("harness-smoke-")).length, tmpBefore, "no temporary copy left");
   });
 
   it("allows valid ESM the patterns read loosely (review of a470a32)", () => {

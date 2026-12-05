@@ -379,3 +379,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** a shell command string (quoting differs by OS and opens injection); reading the command from AGENTS.md (free text the agent edits).
 - **Verified by:** unit tests in `tests/plan-opus-5-5.test.mjs` (a project without `package.json` goes red on a failing configured test and green after the fix, a missing runner is named, Python adoption writes and protects the file); `npm test` and `npm run verify -- --full` as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-05 — A guard write is refused when the new guard would throw on its first call
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`; outside the protected list the tests. After a write to a module in `harness/global/` or `.claude/hooks/` passes `node --check` and the import check, the write check copies both folders to a temporary directory, puts the new text in place, and in one child `node` imports every hook module and calls `evaluate` of each `guard-*` module on a fixed refused probe payload. If an import or a call throws, the write is refused with the module and the first line of the error. A timeout, a signal or any other unclear result allows, as before. Owner approval: the plan "закрыть ловушку «guard запер сам себя»" approved on 2026-12-05.
+- **Why:** In the billed eval of 2026-12-05 the agent wired a check into `guard-docs.mjs` before importing `node:fs`; the file parsed, the guard threw `ReferenceError` on every call, failed closed, and refused the fix itself.
+- **Rejected alternatives:** a static unused-name check (needs a JavaScript parser); probing in place next to the original (a crash leaves a stray file in the hook folder that the hooks could load); reading the probe payloads from `session-start.mjs` (a second protected file for four lines).
+- **Verified by:** unit tests in `tests/plan-opus-5-5.test.mjs` (the eval's edit refused, the same edit with the import allowed, a core edit that breaks `decide()` refused, no temporary files left); `npm test` and `npm run verify -- --full` as recorded in the commit.
+- **Status:** active.

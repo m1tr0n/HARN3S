@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - guard smoke check
+### Fixed
+- A write to a module in `harness/global/` or `.claude/hooks/` is refused when the new text would make a hook throw on import or a guard throw on its first call (eval c9: a check used `existsSync` before importing it, and the guard then refused every write, its own fix included). The check runs a temporary copy in a child process, about 50 ms per hook-module write.
+
 ## [Unreleased] - phase 2 follow-ups
 ### Added
 - The start-up self-check also probes `guard-agent` (with a limit of 0, so it never counts) where the project has it or its settings name it.
