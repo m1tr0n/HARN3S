@@ -1433,41 +1433,156 @@ export function brokenHookImport(abs, text, root) {
   return null;
 }
 
-/** Probe calls per guard: one the guard refuses and one it allows, so both branches run. */
-const GUARD_SMOKE_PAYLOADS = {
-  "guard-bash": [{ tool_name: "Bash", tool_input: { command: "git reset --hard" } }, { tool_name: "Bash", tool_input: { command: "echo ok" } }],
-  "guard-read": [{ tool_name: "Read", tool_input: { file_path: ".env" } }, { tool_name: "Read", tool_input: { file_path: "README.md" } }],
-  "guard-docs": [{ tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }, { tool_name: "Write", tool_input: { file_path: ".scratch/probe.txt", content: "x" } }],
-  "guard-agent": [{ tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } }],
-};
+/** Time the write check may take before the hook's own 15 s timeout blocks the call. */
+const WRITE_CHECK_BUDGET_MS = 12_000;
+/** A new hook module the write probes target: it reaches the module checks a fix to a hook takes. */
+const SMOKE_PROBE_MODULE = ".claude/hooks/harness-smoke-probe.mjs";
+const SMOKE_PROBE_TEXT = "export {};\n";
+/**
+ * Probe calls, run as the hosts run each hook: `node <file> ...args` with the payload on stdin.
+ * Each guard gets a call it refuses, a call it allows and, where it guards writes, a write to a
+ * new hook module. `{root}` is the copy's root.
+ */
+const SMOKE_CALLS = (() => {
+  const write = { tool_name: "Write", tool_input: { file_path: SMOKE_PROBE_MODULE, content: SMOKE_PROBE_TEXT } };
+  const bash = (command) => ({ tool_name: "Bash", tool_input: { command } });
+  const read = (file_path) => ({ tool_name: "Read", tool_input: { file_path } });
+  const agy = (name, args) => ({ toolCall: { name, args }, conversationId: "harness-smoke", workspacePaths: ["{root}"] });
+  const agyWrite = agy("write_to_file", { TargetFile: `{root}/${SMOKE_PROBE_MODULE}`, CodeContent: SMOKE_PROBE_TEXT });
+  const agyBash = agy("run_command", { CommandLine: "echo ok" });
+  const agyRead = agy("view_file", { AbsolutePath: "{root}/README.md" });
+  const hooks = ".claude/hooks", global = "harness/global";
+  const agent = { tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } };
+  const NEW_MODULE = "a write to a new hook module", ALLOWED_CMD = "an allowed command", ALLOWED_READ = "an allowed read";
+  return [
+    ["a refused command", `${hooks}/guard-bash.mjs`, [], bash("git reset --hard")],
+    [ALLOWED_CMD, `${hooks}/guard-bash.mjs`, [], bash("echo ok")],
+    ["a refused read", `${hooks}/guard-read.mjs`, [], read(".env")],
+    [ALLOWED_READ, `${hooks}/guard-read.mjs`, [], read("README.md")],
+    ["a refused write", `${hooks}/guard-docs.mjs`, [], { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }],
+    ["an allowed write", `${hooks}/guard-docs.mjs`, [], { tool_name: "Write", tool_input: { file_path: ".scratch/probe.txt", content: "x" } }],
+    [NEW_MODULE, `${hooks}/guard-docs.mjs`, [], write],
+    ["an allowed sub-agent", `${hooks}/guard-agent.mjs`, [], agent, { HARNESS_MAX_SUBAGENTS: "4" }],
+    ["a sub-agent over the limit", `${hooks}/guard-agent.mjs`, [], agent, { HARNESS_MAX_SUBAGENTS: "0" }],
+    [ALLOWED_CMD, `${hooks}/host-adapter.mjs`, ["codex", "pre-tool"], bash("echo ok")],
+    [NEW_MODULE, `${hooks}/host-adapter.mjs`, ["codex", "pre-tool"], write],
+    [ALLOWED_READ, `${hooks}/host-adapter.mjs`, ["cursor", "beforeReadFile"], { file_path: "README.md" }],
+    [ALLOWED_CMD, `${hooks}/agy-adapter.mjs`, ["guard-bash"], agyBash],
+    [NEW_MODULE, `${hooks}/agy-adapter.mjs`, ["guard-docs"], agyWrite],
+    [ALLOWED_READ, `${hooks}/agy-adapter.mjs`, ["guard-read"], agyRead],
+    [ALLOWED_CMD, `${global}/claude-global.mjs`, ["guard-command"], { ...bash("echo ok"), cwd: "{root}" }],
+    [NEW_MODULE, `${global}/claude-global.mjs`, ["guard-write"], { tool_name: "Write", tool_input: { file_path: `{root}/${SMOKE_PROBE_MODULE}`, content: SMOKE_PROBE_TEXT }, cwd: "{root}" }],
+    [ALLOWED_READ, `${global}/claude-global.mjs`, ["guard-read"], { ...read("{root}/README.md"), cwd: "{root}" }],
+    [ALLOWED_CMD, `${global}/agy-global.mjs`, ["guard-command"], agyBash],
+    [NEW_MODULE, `${global}/agy-global.mjs`, ["guard-write"], agyWrite],
+    [ALLOWED_READ, `${global}/agy-global.mjs`, ["guard-read"], agyRead],
+  ].map(([label, file, args, payload, env = {}]) => ({ label, file, args, input: JSON.stringify({ ...payload, session_id: "harness-smoke" }), env }));
+})();
+/** Answers that mean a guard failed rather than decided: the shared fail-closed reason and guard-agent's own. */
+const SMOKE_FAILURE_MARKERS = [FAIL_CLOSED_REASON, "could not keep the sub-agent count"];
 const SMOKE_DIRS = ["harness/global", ".claude/hooks"];
 const SMOKE_FILES = ["docs/PROTECTED.txt", "scripts/sandbox-run.mjs"];
-// Runs every hook module of the unchanged copy ("old") and of the written copy ("new") and writes
-// the failures to a file: stdout may carry the modules' own output.
-const SMOKE_RUNNER = `
-import { writeFileSync } from "node:fs";
+// Imports each module named on its command line and reports every result on a line of its own.
+const SMOKE_IMPORTER = `
 import { pathToFileURL } from "node:url";
-const [out, dir, ...files] = process.argv.slice(2);
-const payloads = JSON.parse(process.env.HARNESS_SMOKE_PAYLOADS);
-const failClosed = process.env.HARNESS_SMOKE_FAIL;
-const failures = { old: {}, new: {} };
 const line = (err) => (err instanceof Error ? err.name + ": " + err.message : String(err)).split("\\n")[0].slice(0, 120);
-for (const tree of ["old", "new"]) {
-  const root = dir + "/" + tree;
-  for (const f of files) {
-    const name = f.split("/").pop().replace(/\\.[^.]+$/, "");
-    let mod;
-    try { mod = await import(pathToFileURL(root + "/" + f).href); } catch (err) { failures[tree][f] = line(err); continue; }
-    if (typeof mod.evaluate !== "function") continue;
-    for (const [i, p] of (payloads[name] || []).entries()) {
-      try {
-        const res = await mod.evaluate({ ...p, session_id: "harness-smoke" }, root);
-        if (JSON.stringify(res ?? {}).includes(failClosed)) failures[tree][f + "#" + i] = "a guard failure (fail-closed answer)";
-      } catch (err) { failures[tree][f + "#" + i] = line(err); }
-    }
-  }
+for (const f of process.argv.slice(1)) { // under \`node -e\` the arguments start at 1
+  try { await import(pathToFileURL(f).href); process.stdout.write("\\n@@smoke-ok " + f + "\\n"); }
+  catch (err) { process.stdout.write("\\n@@smoke-fail " + f + "\\t" + line(err) + "\\n"); }
 }
-writeFileSync(out, JSON.stringify(failures));
+process.exit(0);
+`;
+// Runs inside the sandbox. Probes the written copy ("new") and, for what fails there, the unchanged
+// copy ("old"); writes the failures new after the write to a file, since stdout carries the
+// modules' own output. Every probe runs in its own process group and is killed with it at the
+// deadline; the runner stops itself before the caller's timeout, so nothing outlives the check.
+const SMOKE_RUNNER = `
+import { spawn } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import os from "node:os";
+const [out, dir, budget] = process.argv.slice(2);
+const spec = JSON.parse(process.env.HARNESS_SMOKE_SPEC);
+const stopAt = Date.now() + Number(budget);
+const live = new Set();
+const killGroup = (c) => { try { process.kill(-c.pid, "SIGKILL"); } catch { try { c.kill("SIGKILL"); } catch {} } };
+const guard = setTimeout(() => { for (const c of live) killGroup(c); process.exit(3); }, Number(budget) + 200);
+const childEnv = { ...process.env, HARNESS_SMOKE_INNER: "1" };
+delete childEnv.HARNESS_SMOKE_SPEC;
+const run = (root, argv, input, env) => new Promise((resolve) => {
+  const left = stopAt - Date.now();
+  if (left <= 0) return resolve(null);
+  let text = "";
+  let child;
+  try { child = spawn(process.execPath, argv, { cwd: root, detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...childEnv, ...env, CLAUDE_PROJECT_DIR: root } }); } catch { return resolve(null); }
+  live.add(child);
+  const timer = setTimeout(() => killGroup(child), left);
+  child.stdout.on("data", (d) => { text += d; });
+  child.stderr.on("data", (d) => { text += d; });
+  child.stdin.on("error", () => {});
+  child.on("error", () => {});
+  child.on("close", (code, signal) => {
+    clearTimeout(timer);
+    killGroup(child);
+    live.delete(child);
+    resolve(signal || code === null ? null : { status: code, text });
+  });
+  child.stdin.end(input);
+});
+const limit = Math.max(2, Math.min(8, os.availableParallelism ? os.availableParallelism() : 2));
+const pool = async (jobs) => {
+  const results = new Array(jobs.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, async () => {
+    while (next < jobs.length) { const i = next++; results[i] = await jobs[i](); }
+  }));
+  return results;
+};
+const firstLine = (text) => (String(text).split("\\n").find((l) => /^\\w*Error\\b/.test(l.trim())) || "").trim().slice(0, 120);
+const callFailure = (r) => {
+  if (!r) return null;
+  if (spec.markers.some((m) => r.text.includes(m))) return { kind: "call", detail: "answers with its guard-failure refusal" + (firstLine(r.text) ? ", " + firstLine(r.text) : "") };
+  if (r.status !== 0 && r.status !== 2) return { kind: "call", detail: firstLine(r.text) || "exit code " + r.status };
+  return null;
+};
+const probe = async (tree, imports, calls) => {
+  const root = dir + "/" + tree;
+  const jobs = [];
+  if (imports.length) jobs.push(async () => {
+    const r = await run(root, ["--input-type=module", "-e", spec.importer, ...imports.map((f) => root + "/" + f)], "", {});
+    const res = {};
+    for (const f of imports) {
+      const text = r ? r.text : "";
+      const fail = text.split("\\n").find((l) => l.startsWith("@@smoke-fail " + root + "/" + f + "\\t"));
+      if (fail) res["load:" + f] = { kind: "load", file: f, detail: fail.split("\\t").slice(1).join("\\t") };
+      else if (text.includes("@@smoke-ok " + root + "/" + f + "\\n")) res["load:" + f] = null;
+    }
+    return res;
+  });
+  for (const i of calls) {
+    const c = spec.calls[i];
+    if (!existsSync(root + "/" + c.file)) continue;
+    jobs.push(async () => {
+      const r = await run(root, [root + "/" + c.file, ...c.args], c.input.split("{root}").join(JSON.stringify(root).slice(1, -1)), c.env);
+      const f = callFailure(r);
+      return { ["call:" + i]: r ? (f ? { ...f, file: c.file, label: c.label } : null) : undefined };
+    });
+  }
+  return Object.assign({}, ...(await pool(jobs)));
+};
+const allCalls = spec.calls.map((_, i) => i);
+const after = await probe("new", spec.imports, allCalls);
+const failed = Object.keys(after).filter((k) => after[k]);
+let fresh = [];
+if (failed.length) {
+  const before = await probe("old",
+    failed.filter((k) => k.startsWith("load:")).map((k) => k.slice(5)),
+    failed.filter((k) => k.startsWith("call:")).map((k) => Number(k.slice(5))));
+  // Only a clear pass before the write makes a failure new; an unclear result is no verdict.
+  fresh = failed.filter((k) => k in before && before[k] === null).map((k) => after[k]);
+}
+clearTimeout(guard);
+writeFileSync(out, JSON.stringify({ failures: fresh }));
+process.exit(0);
 `;
 
 /** The sandbox wrapper the harness trusts: the project's protected copy, else the global one. */
@@ -1477,12 +1592,31 @@ function smokeSandboxScript(root) {
 }
 
 /**
- * The first hook module that would throw on import or on a guard call once `text` is in `abs`,
- * when it did not before, as a message; else null. The modules are proposed code, so they run
- * only in the kernel sandbox, without network, on a temporary copy with its own harness home;
- * no kernel sandbox, a new file, a timeout or any unclear result is null (no verdict).
+ * Whether `hookSmokeFailure` can give a verdict here: a kernel sandbox that holds `--no-net`
+ * (Landlock ABI 4 or later, or macOS Seatbelt). Elsewhere it always answers null.
  */
-export function hookSmokeFailure(abs, text, root, { timeoutMs = 4000 } = {}) {
+export function hookSmokeSupported(root, platform = process.platform) {
+  if (platform === "win32") return false;
+  const sandbox = smokeSandboxScript(path.resolve(root));
+  if (!sandbox) return false;
+  try {
+    const r = spawnSync(process.execPath, [sandbox, "--check", "--strict-kernel"], { encoding: "utf8", timeout: 10_000 });
+    const caps = JSON.parse(r.stdout || "{}");
+    return caps.supported === true && (caps.mechanism === "darwin-seatbelt" || (caps.mechanism === "linux-landlock" && caps.abi >= 4));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The first hook module that would fail to load, or guard that would fail on a call, once `text`
+ * is in `abs`, when it did not before, as a message; else null. The guards and adapters run as
+ * their hosts run them. The modules are proposed code, so they run only in the kernel sandbox,
+ * without network, on a temporary copy with its own harness home; Windows, a new file, a nested
+ * probe, a timeout or any unclear result is null (no verdict).
+ */
+export function hookSmokeFailure(abs, text, root, { timeoutMs = 8000 } = {}) {
+  if (process.platform === "win32" || process.env.HARNESS_SMOKE_INNER === "1" || timeoutMs < 1000) return null;
   const baseRoot = path.resolve(root);
   const rel = path.relative(baseRoot, abs).split(path.sep).join("/");
   if (!/^(?:harness\/global|\.claude\/hooks)\/[^/]+\.(?:mjs|js|cjs)$/i.test(rel) || !existsSync(abs)) return null;
@@ -1501,7 +1635,7 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 4000 } = {}) {
           const src = path.join(baseRoot, d, n);
           try { if (n.startsWith(".") || !statSync(src).isFile()) continue; } catch { continue; } // statSync follows symlinks
           try { writeFileSync(path.join(dir, tree, d, n), readFileSync(src)); } catch {}
-          if (tree === "old" && /\.mjs$/i.test(n) && d === ".claude/hooks") files.push(`${d}/${n}`);
+          if (tree === "old" && /\.(?:mjs|js|cjs)$/i.test(n)) files.push(`${d}/${n}`);
         }
       }
       for (const f of SMOKE_FILES) {
@@ -1511,21 +1645,25 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 4000 } = {}) {
       writeFileSync(path.join(dir, tree, "README.md"), "probe\n");
     }
     writeFileSync(path.join(dir, "new", rel), text);
-    if (/\.mjs$/i.test(rel) && !files.includes(rel)) files.unshift(rel);
+    if (!files.includes(rel)) files.unshift(rel);
     mkdirSync(path.join(dir, "home"));
     mkdirSync(path.join(dir, "tmp"));
     const runner = path.join(dir, "smoke-runner.mjs"), out = path.join(dir, "home", "result.json"); // the sandbox opens folders without protected files
     writeFileSync(runner, SMOKE_RUNNER);
-    const r = spawnSync(process.execPath, [sandbox, "--strict-kernel", "--root", dir, "--no-net", "--", process.execPath, runner, out, dir, ...files], {
-      cwd: dir, encoding: "utf8", timeout: timeoutMs,
-      env: { PATH: process.env.PATH ?? "", HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp"), TEMP: path.join(dir, "tmp"), TMP: path.join(dir, "tmp"), AGENT_HARNESS_HOME: path.join(dir, "home", ".agent-harness"), HARNESS_MAX_SUBAGENTS: "4", HARNESS_SMOKE_FAIL: FAIL_CLOSED_REASON, HARNESS_SMOKE_PAYLOADS: JSON.stringify(GUARD_SMOKE_PAYLOADS) },
+    // The runner's own deadline leaves room for the sandbox to start and to write the result.
+    const budget = Math.max(500, timeoutMs - 1000);
+    const spec = { calls: SMOKE_CALLS, imports: files, markers: SMOKE_FAILURE_MARKERS, importer: SMOKE_IMPORTER };
+    const r = spawnSync(process.execPath, [sandbox, "--strict-kernel", "--root", dir, "--no-net", "--", process.execPath, runner, out, dir, String(budget)], {
+      cwd: dir, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL",
+      env: { PATH: process.env.PATH ?? "", HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp"), TEMP: path.join(dir, "tmp"), TMP: path.join(dir, "tmp"), AGENT_HARNESS_HOME: path.join(dir, "home", ".agent-harness"), HARNESS_SMOKE_SPEC: JSON.stringify(spec) },
     });
     if (r.status !== 0 || !existsSync(out)) return null;
-    const res = JSON.parse(readFileSync(out, "utf8"));
-    const hit = Object.entries(res?.new ?? {}).find(([k]) => !(k in (res?.old ?? {})));
-    if (!hit) return null;
-    const file = hit[0].replace(/#\d+$/, "");
-    return `after this write ${file} would ${/#\d+$/.test(hit[0]) ? "fail on its first call" : "fail to load"} (${hit[1]})`;
+    const hit = JSON.parse(readFileSync(out, "utf8"))?.failures?.[0];
+    if (!hit || typeof hit.file !== "string") return null;
+    const detail = String(hit.detail ?? "").slice(0, 160);
+    return hit.kind === "call"
+      ? `after this write ${hit.file} would fail on ${String(hit.label ?? "a call")} (${detail}), though it handles that call now`
+      : `after this write ${hit.file} would fail to load (${detail})`;
   } catch {
     return null;
   } finally {
@@ -1539,6 +1677,7 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 4000 } = {}) {
  * later tool call and the agent can no longer repair it (plan C9). Unknown results allow.
  */
 export function classifyWriteSyntax(target, root, input = {}) {
+  const startedAt = Date.now();
   const baseRoot = root ? path.resolve(root) : process.cwd();
   const abs = path.resolve(baseRoot, stripNtfsArtifacts(String(target ?? "")).replace(/\\/g, "/"));
   const rel = path.relative(baseRoot, abs).split(path.sep).join("/");
@@ -1565,7 +1704,8 @@ export function classifyWriteSyntax(target, root, input = {}) {
         const liveAbs = LIVE_MODULE_RE.test(realRel) ? path.resolve(baseRoot, realRel) : abs;
         const broken = brokenHookImport(liveAbs, text, baseRoot);
         if (broken) return { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${broken}. The hooks would fail to load and refuse every later tool call.` };
-        const thrown = hookSmokeFailure(liveAbs, text, baseRoot);
+        // The whole check stays inside 12 s of the hook's 15 s timeout, which blocks the call.
+        const thrown = hookSmokeFailure(liveAbs, text, baseRoot, { timeoutMs: Math.min(8000, WRITE_CHECK_BUDGET_MS - (Date.now() - startedAt)) });
         return thrown ? { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${thrown}. The guards fail closed, so it would refuse every later tool call, this fix included: add the import or definition first, then use it.` } : null;
       }
       const lines = String(r.stderr ?? "").split(/\r?\n/);

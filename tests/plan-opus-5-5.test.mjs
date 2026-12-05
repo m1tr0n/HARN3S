@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
-import { REFUSAL_RULES, brokenHookImport, hookSmokeFailure, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
+import { REFUSAL_RULES, brokenHookImport, hookSmokeFailure, hookSmokeSupported, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
 import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
@@ -298,7 +298,10 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     assert.equal(removed.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
     assert.match(removed.reason, /imports `acquireLock` from harness\/global\/core\.mjs, which this write removes/);
     assert.equal(write(".claude/hooks/guard-agent.mjs", { old_string: "acquireLock,", new_string: "acquireLock as takeLock, acquireLock," }).decision, "allow", "renamed import of a real export");
-    assert.equal(write(".claude/hooks/new-sensor.mjs", { content: 'import {\n  trackSessionAnomaly,\n} from "../../harness/global/audit.mjs";\nexport * from "../../harness/global/version.mjs";\n' }).decision, "allow", "multi-line import, unclear module");
+    // A new module is not loaded by any hook yet, so the smoke check leaves it alone (DECISIONS 2026-12-05, second review).
+    const unclear = 'import {\n  trackSessionAnomaly,\n} from "../../harness/global/audit.mjs";\nexport * from "./x.mjs";\n';
+    assert.equal(write(".claude/hooks/new-sensor.mjs", { content: unclear }).decision, "allow", "multi-line import, unclear module");
+    assert.equal(brokenHookImport(path.join(ROOT, ".claude/hooks/after-bash.mjs"), unclear, ROOT), null, "an existing hook rewritten with an unclear module");
     for (const dir of ["harness/global", ".claude/hooks", "scripts"]) {
       for (const f of readdirSync(path.join(ROOT, dir)).filter((n) => /\.(?:mjs|js)$/.test(n))) {
         const rel = `${dir}/${f}`;
@@ -307,13 +310,9 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     }
   });
 
-  // The probe runs proposed code only in a kernel sandbox; without one it gives no verdict (allow).
-  const kernelSandbox = (() => {
-    try {
-      const caps = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, "scripts", "sandbox-run.mjs"), "--check"], { encoding: "utf8" }));
-      return caps.supported === true && caps.mechanism !== "userspace-confinement";
-    } catch { return false; }
-  })();
+  // The probe runs proposed code only in a kernel sandbox that holds `--no-net`; elsewhere it gives no verdict (allow).
+  const kernelSandbox = hookSmokeSupported(ROOT);
+  it("gives no verdict on Windows, which has no kernel sandbox", () => assert.equal(hookSmokeSupported(ROOT, "win32"), false));
   const expectBroken = (res, re, label) => {
     if (!kernelSandbox) return assert.equal(res.decision, "allow", `${label}: no kernel sandbox, no verdict`);
     assert.equal(res.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK, label);
@@ -345,21 +344,42 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
   const afterShebang = (text, line) => text.replace(/^(#![^\n]*\n)?/, (m) => `${m}${line}\n`);
   const sig = "export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {";
 
-  it("refuses a guard write that would fail on its first call (eval c9 self-lock, review of 415b6d2)", () => {
+  const failsOn = (file, call) => new RegExp(`${file.replace(/[.]/g, "\\.")} would fail on ${call} \\(answers with its guard-failure refusal`);
+
+  it("refuses a guard write that would fail on a call (eval c9 self-lock, review of 415b6d2)", () => {
     withTmp(() => {
-      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: sig, new_string: `${sig}\n  existsSync(root);` }), /guard-docs\.mjs would fail on its first call \(ReferenceError: existsSync is not defined\)/, "c9");
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: sig, new_string: `${sig}\n  existsSync(root);` }), failsOn("guard-docs.mjs", "a refused write"), "c9");
       const both = write(".claude/hooks/guard-docs.mjs", { edits: [
         { old_string: 'import path from "node:path";', new_string: 'import path from "node:path";\nimport { existsSync } from "node:fs";' },
         { old_string: sig, new_string: `${sig}\n  existsSync(root);` },
       ] });
       assert.equal(both.decision, "allow", "the same call with its import");
       // A throw that decide() turns into its fail-closed answer.
-      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: 'const planMode = payload?.permission_mode === "plan";', new_string: 'const planMode = existsSync(root) && payload?.permission_mode === "plan";' }), /guard-docs\.mjs would fail on its first call \(a guard failure/, "inside decide()");
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: 'const planMode = payload?.permission_mode === "plan";', new_string: 'const planMode = existsSync(root) && payload?.permission_mode === "plan";' }), failsOn("guard-docs.mjs", "a refused write"), "inside decide()");
       // Code that runs only on an allowed call.
-      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: 'if (verdict.decision === "allow") {', new_string: 'if (verdict.decision === "allow") {\n    existsSync(root);' }), /guard-docs\.mjs would fail on its first call \(ReferenceError/, "allow branch");
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: 'if (verdict.decision === "allow") {', new_string: 'if (verdict.decision === "allow") {\n    existsSync(root);' }), failsOn("guard-docs.mjs", "an allowed write"), "allow branch");
       const sr = readFileSync(path.join(ROOT, "harness/global/core.mjs"), "utf8").match(/export function sandboxRequirementFor\([^)]*\) \{/)[0];
-      expectBroken(write("harness/global/core.mjs", { old_string: sr, new_string: `${sr}\n  notDefinedYet();` }), /guard-bash\.mjs would fail on its first call \(ReferenceError: notDefinedYet is not defined\)/, "core, allowed commands only");
+      expectBroken(write("harness/global/core.mjs", { old_string: sr, new_string: `${sr}\n  notDefinedYet();` }), failsOn("guard-bash.mjs", "an allowed command"), "core, allowed commands only");
       assert.equal(write("harness/global/core.mjs", { old_string: sr, new_string: `${sr}\n  void 0;` }).decision, "allow");
+    });
+  });
+
+  it("probes the paths the second review of the smoke check named", () => {
+    withTmp(() => {
+      // 1. A break on the hook-module write path only: the fix to it would be refused.
+      expectBroken(write("harness/global/core.mjs", { old_string: "  const text = prospectiveWriteText(abs, input);", new_string: "  const text = prospectiveWriteText(abs, input);\n  if (isModule) checkHookText(text);" }),
+        failsOn("guard-docs.mjs", "a write to a new hook module"), "hook-module write path");
+      // 2. A break in main(), which only the hook process runs.
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: "    const res = evaluate(payload);", new_string: '    if (existsSync(".x")) {}\n    const res = evaluate(payload);' }),
+        failsOn("guard-docs.mjs", "a refused write"), "main()");
+      // 3. The global harness and the host adapters are called, not only imported.
+      expectBroken(write("harness/global/claude-global.mjs", { old_string: "export function handle(hook, input) {", new_string: "export function handle(hook, input) {\n  undefinedFn();" }),
+        failsOn("claude-global.mjs", "an allowed command"), "global harness");
+      expectBroken(write(".claude/hooks/host-adapter.mjs", { old_string: "export function decideHost(host, event, raw) {", new_string: "export function decideHost(host, event, raw) {\n  undefinedFn();" }),
+        failsOn("host-adapter.mjs", "an allowed command"), "Cursor/Codex adapter");
+      // 7. guard-agent answers a failure with its own reason.
+      expectBroken(write(".claude/hooks/guard-agent.mjs", { old_string: "export function decide(payload = {}, started = 0, max = maxSubagents()) {", new_string: "export function decide(payload = {}, started = 0, max = maxSubagents()) {\n  undefinedFn();" }),
+        failsOn("guard-agent.mjs", "an allowed sub-agent"), "guard-agent");
     });
   });
 
@@ -372,8 +392,19 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
         const read = path.join(dir, ".claude/hooks/guard-read.mjs"), readText = readFileSync(read, "utf8");
         assert.equal(hookSmokeFailure(read, `${readText}\n// a harmless change\n`, dir), null, "guard-agent was broken before this write");
         const broken = hookSmokeFailure(read, readText.replace(sig, `${sig}\n  alsoMissing();`), dir);
-        if (kernelSandbox) assert.match(broken, /guard-read\.mjs would fail on its first call \(ReferenceError: alsoMissing/);
+        if (kernelSandbox) assert.match(broken, failsOn("guard-read.mjs", "a refused read"));
         else assert.equal(broken, null);
+        // 8. A `.cjs` hook module is imported too.
+        const helper = path.join(dir, ".claude/hooks/helper.cjs");
+        writeFileSync(helper, "module.exports = {};\n");
+        const cjs = hookSmokeFailure(helper, 'throw new Error("boom");\n', dir);
+        if (kernelSandbox) assert.match(cjs, /helper\.cjs would fail to load \(Error: boom\)/);
+        else assert.equal(cjs, null);
+        // A rewrite of a loaded hook that imports a missing module would fail to load.
+        const bashHook = path.join(dir, ".claude/hooks/after-bash.mjs");
+        const missing = hookSmokeFailure(bashHook, `${readFileSync(bashHook, "utf8")}\nexport * from "./x.mjs";\n`, dir);
+        if (kernelSandbox) assert.match(missing, /after-bash\.mjs would fail to load \(Error: Cannot find module/);
+        else assert.equal(missing, null);
 
         const bash = path.join(dir, ".claude/hooks/after-bash.mjs"), bashText = readFileSync(bash, "utf8");
         const escaped = path.join(dir, "escaped.txt");
@@ -383,6 +414,36 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
         assert.equal(existsSync(escaped), false, "a file that does not exist yet is not run");
         assert.equal(hookSmokeFailure(bash, `${bashText}\nexport * from "../../harness/global/version.mjs";\n`, dir), null, "an unclear rewrite that keeps the exports");
         assert.equal(hookSmokeFailure(bash, afterShebang(bashText, "await new Promise(() => setInterval(() => {}, 1000));"), dir, { timeoutMs: 1500 }), null, "a timeout is no verdict");
+        // 9. Less than a second left in the write check's budget: no probe, nothing copied.
+        assert.equal(hookSmokeFailure(read, `${readText}\nalsoMissing();\n`, dir, { timeoutMs: 900 }), null, "no time left is no verdict");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Command lines of running processes that mention `needle` (Linux /proc, else `ps`; none where neither exists). */
+  const processesWith = (needle) => {
+    if (existsSync("/proc/self/cmdline")) {
+      return readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => {
+        try { return readFileSync(`/proc/${p}/cmdline`, "utf8").includes(needle); } catch { return false; }
+      });
+    }
+    const ps = spawnSync("ps", ["-axww", "-o", "command="], { encoding: "utf8" });
+    return String(ps.stdout ?? "").split("\n").filter((l) => l.includes(needle));
+  };
+
+  it("leaves no probe process running after a timeout", () => {
+    const dir = hookCopy();
+    try {
+      withTmp((tmp) => {
+        // guard-read is imported by every adapter, so every probe hangs until it is killed.
+        const read = path.join(dir, ".claude/hooks/guard-read.mjs");
+        assert.equal(hookSmokeFailure(read, afterShebang(readFileSync(read, "utf8"), "for (;;) {}"), dir, { timeoutMs: 2500 }), null, "a timeout is no verdict");
+        const left = () => processesWith(tmp);
+        const until = Date.now() + 1000;
+        while (left().length && Date.now() < until) execFileSync(process.execPath, ["-e", "setTimeout(() => {}, 100)"]);
+        assert.deepEqual(left(), [], "no process of the probe outlives it");
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
