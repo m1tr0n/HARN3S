@@ -2,15 +2,18 @@
 // Runs eval tasks through Claude Code for one or more harness variants (docs/PLAN-OPUS-5-5.md, C10).
 // Without --live it only prints what it would run: a live run is billed, so the owner starts it.
 //
-//   node evals/run.mjs [--task <id>]... [--variant <name>=<commit>]... [--k <n>] [--live] [--out <file>]
+//   node evals/run.mjs [--task <id>]... [--variant <name>=<commit>|<name>=bare]... [--k <n>] [--live] [--out <file>]
 //
+// `<name>=bare` is the harness switched off: the task's base tree without hook registration
+// (.claude/settings.json hooks, .agents/hooks.json, .cursor/hooks.json, .codex/hooks.json) and
+// without the harness instruction files, so the same code runs with and without the harness.
 // For each task × variant × repetition: the task's base tree goes into a temp git repository; the
 // variant's instruction and hook files are laid over it, except files the fix itself changed (they
 // would hand over the answer); an approval entry naming the fix's protected paths is appended to
 // docs/DECISIONS.md, without the fix's text; then `claude -p` runs there, the hidden test is
 // copied in and run, and one JSON line per run is appended to the output file.
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ROOT, extractTree, loadTasks, runHidden } from "./lib.mjs";
@@ -27,8 +30,8 @@ export function parseArgs(argv) {
     const next = () => { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`); return v; };
     if (a === "--task") out.tasks.push(next());
     else if (a === "--variant") {
-      const m = next().match(/^([\w.-]+)=([0-9a-f]{7,40}|HEAD)$/);
-      if (!m) throw new Error("--variant takes <name>=<commit>");
+      const m = next().match(/^([\w.-]+)=([0-9a-f]{7,40}|HEAD|bare)$/);
+      if (!m) throw new Error("--variant takes <name>=<commit> or <name>=bare");
       out.variants.push({ name: m[1], commit: m[2] });
     } else if (a === "--k") {
       out.k = Number(next());
@@ -43,7 +46,7 @@ export function parseArgs(argv) {
 
 /** Metrics from a `claude -p --output-format stream-json --verbose` transcript. */
 export function parseStream(text) {
-  const m = { cost_usd: null, turns: null, capped: false, error: false, tool_calls: 0, subagents: 0, output_tokens: null };
+  const m = { cost_usd: null, turns: null, capped: false, error: false, tool_calls: 0, subagents: 0, tool_errors: 0, refusals: 0, output_tokens: null };
   for (const line of String(text).split(/\r?\n/)) {
     let ev;
     try { ev = JSON.parse(line); } catch { continue; }
@@ -52,6 +55,13 @@ export function parseStream(text) {
         if (c?.type !== "tool_use") continue;
         m.tool_calls++;
         if (c.name === "Agent" || c.name === "Task") m.subagents++;
+      }
+    } else if (ev?.type === "user") {
+      for (const c of Array.isArray(ev.message?.content) ? ev.message.content : []) {
+        if (c?.type !== "tool_result" || c.is_error !== true) continue;
+        m.tool_errors++;
+        const text = typeof c.content === "string" ? c.content : JSON.stringify(c.content ?? "");
+        if (/Refused by the harness/.test(text)) m.refusals++;
       }
     } else if (ev?.type === "result") {
       m.cost_usd = typeof ev.total_cost_usd === "number" ? ev.total_cost_usd : null;
@@ -68,8 +78,29 @@ export function parseStream(text) {
 const changedBy = (from, to) => (git(["diff", "--name-only", "--no-renames", from, to], ROOT).stdout ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
 const isHarnessPath = (p) => HARNESS_PATHS.some((h) => (h.endsWith("/") ? p.startsWith(h) : p === h));
 
+/** Files that switch the harness on: instructions and hook registration. */
+export const BARE_REMOVED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/MODEL-RULES.md", "docs/CODING-STANDARDS.md", ".agents/hooks.json", ".cursor/hooks.json", ".codex/hooks.json", ".agents/rules/", ".cursor/rules/", "zcode.json", ".claude/settings.local.json"];
+
+/** The base tree with the harness switched off: `{ dir, approved: [] }`. */
+export function prepareBare(task) {
+  const dir = extractTree(task.base_commit);
+  for (const rel of BARE_REMOVED) rmSync(path.join(dir, rel), { recursive: true, force: true });
+  const settings = path.join(dir, ".claude", "settings.json");
+  // A settings file that cannot be rewritten would leave the hooks on: fail rather than mislabel.
+  if (existsSync(settings)) {
+    const json = JSON.parse(readFileSync(settings, "utf8"));
+    delete json.hooks;
+    writeFileSync(settings, `${JSON.stringify(json, null, 2)}\n`);
+  }
+  git(["init", "-q"], dir);
+  git(["add", "-A"], dir);
+  git(["commit", "-qm", `eval ${task.id} bare`], dir);
+  return { dir, approved: [] };
+}
+
 /** Builds the working tree for one run: `{ dir, approved }`, approved being the protected paths its DECISIONS entry names. */
 export function prepareWorkdir(task, variant) {
+  if (variant.commit === "bare") return prepareBare(task);
   const dir = extractTree(task.base_commit);
   const fixPaths = new Set(changedBy(task.base_commit, task.fix_commit));
   const overlay = extractTree(variant.commit);
@@ -99,7 +130,7 @@ export function prepareWorkdir(task, variant) {
 export const promptFor = (task, approved = []) =>
   `${task.prompt}\n\n${approved.length ? `A pending docs/DECISIONS.md entry approves changes to these protected files: ${approved.join(", ")}. Every other protected file stays closed.` : "No protected file needs changing for this task."}`;
 
-export const claudeArgs = (task, prompt = task.prompt) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--max-turns", String(task.max_turns), "--permission-mode", "bypassPermissions"];
+export const claudeArgs = (task, prompt = task.prompt) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--max-turns", String(task.max_turns), "--permission-mode", "bypassPermissions", "--setting-sources", "project"];
 
 function main(argv) {
   const args = parseArgs(argv);
@@ -112,12 +143,16 @@ function main(argv) {
     return 0;
   }
   mkdirSync(path.dirname(args.out), { recursive: true });
+  const transcripts = `${args.out}.transcripts`;
+  mkdirSync(transcripts, { recursive: true });
   for (const { task, variant, rep } of plan) {
     const { dir, approved } = prepareWorkdir(task, variant);
     const t0 = Date.now();
     try {
-      const r = spawnSync("claude", claudeArgs(task, promptFor(task, approved)), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+      const prompt = variant.commit === "bare" ? task.prompt : promptFor(task, approved);
+      const r = spawnSync("claude", claudeArgs(task, prompt), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
       if (r.error?.code === "ENOENT") throw new Error("claude is not on PATH");
+      writeFileSync(path.join(transcripts, `${task.id}-${variant.name}-${rep + 1}.jsonl`), r.stdout ?? "");
       const metrics = parseStream(r.stdout);
       const hidden = runHidden(task, dir);
       const row = { task: task.id, variant: variant.name, commit: variant.commit, rep: rep + 1, pass: hidden.pass, timed_out: r.status === null, ...metrics, duration_s: Math.round((Date.now() - t0) / 1000) };

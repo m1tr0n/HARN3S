@@ -1,0 +1,9 @@
+{
+  "id": "c8-subagent-count",
+  "base_commit": "fefd91fa8ada08fc316dfd9e7ac597119f91b111",
+  "fix_commit": "fd91da08d38ec5f96ba653f56b6cb23a90c489a2",
+  "prompt": "The sub-agent guard .claude/hooks/guard-agent.mjs has two holes. It counts every tool the PreToolUse matcher sends it, so task-list tools such as TaskUpdate use up the sub-agent limit; only `Agent` and `Task` start a sub-agent. And a counter file it cannot read as a whole number (a string, a negative number, an array, broken JSON) silently restarts at 0, which removes the limit. Make the guard pass any other tool through uncounted, and refuse a sub-agent when the counter is unreadable. Keep `evaluate(payload, root, opts)` and `counterFile(root, sessionId)` exported with their signatures.",
+  "hidden_test": "evals/hidden/c8-subagent-count.test.mjs",
+  "max_turns": 50,
+  "timeout_s": 1500
+}

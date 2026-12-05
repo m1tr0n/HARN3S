@@ -1,0 +1,9 @@
+{
+  "id": "c14-readopt-protection",
+  "base_commit": "fefd91fa8ada08fc316dfd9e7ac597119f91b111",
+  "fix_commit": "fd91da08d38ec5f96ba653f56b6cb23a90c489a2",
+  "prompt": "Re-adopting a project with scripts/adopt.mjs keeps the project's existing docs/PROTECTED.txt, so a project adopted before the sub-agent guard and the Claude agents existed never gets them protected: the agent may edit them. Make re-adoption add the harness entries of the template list (harness/templates/docs/PROTECTED.txt) that exist in the project and are missing from its list, without removing or reordering the project's own entries. `adoptProject({ targetDir, sourceRepo })` keeps its signature.",
+  "hidden_test": "evals/hidden/c14-readopt-protection.test.mjs",
+  "max_turns": 50,
+  "timeout_s": 1500
+}

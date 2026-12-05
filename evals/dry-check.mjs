@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { extractTree, loadTasks, runHidden } from "./lib.mjs";
 import { prepareWorkdir } from "./run.mjs";
 
-/** `{ id, base, prepared, fix, ok }` per task; each is whether the hidden test passed on that tree. */
+/** `{ id, base, prepared, bare, fix, ok }` per task; each is whether the hidden test passed on that tree. */
 export function dryCheck(tasks = loadTasks(), variant = { name: "current", commit: "HEAD" }) {
   return tasks.map((task) => {
     const on = (dir) => {
@@ -17,7 +17,8 @@ export function dryCheck(tasks = loadTasks(), variant = { name: "current", commi
     const base = on(extractTree(task.base_commit));
     const prepared = on(prepareWorkdir(task, variant).dir);
     const fix = on(extractTree(task.fix_commit));
-    return { id: task.id, base, prepared, fix, ok: !base && !prepared && fix };
+    const bare = on(prepareWorkdir(task, { name: "off", commit: "bare" }).dir);
+    return { id: task.id, base, prepared, bare, fix, ok: !base && !prepared && !bare && fix };
   });
 }
 
@@ -26,7 +27,7 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
   const only = i > 0 ? process.argv[i + 1] : null;
   try {
     const rows = dryCheck(loadTasks().filter((t) => !only || t.id === only));
-    for (const r of rows) console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id}: base ${r.base ? "passes" : "fails"}, prepared ${r.prepared ? "passes (the overlay leaks the fix)" : "fails"}, fix ${r.fix ? "passes" : "fails"}`);
+    for (const r of rows) console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id}: base ${r.base ? "passes" : "fails"}, prepared ${r.prepared ? "passes (the overlay leaks the fix)" : "fails"}, bare ${r.bare ? "passes" : "fails"}, fix ${r.fix ? "passes" : "fails"}`);
     process.exitCode = rows.length && rows.every((r) => r.ok) ? 0 : 1;
   } catch (err) {
     console.error(`dry-check: ${err instanceof Error ? err.message : err}`);
