@@ -51,3 +51,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-05 — verify runs the project's tests on any stack · active · `ADOPT.md`, `harness/templates/docs/PROTECTED.txt`, `package.json`, `scripts/adopt.mjs`, `scripts/verify.config.json`, `scripts/verify.mjs`
 - 2026-12-05 — A guard write is refused when the new guard would throw on its first call · active · `.claude/hooks`, `harness/global`, `harness/global/core.mjs`
 - 2026-12-05 — Review findings on the guard smoke check: sandbox, allow paths, baseline · active · `harness/global/core.mjs`
+- 2026-12-05 — Second review of the guard smoke check: probe the real hook processes · active · `./x.mjs`, `agy-adapter.mjs`, `agy-global.mjs`, `docs/CHANGELOG.md`, `harness/global/claude-global.mjs`, `harness/global/core.mjs`, `host-adapter.mjs`
