@@ -1444,6 +1444,7 @@ const SMOKE_PROBE_TEXT = "export const probe = 1;\n";
  * approval path every fix to a protected hook module takes, and Edits of it the Edit path.
  */
 const SMOKE_PROTECTED_MODULE = "scripts/smoke-protected.mjs";
+const SMOKE_HOOK_FOLDER_MODULE = ".claude/hooks/harness-smoke-probe.mjs";
 const SMOKE_PENDING_ENTRY = `\n## 2026-01-01 — Smoke probe\n\n- **Decision:** \`${SMOKE_PROTECTED_MODULE}\` changes in the probe.\n- **Why:** probe.\n- **Status:** active.\n`;
 /**
  * Hook entry points as their hosts start them (`node <file> ...args`, the payload on stdin).
@@ -1462,6 +1463,10 @@ const SMOKE_CALLS = (() => {
   const protectedWrite = claude("Write", { file_path: SMOKE_PROTECTED_MODULE, content: "export const probe = 2;\n" });
   const protectedEdit = claude("MultiEdit", { file_path: SMOKE_PROTECTED_MODULE, edits: [{ old_string: "probe = 1", new_string: "probe = 2" }, { old_string: "export", new_string: "export", replace_all: true }] });
   const APPROVED = "an approved write to a protected module", EDIT = "an approved edit of a protected module";
+  // A module that does not exist yet in a hook folder: branches specific to those folders run, and
+  // the smoke check it starts in turn stops at once (new file), so probes never nest.
+  const HOOK_FOLDER = "a write to a new module in .claude/hooks";
+  const hookFolderWrite = claude("Write", { file_path: SMOKE_HOOK_FOLDER_MODULE, content: SMOKE_PROBE_TEXT });
   const REFUSED_CMD = "a refused command", ALLOWED_CMD = "an allowed command", ALLOWED_READ = "an allowed read", NEW_MODULE = "a write to a hook module";
   const hooks = ".claude/hooks", global = "harness/global";
   return [
@@ -1473,6 +1478,7 @@ const SMOKE_CALLS = (() => {
     ["an allowed write", `${hooks}/guard-docs.mjs`, [], claude("Write", { file_path: ".scratch/probe.txt", content: "x" })],
     [NEW_MODULE, `${hooks}/guard-docs.mjs`, [], write],
     [APPROVED, `${hooks}/guard-docs.mjs`, [], protectedWrite],
+    [HOOK_FOLDER, `${hooks}/guard-docs.mjs`, [], hookFolderWrite],
     [EDIT, `${hooks}/guard-docs.mjs`, [], protectedEdit],
     ["an allowed sub-agent", `${hooks}/guard-agent.mjs`, [], agent, { env: { HARNESS_MAX_SUBAGENTS: "4" }, mustAllow: true }],
     ["a sub-agent over the limit", `${hooks}/guard-agent.mjs`, [], agent, { env: { HARNESS_MAX_SUBAGENTS: "0" } }],
@@ -1489,6 +1495,7 @@ const SMOKE_CALLS = (() => {
     [ALLOWED_CMD, `${global}/claude-global.mjs`, ["guard-command"], bash("echo ok")],
     [NEW_MODULE, `${global}/claude-global.mjs`, ["guard-write"], write],
     [APPROVED, `${global}/claude-global.mjs`, ["guard-write"], protectedWrite],
+    [HOOK_FOLDER, `${global}/claude-global.mjs`, ["guard-write"], hookFolderWrite],
     [EDIT, `${global}/claude-global.mjs`, ["guard-write"], protectedEdit],
     [ALLOWED_READ, `${global}/claude-global.mjs`, ["guard-read"], claude("Read", { file_path: "%ROOT%/README.md" })],
     [ALLOWED_CMD, `${global}/agy-global.mjs`, ["guard-command"], agy("run_command", { CommandLine: "echo ok" })],
@@ -1523,6 +1530,10 @@ import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import os from "node:os";
 const [out, dir, budget] = process.argv.slice(2);
+// On Linux \`unshare -Unpf\` makes this process PID 1 of its own PID and network namespaces. Any
+// other PID means sandbox-run fell back to Landlock alone, which leaves UDP and signals open:
+// start no proposed code (no verdict).
+if (process.platform === "linux" && process.pid !== 1) process.exit(4);
 const spec = JSON.parse(process.env.HARNESS_SMOKE_SPEC);
 const stopAt = Date.now() + Number(budget);
 const live = new Set();
@@ -1613,10 +1624,17 @@ process.exit(0);
  * by a pending DECISIONS entry, as a fix to a protected hook module is. Git runs here, on files
  * this function writes, before any proposed code starts; it throws on failure (no verdict).
  */
-function smokeApprovalFixture(tree) {
+/** Milliseconds left before `deadline`; throws (no verdict) when too little is left to do anything. */
+const smokeMsLeft = (deadline) => {
+  const ms = deadline - Date.now();
+  if (ms < 200) throw new Error("the smoke probe ran out of time");
+  return ms;
+};
+
+function smokeApprovalFixture(tree, deadline = Infinity) {
   const git = (...args) => {
     const r = spawnSync("git", ["-c", "user.name=harness-smoke", "-c", "user.email=harness-smoke@invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
-      { cwd: tree, encoding: "utf8", timeout: 3000, env: { PATH: process.env.PATH ?? "", HOME: tree, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull } });
+      { cwd: tree, encoding: "utf8", timeout: Math.min(3000, smokeMsLeft(deadline)), env: { PATH: process.env.PATH ?? "", HOME: tree, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull } });
     if (r.status !== 0) throw new Error(`git ${args[0]} failed in the probe copy`);
   };
   const decisions = path.join(tree, "docs", "DECISIONS.md");
@@ -1639,9 +1657,9 @@ function smokeApprovalFixture(tree) {
  * secret paths, within the copy limits; else only SMOKE_FILES. Git runs here, outside the sandbox,
  * on the real repository; proposed code never sees anything but the copy.
  */
-function smokeCopyFiles(root) {
+function smokeCopyFiles(root, deadline = Infinity) {
   // Untracked files git does not ignore count too: a hook may import a module the agent just made.
-  const r = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", timeout: 3000 });
+  const r = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", timeout: Math.min(3000, smokeMsLeft(deadline)) });
   if (r.status !== 0) return SMOKE_FILES;
   // Hook registrations stay out: with them the global harness defers to the project's and its probes check nothing.
   const files = String(r.stdout ?? "").split("\0").filter((f) => f && !isSecretPath(f) && !f.split("/").some((p) => p === ".git") &&
@@ -1672,7 +1690,9 @@ export function hookSmokeSupported(root, platform = process.platform) {
   if (platform === "win32") return false;
   const sandbox = smokeSandboxScript(path.resolve(root));
   if (!sandbox) return false;
-  const r = spawnSync(process.execPath, [sandbox, ...smokeSandboxFlags(platform), "--root", path.resolve(root), "--", process.execPath, "-e", "0"], { cwd: root, encoding: "utf8", timeout: 10_000 });
+  // The same condition the runner checks: on Linux, its own namespaces (PID 1), else no probe.
+  const probe = platform === "linux" ? "process.exit(process.pid === 1 ? 0 : 4)" : "0";
+  const r = spawnSync(process.execPath, [sandbox, ...smokeSandboxFlags(platform), "--root", path.resolve(root), "--", process.execPath, "-e", probe], { cwd: root, encoding: "utf8", timeout: 10_000 });
   return r.status === 0;
 }
 
@@ -1694,10 +1714,13 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 8000 } = {}) {
   let dir = "";
   try {
     dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "harness-smoke-")));
-    const extra = smokeCopyFiles(baseRoot);
+    // Copying and git calls stop at this deadline (no verdict); the sandbox needs the last second.
+    const deadline = startedAt + timeoutMs - 1000;
+    const extra = smokeCopyFiles(baseRoot, deadline);
     const files = [];
     for (const tree of ["old", "new"]) {
       for (const f of extra) {
+        smokeMsLeft(deadline);
         const src = path.join(baseRoot, f);
         try { if (!statSync(src).isFile()) continue; } catch { continue; }
         mkdirSync(path.dirname(path.join(dir, tree, f)), { recursive: true });
@@ -1716,7 +1739,7 @@ export function hookSmokeFailure(abs, text, root, { timeoutMs = 8000 } = {}) {
       }
       mkdirSync(path.join(dir, tree, ".scratch"), { recursive: true });
       if (!existsSync(path.join(dir, tree, "README.md"))) writeFileSync(path.join(dir, tree, "README.md"), "probe\n");
-      smokeApprovalFixture(path.join(dir, tree));
+      smokeApprovalFixture(path.join(dir, tree), deadline);
     }
     writeFileSync(path.join(dir, "new", rel), text);
     if (!files.includes(rel)) files.unshift(rel);

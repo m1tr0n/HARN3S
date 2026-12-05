@@ -481,6 +481,15 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
       expectBroken(write("harness/global/core.mjs", { old_string: "if (e?.replace_all === true) {", new_string: "if (undefinedFn() || e?.replace_all === true) {" }),
         failsOn("guard-docs.mjs", "an approved edit of a protected module"), "Edit path");
     });
+    withTmp(() => {
+      // Review of f0279f0: a branch that runs only for writes into the hook folders.
+      const at = "  const targetRel = toTargetRel(target, root);";
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: at, new_string: `${at}\n  if (targetRel.startsWith(".claude/hooks/")) existsSync(targetRel);` }),
+        failsOn("guard-docs.mjs", "a write to a new module in .claude/hooks"), "hook-folder write path");
+      // Too little time left for the copy: no verdict, nothing left behind.
+      const docs = path.join(ROOT, ".claude/hooks/guard-docs.mjs");
+      assert.equal(hookSmokeFailure(docs, readFileSync(docs, "utf8").replace(sig, `${sig}\n  existsSync(root);`), ROOT, { timeoutMs: 1100 }), null, "out of time is no verdict");
+    });
     const dir = hookCopy();
     try {
       withTmp(() => {
