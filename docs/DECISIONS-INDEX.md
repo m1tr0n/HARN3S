@@ -55,3 +55,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-05 — Merge of the two second-review fixes of the guard smoke check · active · `./x.mjs`, `.cjs`, `.claude/hooks`, `.js`, `.mjs`, `claude/smoke-check-hosts-179650177012007`, `harness/global`, `harness/global/core.mjs`
 - 2026-12-05 — Fourth review of the guard smoke check: probe the approved protected write and Edit · active · `docs/CODING-STANDARDS.md`, `docs/DECISIONS.md`, `docs/PROTECTED.txt`, `harness/global/core.mjs`, `scripts/smoke-protected.mjs`
 - 2026-12-05 — Fifth review of the guard smoke check: no probe without namespaces on Linux · active · `.claude/hooks`, `docs/CODING-STANDARDS.md`, `docs/CONSTRAINTS.md`, `harness/global/core.mjs`
+- 2026-12-05 — The write check of a hook module is exempt from the latency budget and from pure decide() · active · `.claude/hooks`, `docs/CODING-STANDARDS.md`, `docs/CONSTRAINTS.md`, `harness/global`

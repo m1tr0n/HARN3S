@@ -427,3 +427,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** a strict-unshare flag in `sandbox-run.mjs` (a second protected file; the PID 1 check inside the sandbox proves the same and costs nothing); a `sandbox-run --check` call before every probe (one more process start on every hook-module write).
 - **Verified by:** unit tests in `tests/plan-opus-5-5.test.mjs` (the hook-folder write path, the deadline, the runner's namespace check); `npm run verify -- --full` as recorded in the commit; independent review pending in a fresh session.
 - **Status:** active.
+
+## 2026-12-05 — The write check of a hook module is exempt from the latency budget and from pure decide()
+
+- **Decision:** Paths changed under this entry: `docs/CONSTRAINTS.md`, `docs/CODING-STANDARDS.md`. The 25 ms p95 budget applies to every hook call except a write to an existing module in `harness/global/` or `.claude/hooks/`, whose smoke check takes about 1 s and at most 12 s. CQS §2 gains the same exception: `classifyWriteSyntax()` may spawn `node --check`, copy the repository to a temporary folder and start the sandboxed probe for such a write, because the verdict depends on running the proposed code; it still writes nothing to the workspace, the audit log or the harness state. §5 is brought up to date: a call to a name that does not exist yet is refused by the smoke check where a kernel sandbox with namespaces exists, and still locks the tools elsewhere. Owner approval: "Выполняй всё по шагам" on 2026-12-05, answering the question of an exception or a new design.
+- **Why:** These writes are rare (hook-module edits only), and a refused self-lock saves a whole session; the red-team latency benchmark does not include them.
+- **Rejected alternatives:** moving the probe into `evaluate()` (every adapter and the global harness would need the same wiring, and `decide()` would give a different verdict than the hook); a redesign without probes (none known that catches a throw on a call path).
+- **Verified by:** `npm run verify -- --full` (rules check of the protected files) as recorded in the commit.
+- **Status:** active.
