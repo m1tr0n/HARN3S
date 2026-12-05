@@ -363,3 +363,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** a syntax or lint check on every project file (breaks the 25 ms hook budget and blocks intermediate states); a line-number editor and a `cat` limit (the host already reads in slices and truncates output); a per-session note state in the guard (new disk writes in a fail-closed hook for a few hundred characters).
 - **Verified by:** new unit tests in `tests/plan-opus-5-5.test.mjs` and the updated F06 test; `npm test` and `npm run verify -- --full` as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-05 — Review findings on the hook import check
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `.claude/hooks/guard-bash.mjs`, `scripts/adopt.mjs`; outside the protected list the tests. The independent review of commit a470a32 (verdict REJECTED) found false refusals of valid writes: later names of `export const a = 1, b = 2`, comments inside import or export braces, `export function*name`, and export-like text in comments; a symlinked or differently cased path skipping the removal check; a note that read as allowing home writes; LF lines appended to a CRLF `.gitignore`. Fixes: comments are removed inside braces; a missing import is refused only when the name appears nowhere in the source module as a word, so any export form the patterns miss is allowed; generator exports are matched; the removal check uses the real path and compares paths without case on macOS and Windows; the note says home files are denied; the appended lines keep the file's line ending. Owner approval: the 2026-12-05 plan approval covers fixing its review findings.
+- **Why:** The task requires that unclear cases allow: a false refusal of a hook edit costs more than a missed one.
+- **Rejected alternatives:** a full JavaScript parser (a dependency or a large hand-written parser in the fail-closed core).
+- **Verified by:** unit tests for each finding in `tests/plan-opus-5-5.test.mjs`; `npm test` and `npm run verify -- --full` as recorded in the commit.
+- **Status:** active.

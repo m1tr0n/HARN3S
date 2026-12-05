@@ -1363,10 +1363,10 @@ export function exportedNames(text) {
   const t = String(text);
   if (/^export\s*\*|^export\s*\{[^}]*\}\s*from\b|^export\s+(?:const|let|var)\s*[{[]/m.test(t)) return null;
   const names = new Set();
-  for (const m of t.matchAll(/^export\s+(?:async\s+)?(?:function\s*\*?|class|const|let|var)\s+([\w$]+)/gm)) names.add(m[1]);
+  for (const m of t.matchAll(/^export\s+(?:async\s+)?(?:function\s*\*?\s*|(?:class|const|let|var)\s+)([\w$]+)/gm)) names.add(m[1]);
   if (/^export\s+default\b/m.test(t)) names.add("default");
   for (const m of t.matchAll(/^export\s*\{([^}]*)\}/gm)) {
-    for (const part of m[1].split(",")) {
+    for (const part of stripBraceComments(m[1]).split(",")) {
       const p = part.trim();
       if (p) names.add(p.split(/\s+as\s+/).pop().trim());
     }
@@ -1374,11 +1374,16 @@ export function exportedNames(text) {
   return names;
 }
 
+/** Text between `{` and `}` of an import or export list, without comments. */
+function stripBraceComments(s) {
+  return String(s).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+}
+
 /** Static named imports of relative modules: [{ spec, names }]. */
 export function namedImports(text) {
   const out = [];
   for (const m of String(text).matchAll(/^import\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["'](\.[^"']+)["']/gm)) {
-    const names = m[1].split(",").map((p) => p.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean);
+    const names = stripBraceComments(m[1]).split(",").map((p) => p.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean);
     out.push({ spec: m[2], names });
   }
   return out;
@@ -1398,7 +1403,8 @@ export function brokenHookImport(abs, text, root) {
     try { srcText = readFileSync(src, "utf8"); } catch { continue; }
     const have = exportedNames(srcText);
     if (!have) continue;
-    const missing = names.find((n) => !have.has(n));
+    // A name the patterns miss but the source spells somewhere may be a real export: allow.
+    const missing = names.find((n) => !have.has(n) && !new RegExp(`(?<![\\w$])${n.replace(/\$/g, "\\$")}(?![\\w$])`).test(srcText));
     if (missing) return `${rel(abs)} imports \`${missing}\`, which ${rel(src)} does not export: add the export first`;
   }
   let oldText;
@@ -1407,16 +1413,18 @@ export function brokenHookImport(abs, text, root) {
   if (!before || !after) return null;
   const dropped = [...before].filter((n) => !after.has(n));
   if (!dropped.length) return null;
+  const foldCase = process.platform === "win32" || process.platform === "darwin";
+  const same = (a, b) => (foldCase ? a.toLowerCase() === b.toLowerCase() : a === b);
   for (const dir of ["harness/global", ".claude/hooks", "scripts"]) {
     let files = [];
     try { files = readdirSync(path.join(root, dir)).filter((f) => /\.(?:mjs|js)$/.test(f)); } catch { continue; }
     for (const f of files) {
       const other = path.join(root, dir, f);
-      if (other === abs) continue;
+      if (same(other, abs)) continue;
       let otherText;
       try { otherText = readFileSync(other, "utf8"); } catch { continue; }
       for (const { spec, names } of namedImports(otherText)) {
-        if (path.resolve(path.dirname(other), spec) !== abs) continue;
+        if (!same(path.resolve(path.dirname(other), spec), abs)) continue;
         const used = names.find((n) => dropped.includes(n));
         if (used) return `${rel(other)} imports \`${used}\` from ${rel(abs)}, which this write removes: change the importer first`;
       }
@@ -1454,7 +1462,7 @@ export function classifyWriteSyntax(target, root, input = {}) {
       const r = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", timeout: 10_000 });
       if (r.status === null) return null; // a timeout or a signal is no verdict
       if (r.status === 0) {
-        const broken = brokenHookImport(abs, text, baseRoot);
+        const broken = brokenHookImport(LIVE_MODULE_RE.test(realRel) ? path.resolve(baseRoot, realRel) : abs, text, baseRoot);
         return broken ? { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${broken}. The hooks would fail to load and refuse every later tool call.` } : null;
       }
       const lines = String(r.stderr ?? "").split(/\r?\n/);

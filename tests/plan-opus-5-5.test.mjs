@@ -276,6 +276,28 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     }
   });
 
+  it("allows valid ESM the patterns read loosely (review of a470a32)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "harness-imports-"));
+    try {
+      mkdirSync(path.join(dir, "scripts"));
+      const src = path.join(dir, "scripts", "src.mjs");
+      writeFileSync(src, "export const a = 1, b = 2;\nexport function*gen() {}\n/*\nexport function ghost() {}\n*/\nexport {\n  c, // note\n  d,\n};\nconst c = 3, d = 4;\n");
+      const user = path.join(dir, "scripts", "user.mjs");
+      for (const text of [
+        'import { b } from "./src.mjs";\n',
+        'import { gen } from "./src.mjs";\n',
+        'import {\n  a, // used here\n  d,\n} from "./src.mjs";\n',
+      ]) assert.equal(brokenHookImport(user, text, dir), null, text);
+      assert.match(brokenHookImport(user, 'import { nowhere } from "./src.mjs";\n', dir), /imports `nowhere`/);
+      writeFileSync(path.join(dir, "scripts", "other.mjs"), 'import { gen } from "./src.mjs";\n');
+      const dropGhost = readFileSync(src, "utf8").replace("/*\nexport function ghost() {}\n*/\n", "");
+      assert.equal(brokenHookImport(src, dropGhost, dir), null, "removing commented-out text");
+      assert.match(brokenHookImport(src, readFileSync(src, "utf8").replace("export function*gen", "function*gen"), dir), /other\.mjs imports `gen`/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("refuses hook-control JSON that does not parse and leaves other files alone", () => {
     assert.equal(write(".claude/settings.json", { content: '{"hooks": }' }).ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
     assert.equal(write(".claude/settings.json", { content: '{"hooks": {}}' }).decision, "allow");

@@ -352,7 +352,7 @@ describe("Audit 2026-12-03 fixes", () => {
     const ok = handleAgy("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "git status" } } }));
     assert.equal(ok.decision, "allow");
     const out = evaluateBash({ tool_name: "Bash", tool_input: { command: "node /tmp/x.mjs" } }, ROOT, { audit: false }).output;
-    assert.match(out.hookSpecificOutput.additionalContext, /^Whole command ran in the harness sandbox \(.*\): no writes outside the workspace/);
+    assert.match(out.hookSpecificOutput.additionalContext, /^Whole command ran in the harness sandbox \(.*\): writes outside the workspace or to home are denied/);
     assert.ok(out.hookSpecificOutput.additionalContext.length <= 160, "one short line");
   });
 

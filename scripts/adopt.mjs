@@ -437,7 +437,8 @@ export async function adoptProject({
   const ignoreText = existsSync(ignorePath) ? readFileSync(ignorePath, "utf8") : "";
   const ignoreLines = new Set(ignoreText.split(/\r?\n/).map((l) => l.trim()));
   const missingIgnore = [".scratch/*", "!.scratch/.gitkeep"].filter((l) => !ignoreLines.has(l));
-  if (missingIgnore.length) writeAtomicText(ignorePath, `${ignoreText.replace(/\n*$/, ignoreText ? "\n" : "")}${missingIgnore.join("\n")}\n`, 0o644);
+  const eol = ignoreText.includes("\r\n") ? "\r\n" : "\n";
+  if (missingIgnore.length) writeAtomicText(ignorePath, `${ignoreText.replace(/(\r?\n)*$/, ignoreText ? eol : "")}${missingIgnore.join(eol)}${eol}`, 0o644);
   // AGENTS.md points at the decisions index: build it from the project's DECISIONS.md.
   const indexScript = path.join(target, "scripts", "decisions-index.mjs");
   if (existsSync(indexScript) && (forceTemplates || !existsSync(path.join(target, "docs", "DECISIONS-INDEX.md")))) {

@@ -186,7 +186,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     }
     // Audit F06: the model must know the whole command ran confined, or it misreads the failures.
     // One line: AGENTS.md explains the sandbox once per session.
-    const note = `Whole command ran in the harness sandbox (${String(verdict.rawReason ?? "").slice(0, 50)}): no writes outside the workspace or home, maybe no network.`;
+    const note = `Whole command ran in the harness sandbox (${String(verdict.rawReason ?? "").slice(0, 40)}): writes outside the workspace or to home are denied; maybe no network.`;
     return {
       status: 0,
       output: {
