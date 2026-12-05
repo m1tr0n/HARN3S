@@ -435,3 +435,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** moving the probe into `evaluate()` (every adapter and the global harness would need the same wiring, and `decide()` would give a different verdict than the hook); a redesign without probes (none known that catches a throw on a call path).
 - **Verified by:** `npm run verify -- --full` (rules check of the protected files) as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-05 — The guard smoke check runs on Linux only
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `docs/CODING-STANDARDS.md`; outside the protected list the tests and the docs. CI on macOS (run 47566982362) failed: a hung probe stayed alive, because the Seatbelt profile of `sandbox-run.mjs` allows signals only to the process itself (`allow signal (target self)`), so the runner cannot kill its probes there. On macOS, as on Windows, `hookSmokeFailure` now gives no verdict (allow) and `hookSmokeSupported()` answers false; the CI test demands a kernel sandbox on Linux only. On macOS a call to a missing name in a hook module still locks the tools, as before the smoke check. Owner approval: "Выполняй всё по шагам" on 2026-12-05.
+- **Why:** Proposed code must not outlive the check, and there is no way to verify a macOS fix in this container; an unclear result must allow.
+- **Rejected alternatives:** a signal rule for child processes in the Seatbelt profile (a change to the protected sandbox for every sandboxed command, unverifiable here); a CPU-time limit per probe (does not end an idle hang).
+- **Verified by:** `npm run verify -- --full` here and CI on 3 OSes as recorded in the commit.
+- **Status:** active.

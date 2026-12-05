@@ -1687,7 +1687,9 @@ const smokeSandboxFlags = (platform = process.platform) => ["--strict-kernel", "
  * Elsewhere (Windows, no kernel sandbox, Landlock without `--no-net`) it always answers null.
  */
 export function hookSmokeSupported(root, platform = process.platform) {
-  if (platform === "win32") return false;
+  // Linux only: on macOS the Seatbelt profile lets the runner signal no process but itself, so a
+  // hung probe could not be ended; Windows has no kernel sandbox.
+  if (platform !== "linux") return false;
   const sandbox = smokeSandboxScript(path.resolve(root));
   if (!sandbox) return false;
   // The same condition the runner checks: on Linux, its own namespaces (PID 1), else no probe.
@@ -1705,7 +1707,7 @@ export function hookSmokeSupported(root, platform = process.platform) {
  */
 export function hookSmokeFailure(abs, text, root, { timeoutMs = 8000 } = {}) {
   const startedAt = Date.now();
-  if (process.platform === "win32" || timeoutMs < 1000) return null;
+  if (process.platform !== "linux" || timeoutMs < 1000) return null; // see hookSmokeSupported()
   const baseRoot = path.resolve(root);
   const rel = path.relative(baseRoot, abs).split(path.sep).join("/");
   if (!/^(?:harness\/global|\.claude\/hooks)\/[^/]+\.(?:mjs|js|cjs)$/i.test(rel) || !existsSync(abs)) return null;

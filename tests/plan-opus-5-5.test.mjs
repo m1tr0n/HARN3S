@@ -311,9 +311,10 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
 
   // The probe runs proposed code only in a kernel sandbox that holds `--no-net`; elsewhere it gives no verdict (allow).
   const kernelSandbox = hookSmokeSupported(ROOT);
-  it("has a kernel sandbox on CI outside Windows, so the probe tests below check something", () => {
+  it("has a kernel sandbox on Linux CI, so the probe tests below check something", () => {
     assert.equal(hookSmokeSupported(ROOT, "win32"), false, "Windows gives no verdict");
-    if (process.env.CI && process.platform !== "win32") assert.ok(kernelSandbox, "no kernel sandbox on this CI runner: every smoke test below would pass without checking");
+    assert.equal(hookSmokeSupported(ROOT, "darwin"), false, "macOS gives no verdict: the runner could not end a hung probe");
+    if (process.env.CI && process.platform === "linux") assert.ok(kernelSandbox, "no kernel sandbox on this CI runner: every smoke test below would pass without checking");
   });
   const expectBroken = (res, re, label) => {
     if (!kernelSandbox) return assert.equal(res.decision, "allow", `${label}: no kernel sandbox, no verdict`);
