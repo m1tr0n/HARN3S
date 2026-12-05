@@ -1,12 +1,12 @@
 // Tests for the harness changes of docs/PLAN-OPUS-5-5.md (one `describe` per change id).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
-import { REFUSAL_RULES, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
+import { REFUSAL_RULES, brokenHookImport, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
 import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
@@ -254,9 +254,26 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     const bad = write(".claude/hooks/after-bash.mjs", { content: "export const x = ;\n" });
     assert.equal(bad.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
     assert.match(bad.reason, /after-bash\.mjs:1: SyntaxError/);
-    assert.equal(write(".claude/hooks/after-bash.mjs", { content: "export const x = 1;\n" }).decision, "allow");
+    assert.equal(write(".claude/hooks/after-bash.mjs", { content: "export const x = 1;\nexport function evaluate() {}\n" }).decision, "allow");
     const edit = write("harness/global/core.mjs", { old_string: "export const REFUSAL_RULES = Object.freeze({", new_string: "export const REFUSAL_RULES = Object.freeze({{" });
     assert.equal(edit.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+  });
+
+  it("refuses a missing named import between hook modules and a removed export still imported", () => {
+    const missing = write(".claude/hooks/guard-agent.mjs", { old_string: "acquireLock,", new_string: "acquireLock, noSuchExport," });
+    assert.equal(missing.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.match(missing.reason, /guard-agent\.mjs imports `noSuchExport`, which harness\/global\/core\.mjs does not export/);
+    const removed = write("harness/global/core.mjs", { old_string: "export function acquireLock", new_string: "function acquireLock" });
+    assert.equal(removed.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.match(removed.reason, /imports `acquireLock` from harness\/global\/core\.mjs, which this write removes/);
+    assert.equal(write(".claude/hooks/guard-agent.mjs", { old_string: "acquireLock,", new_string: "acquireLock as takeLock, acquireLock," }).decision, "allow", "renamed import of a real export");
+    assert.equal(write(".claude/hooks/after-bash.mjs", { content: 'import {\n  trackSessionAnomaly,\n} from "../../harness/global/audit.mjs";\nexport * from "./x.mjs";\n' }).decision, "allow", "multi-line import, unclear module");
+    for (const dir of ["harness/global", ".claude/hooks", "scripts"]) {
+      for (const f of readdirSync(path.join(ROOT, dir)).filter((n) => /\.(?:mjs|js)$/.test(n))) {
+        const rel = `${dir}/${f}`;
+        assert.equal(brokenHookImport(path.join(ROOT, rel), readFileSync(path.join(ROOT, rel), "utf8"), ROOT), null, `${rel} as it is`);
+      }
+    }
   });
 
   it("refuses hook-control JSON that does not parse and leaves other files alone", () => {

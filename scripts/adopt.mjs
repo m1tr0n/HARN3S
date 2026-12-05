@@ -426,6 +426,18 @@ export async function adoptProject({
   for (const [srcAbs, dstRel, render] of templatePairs) {
     copyFileRel(srcAbs, dstRel, { overwrite: forceTemplates, render });
   }
+  // A scratch folder for one-off scripts: it must exist, since the sandbox opens only existing folders.
+  const keep = safeDst(".scratch/.gitkeep");
+  if (!existsSync(keep)) {
+    mkdirSync(path.dirname(keep), { recursive: true });
+    writeAtomicText(keep, "", 0o644);
+    scaffolded.push(".scratch/.gitkeep");
+  }
+  const ignorePath = safeDst(".gitignore");
+  const ignoreText = existsSync(ignorePath) ? readFileSync(ignorePath, "utf8") : "";
+  const ignoreLines = new Set(ignoreText.split(/\r?\n/).map((l) => l.trim()));
+  const missingIgnore = [".scratch/*", "!.scratch/.gitkeep"].filter((l) => !ignoreLines.has(l));
+  if (missingIgnore.length) writeAtomicText(ignorePath, `${ignoreText.replace(/\n*$/, ignoreText ? "\n" : "")}${missingIgnore.join("\n")}\n`, 0o644);
   // AGENTS.md points at the decisions index: build it from the project's DECISIONS.md.
   const indexScript = path.join(target, "scripts", "decisions-index.mjs");
   if (existsSync(indexScript) && (forceTemplates || !existsSync(path.join(target, "docs", "DECISIONS-INDEX.md")))) {

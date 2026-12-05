@@ -352,7 +352,8 @@ describe("Audit 2026-12-03 fixes", () => {
     const ok = handleAgy("guard-bash", JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "git status" } } }));
     assert.equal(ok.decision, "allow");
     const out = evaluateBash({ tool_name: "Bash", tool_input: { command: "node /tmp/x.mjs" } }, ROOT, { audit: false }).output;
-    assert.match(out.hookSpecificOutput.additionalContext, /whole command ran in the harness sandbox/);
+    assert.match(out.hookSpecificOutput.additionalContext, /^Whole command ran in the harness sandbox \(.*\): no writes outside the workspace/);
+    assert.ok(out.hookSpecificOutput.additionalContext.length <= 160, "one short line");
   });
 
   it("F14/F15/F16/F17: adoption passes its own checks on generic, no-git, node-without-test and monorepo projects", async () => {
@@ -380,6 +381,9 @@ describe("Audit 2026-12-03 fixes", () => {
           assert.match(ci, /npm ci|npm install/);
         }
         if (name === "generic") assert.match(ci, /harness:test-placeholder/);
+        assert.ok(existsSync(path.join(ws, ".scratch", ".gitkeep")), `${name}: the scratch folder exists`);
+        const ignore = readFileSync(path.join(ws, ".gitignore"), "utf8").split(/\r?\n/);
+        assert.ok(ignore.includes(".scratch/*") && ignore.includes("!.scratch/.gitkeep"), `${name}: scratch output is ignored`);
         if (name === "monorepo") {
           assert.equal(res.detectedStack, "node");
           for (const sub of ["services/api", "packages/web"]) assert.ok(res.subprojects.some((s) => s.dir === sub), sub);

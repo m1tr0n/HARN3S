@@ -18,3 +18,5 @@ build/
 .agents/teamwork/
 .harness-backup/
 evals/results/
+.scratch/*
+!.scratch/.gitkeep

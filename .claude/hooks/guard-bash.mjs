@@ -185,7 +185,8 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
       safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-bash", tool: verdict.tool, decision: "sandbox", ruleId: verdict.ruleId, reason: verdict.rawReason, command: verdict.command, sandboxMode: verdict.sandboxMode, durationMs: performance.now() - t0 }, root);
     }
     // Audit F06: the model must know the whole command ran confined, or it misreads the failures.
-    const note = `The whole command ran in the harness sandbox (${verdict.rawReason}): writes outside the workspace, ~/.gitconfig and other home files are denied there, and network may be off. "Permission denied" from any part of it is the sandbox. Run the parts that need no sandbox as separate commands.`;
+    // One line: AGENTS.md explains the sandbox once per session.
+    const note = `Whole command ran in the harness sandbox (${String(verdict.rawReason ?? "").slice(0, 50)}): no writes outside the workspace or home, maybe no network.`;
     return {
       status: 0,
       output: {

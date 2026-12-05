@@ -1356,6 +1356,76 @@ export function prospectiveWriteText(abs, input = {}) {
 }
 
 /**
+ * Names a module exports, or null when unclear (`export *`, re-exports, destructuring). Only
+ * statements at the start of a line count: stripping comments by pattern would also eat code.
+ */
+export function exportedNames(text) {
+  const t = String(text);
+  if (/^export\s*\*|^export\s*\{[^}]*\}\s*from\b|^export\s+(?:const|let|var)\s*[{[]/m.test(t)) return null;
+  const names = new Set();
+  for (const m of t.matchAll(/^export\s+(?:async\s+)?(?:function\s*\*?|class|const|let|var)\s+([\w$]+)/gm)) names.add(m[1]);
+  if (/^export\s+default\b/m.test(t)) names.add("default");
+  for (const m of t.matchAll(/^export\s*\{([^}]*)\}/gm)) {
+    for (const part of m[1].split(",")) {
+      const p = part.trim();
+      if (p) names.add(p.split(/\s+as\s+/).pop().trim());
+    }
+  }
+  return names;
+}
+
+/** Static named imports of relative modules: [{ spec, names }]. */
+export function namedImports(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/^import\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["'](\.[^"']+)["']/gm)) {
+    const names = m[1].split(",").map((p) => p.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean);
+    out.push({ spec: m[2], names });
+  }
+  return out;
+}
+
+/**
+ * The first broken named import between hook modules after `text` lands in `abs`, or null:
+ * `text` imports a name its relative source does not export, or drops an export another hook
+ * module imports. Unclear modules are skipped: a false refusal costs more than a missed one.
+ */
+export function brokenHookImport(abs, text, root) {
+  const rel = (p) => path.relative(root, p).split(path.sep).join("/");
+  for (const { spec, names } of namedImports(text)) {
+    const src = path.resolve(path.dirname(abs), spec);
+    if (src === abs) continue;
+    let srcText;
+    try { srcText = readFileSync(src, "utf8"); } catch { continue; }
+    const have = exportedNames(srcText);
+    if (!have) continue;
+    const missing = names.find((n) => !have.has(n));
+    if (missing) return `${rel(abs)} imports \`${missing}\`, which ${rel(src)} does not export: add the export first`;
+  }
+  let oldText;
+  try { oldText = readFileSync(abs, "utf8"); } catch { return null; }
+  const before = exportedNames(oldText), after = exportedNames(text);
+  if (!before || !after) return null;
+  const dropped = [...before].filter((n) => !after.has(n));
+  if (!dropped.length) return null;
+  for (const dir of ["harness/global", ".claude/hooks", "scripts"]) {
+    let files = [];
+    try { files = readdirSync(path.join(root, dir)).filter((f) => /\.(?:mjs|js)$/.test(f)); } catch { continue; }
+    for (const f of files) {
+      const other = path.join(root, dir, f);
+      if (other === abs) continue;
+      let otherText;
+      try { otherText = readFileSync(other, "utf8"); } catch { continue; }
+      for (const { spec, names } of namedImports(otherText)) {
+        if (path.resolve(path.dirname(other), spec) !== abs) continue;
+        const used = names.find((n) => dropped.includes(n));
+        if (used) return `${rel(other)} imports \`${used}\` from ${rel(abs)}, which this write removes: change the importer first`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Refuses a write after which a module the hooks load would not parse (`node --check`), or a
  * hook-control JSON file would not be JSON. The hooks fail closed, so such a file refuses every
  * later tool call and the agent can no longer repair it (plan C9). Unknown results allow.
@@ -1382,7 +1452,11 @@ export function classifyWriteSyntax(target, root, input = {}) {
       const file = path.join(dir, path.basename(abs));
       writeFileSync(file, text);
       const r = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", timeout: 10_000 });
-      if (r.status === 0 || r.status === null) return null; // a timeout or a signal is no verdict
+      if (r.status === null) return null; // a timeout or a signal is no verdict
+      if (r.status === 0) {
+        const broken = brokenHookImport(abs, text, baseRoot);
+        return broken ? { ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK, reason: `Blocked: ${broken}. The hooks would fail to load and refuse every later tool call.` } : null;
+      }
       const lines = String(r.stderr ?? "").split(/\r?\n/);
       const where = (lines.find((l) => l.startsWith(file)) ?? "").replace(file, rel);
       const what = (lines.find((l) => /^\w*Error\b/.test(l.trim())) ?? "syntax error").trim();

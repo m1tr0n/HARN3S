@@ -35,6 +35,7 @@ Code, identifiers, comments and commits are in English unless the owner says oth
 - Git: stage files by name; no force-push, `git reset --hard` or `--no-verify`.
 - Some commands run in the OS sandbox (no network, no writes outside the workspace); the hook says
   when. `Permission denied` under `/tmp` or `~` then comes from the sandbox: split the command.
+  One-off scripts and their output go in `.scratch/` (git-ignored, writable in the sandbox).
 
 ## Working with the owner
 - Keep going while a step needs nothing from the owner. Ask only before irreversible or
