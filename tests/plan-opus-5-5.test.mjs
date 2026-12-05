@@ -147,9 +147,9 @@ describe("C6: npm run verify", () => {
     try {
       mkdirSync(path.join(dir, "scripts"));
       writeFileSync(path.join(dir, "check.test.mjs"), 'import test from "node:test"; import assert from "node:assert"; test("adds", () => assert.equal(1 + 1, 3));\n');
-      writeFileSync(path.join(dir, "scripts", "verify.config.json"), JSON.stringify({ test: [process.execPath, "--test", "check.test.mjs"] }));
+      writeFileSync(path.join(dir, "scripts", "verify.config.json"), JSON.stringify({ test: [process.execPath, "--test", "--test-reporter=tap", "check.test.mjs"] }));
       const plan = planChecks(dir, 1);
-      assert.deepEqual(plan.find((c) => c.name === "tests")?.argv, [process.execPath, "--test", "check.test.mjs"]);
+      assert.deepEqual(plan.find((c) => c.name === "tests")?.argv, [process.execPath, "--test", "--test-reporter=tap", "check.test.mjs"]);
       const red = await runVerify(dir, { full: true, cache: false });
       const tests = red.checks.find((c) => c.name === "tests");
       assert.equal(tests.ok, false);
