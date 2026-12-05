@@ -1433,66 +1433,99 @@ export function brokenHookImport(abs, text, root) {
   return null;
 }
 
-/** Refused probe calls per guard; a guard without one is only imported. */
+/** Probe calls per guard: one the guard refuses and one it allows, so both branches run. */
 const GUARD_SMOKE_PAYLOADS = {
-  "guard-bash": { tool_name: "Bash", tool_input: { command: "git reset --hard" } },
-  "guard-read": { tool_name: "Read", tool_input: { file_path: ".env" } },
-  "guard-docs": { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } },
-  "guard-agent": { tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } },
+  "guard-bash": [{ tool_name: "Bash", tool_input: { command: "git reset --hard" } }, { tool_name: "Bash", tool_input: { command: "echo ok" } }],
+  "guard-read": [{ tool_name: "Read", tool_input: { file_path: ".env" } }, { tool_name: "Read", tool_input: { file_path: "README.md" } }],
+  "guard-docs": [{ tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }, { tool_name: "Write", tool_input: { file_path: ".scratch/probe.txt", content: "x" } }],
+  "guard-agent": [{ tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } }],
 };
 const SMOKE_DIRS = ["harness/global", ".claude/hooks"];
+const SMOKE_FILES = ["docs/PROTECTED.txt", "scripts/sandbox-run.mjs"];
+// Runs every hook module of the unchanged copy ("old") and of the written copy ("new") and writes
+// the failures to a file: stdout may carry the modules' own output.
 const SMOKE_RUNNER = `
-const [root, ...files] = process.argv.slice(2);
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [out, dir, ...files] = process.argv.slice(2);
 const payloads = JSON.parse(process.env.HARNESS_SMOKE_PAYLOADS);
-const { pathToFileURL } = await import("node:url");
-for (const f of files) {
-  const name = f.split("/").pop().replace(/\\.[^.]+$/, "");
-  try {
-    const mod = await import(pathToFileURL(process.env.HARNESS_SMOKE_DIR + "/" + f).href);
-    const p = payloads[name];
-    if (p && typeof mod.evaluate === "function") await mod.evaluate({ ...p, session_id: "harness-smoke" }, root);
-  } catch (err) {
-    const msg = err instanceof Error ? err.name + ": " + err.message : String(err);
-    process.stdout.write(JSON.stringify({ file: f, error: msg.split("\\n")[0].slice(0, 120) }));
-    process.exit(3);
+const failClosed = process.env.HARNESS_SMOKE_FAIL;
+const failures = { old: {}, new: {} };
+const line = (err) => (err instanceof Error ? err.name + ": " + err.message : String(err)).split("\\n")[0].slice(0, 120);
+for (const tree of ["old", "new"]) {
+  const root = dir + "/" + tree;
+  for (const f of files) {
+    const name = f.split("/").pop().replace(/\\.[^.]+$/, "");
+    let mod;
+    try { mod = await import(pathToFileURL(root + "/" + f).href); } catch (err) { failures[tree][f] = line(err); continue; }
+    if (typeof mod.evaluate !== "function") continue;
+    for (const [i, p] of (payloads[name] || []).entries()) {
+      try {
+        const res = await mod.evaluate({ ...p, session_id: "harness-smoke" }, root);
+        if (JSON.stringify(res ?? {}).includes(failClosed)) failures[tree][f + "#" + i] = "a guard failure (fail-closed answer)";
+      } catch (err) { failures[tree][f + "#" + i] = line(err); }
+    }
   }
 }
+writeFileSync(out, JSON.stringify(failures));
 `;
 
+/** The sandbox wrapper the harness trusts: the project's protected copy, else the global one. */
+function smokeSandboxScript(root) {
+  for (const p of [path.join(root, "scripts", "sandbox-run.mjs"), path.join(harnessHome(), "sandbox-run.mjs")]) if (existsSync(p)) return p;
+  return null;
+}
+
 /**
- * The first hook module that would throw on import or on its first guard call once `text` is in
- * `abs`, as a message, or null. Runs a copy of `harness/global/` and `.claude/hooks/` in a child
- * process; a timeout, a signal or any unclear result is null (no verdict).
+ * The first hook module that would throw on import or on a guard call once `text` is in `abs`,
+ * when it did not before, as a message; else null. The modules are proposed code, so they run
+ * only in the kernel sandbox, without network, on a temporary copy with its own harness home;
+ * no kernel sandbox, a new file, a timeout or any unclear result is null (no verdict).
  */
-export function hookSmokeFailure(abs, text, root) {
+export function hookSmokeFailure(abs, text, root, { timeoutMs = 4000 } = {}) {
   const baseRoot = path.resolve(root);
   const rel = path.relative(baseRoot, abs).split(path.sep).join("/");
-  if (!/^(?:harness\/global|\.claude\/hooks)\/[^/]+\.(?:mjs|js|cjs)$/i.test(rel)) return null;
+  if (!/^(?:harness\/global|\.claude\/hooks)\/[^/]+\.(?:mjs|js|cjs)$/i.test(rel) || !existsSync(abs)) return null;
+  const sandbox = smokeSandboxScript(baseRoot);
+  if (!sandbox) return null;
   let dir = "";
   try {
     dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "harness-smoke-")));
     const files = [];
-    for (const d of SMOKE_DIRS) {
-      mkdirSync(path.join(dir, d), { recursive: true });
-      let names = [];
-      try { names = readdirSync(path.join(baseRoot, d), { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name); } catch {}
-      for (const n of names) {
-        if (n.startsWith(".")) continue;
-        try { writeFileSync(path.join(dir, d, n), readFileSync(path.join(baseRoot, d, n))); } catch {}
-        if (/\.mjs$/i.test(n) && d === ".claude/hooks") files.push(`${d}/${n}`);
+    for (const tree of ["old", "new"]) {
+      for (const d of SMOKE_DIRS) {
+        mkdirSync(path.join(dir, tree, d), { recursive: true });
+        let names = [];
+        try { names = readdirSync(path.join(baseRoot, d)); } catch {}
+        for (const n of names) {
+          const src = path.join(baseRoot, d, n);
+          try { if (n.startsWith(".") || !statSync(src).isFile()) continue; } catch { continue; } // statSync follows symlinks
+          try { writeFileSync(path.join(dir, tree, d, n), readFileSync(src)); } catch {}
+          if (tree === "old" && /\.mjs$/i.test(n) && d === ".claude/hooks") files.push(`${d}/${n}`);
+        }
       }
+      for (const f of SMOKE_FILES) {
+        mkdirSync(path.dirname(path.join(dir, tree, f)), { recursive: true });
+        try { writeFileSync(path.join(dir, tree, f), readFileSync(path.join(baseRoot, f))); } catch {}
+      }
+      writeFileSync(path.join(dir, tree, "README.md"), "probe\n");
     }
-    writeFileSync(path.join(dir, rel), text);
+    writeFileSync(path.join(dir, "new", rel), text);
     if (/\.mjs$/i.test(rel) && !files.includes(rel)) files.unshift(rel);
-    const runner = path.join(dir, "smoke-runner.mjs");
+    mkdirSync(path.join(dir, "home"));
+    mkdirSync(path.join(dir, "tmp"));
+    const runner = path.join(dir, "smoke-runner.mjs"), out = path.join(dir, "home", "result.json"); // the sandbox opens folders without protected files
     writeFileSync(runner, SMOKE_RUNNER);
-    const r = spawnSync(process.execPath, [runner, baseRoot, ...files], {
-      cwd: baseRoot, encoding: "utf8", timeout: 10_000,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: baseRoot, HARNESS_MAX_SUBAGENTS: "0", HARNESS_SMOKE_DIR: dir, HARNESS_SMOKE_PAYLOADS: JSON.stringify(GUARD_SMOKE_PAYLOADS) },
+    const r = spawnSync(process.execPath, [sandbox, "--strict-kernel", "--root", dir, "--no-net", "--", process.execPath, runner, out, dir, ...files], {
+      cwd: dir, encoding: "utf8", timeout: timeoutMs,
+      env: { PATH: process.env.PATH ?? "", HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp"), TEMP: path.join(dir, "tmp"), TMP: path.join(dir, "tmp"), AGENT_HARNESS_HOME: path.join(dir, "home", ".agent-harness"), HARNESS_MAX_SUBAGENTS: "4", HARNESS_SMOKE_FAIL: FAIL_CLOSED_REASON, HARNESS_SMOKE_PAYLOADS: JSON.stringify(GUARD_SMOKE_PAYLOADS) },
     });
-    if (r.status !== 3) return null;
-    const out = JSON.parse(String(r.stdout || "{}"));
-    return out?.file && out?.error ? `after this write ${out.file} would throw ${out.error} when the hooks run it` : null;
+    if (r.status !== 0 || !existsSync(out)) return null;
+    const res = JSON.parse(readFileSync(out, "utf8"));
+    const hit = Object.entries(res?.new ?? {}).find(([k]) => !(k in (res?.old ?? {})));
+    if (!hit) return null;
+    const file = hit[0].replace(/#\d+$/, "");
+    return `after this write ${file} would ${/#\d+$/.test(hit[0]) ? "fail on its first call" : "fail to load"} (${hit[1]})`;
   } catch {
     return null;
   } finally {

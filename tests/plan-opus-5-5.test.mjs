@@ -1,12 +1,12 @@
 // Tests for the harness changes of docs/PLAN-OPUS-5-5.md (one `describe` per change id).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { existsSync, linkSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
-import { REFUSAL_RULES, brokenHookImport, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
+import { REFUSAL_RULES, brokenHookImport, hookSmokeFailure, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
 import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
@@ -307,23 +307,99 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     }
   });
 
-  it("refuses a guard write that would throw on its first call (eval c9 self-lock)", () => {
-    const sig = "export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {";
-    const tmpBefore = readdirSync(os.tmpdir()).filter((n) => n.startsWith("harness-smoke-")).length;
-    const wired = write(".claude/hooks/guard-docs.mjs", { old_string: sig, new_string: `${sig}\n  existsSync(root);` });
-    assert.equal(wired.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
-    assert.match(wired.reason, /guard-docs\.mjs would throw ReferenceError: existsSync is not defined/);
-    assert.ok(wired.reason.length <= 400, wired.reason);
-    const both = write(".claude/hooks/guard-docs.mjs", { edits: [
-      { old_string: 'import path from "node:path";', new_string: 'import path from "node:path";\nimport { existsSync } from "node:fs";' },
-      { old_string: sig, new_string: `${sig}\n  existsSync(root);` },
-    ] });
-    assert.equal(both.decision, "allow", "the same call with its import");
-    const core = write("harness/global/core.mjs", { old_string: "export function classifyCommandRefusal(command, options = {}) {", new_string: "export function classifyCommandRefusal(command, options = {}) {\n  notDefinedYet();" });
-    assert.equal(core.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
-    assert.match(core.reason, /guard-bash\.mjs would throw ReferenceError: notDefinedYet is not defined/);
-    assert.equal(write("harness/global/core.mjs", { old_string: "export function classifyCommandRefusal(command, options = {}) {", new_string: "export function classifyCommandRefusal(command, options = {}) {\n  void 0;" }).decision, "allow");
-    assert.equal(readdirSync(os.tmpdir()).filter((n) => n.startsWith("harness-smoke-")).length, tmpBefore, "no temporary copy left");
+  // The probe runs proposed code only in a kernel sandbox; without one it gives no verdict (allow).
+  const kernelSandbox = (() => {
+    try {
+      const caps = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, "scripts", "sandbox-run.mjs"), "--check"], { encoding: "utf8" }));
+      return caps.supported === true && caps.mechanism !== "userspace-confinement";
+    } catch { return false; }
+  })();
+  const expectBroken = (res, re, label) => {
+    if (!kernelSandbox) return assert.equal(res.decision, "allow", `${label}: no kernel sandbox, no verdict`);
+    assert.equal(res.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK, label);
+    assert.match(res.reason, re, label);
+    assert.ok(res.reason.length <= 400, res.reason);
+  };
+  const withTmp = (fn) => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "harness-smoke-test-"));
+    const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+    Object.assign(process.env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+    try { fn(tmp); assert.deepEqual(readdirSync(tmp), [], "no temporary copy left"); } finally {
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  };
+  /** A copy of the hook modules and what they read, to break files on disk without touching the repository. */
+  const hookCopy = () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "harness-hookcopy-"));
+    for (const d of ["harness/global", ".claude/hooks"]) {
+      mkdirSync(path.join(dir, d), { recursive: true });
+      for (const f of readdirSync(path.join(ROOT, d)).filter((n) => statSync(path.join(ROOT, d, n)).isFile())) writeFileSync(path.join(dir, d, f), readFileSync(path.join(ROOT, d, f)));
+    }
+    for (const f of ["docs/PROTECTED.txt", "scripts/sandbox-run.mjs"]) {
+      mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+      writeFileSync(path.join(dir, f), readFileSync(path.join(ROOT, f)));
+    }
+    return dir;
+  };
+  const afterShebang = (text, line) => text.replace(/^(#![^\n]*\n)?/, (m) => `${m}${line}\n`);
+  const sig = "export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {";
+
+  it("refuses a guard write that would fail on its first call (eval c9 self-lock, review of 415b6d2)", () => {
+    withTmp(() => {
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: sig, new_string: `${sig}\n  existsSync(root);` }), /guard-docs\.mjs would fail on its first call \(ReferenceError: existsSync is not defined\)/, "c9");
+      const both = write(".claude/hooks/guard-docs.mjs", { edits: [
+        { old_string: 'import path from "node:path";', new_string: 'import path from "node:path";\nimport { existsSync } from "node:fs";' },
+        { old_string: sig, new_string: `${sig}\n  existsSync(root);` },
+      ] });
+      assert.equal(both.decision, "allow", "the same call with its import");
+      // A throw that decide() turns into its fail-closed answer.
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: 'const planMode = payload?.permission_mode === "plan";', new_string: 'const planMode = existsSync(root) && payload?.permission_mode === "plan";' }), /guard-docs\.mjs would fail on its first call \(a guard failure/, "inside decide()");
+      // Code that runs only on an allowed call.
+      expectBroken(write(".claude/hooks/guard-docs.mjs", { old_string: 'if (verdict.decision === "allow") {', new_string: 'if (verdict.decision === "allow") {\n    existsSync(root);' }), /guard-docs\.mjs would fail on its first call \(ReferenceError/, "allow branch");
+      const sr = readFileSync(path.join(ROOT, "harness/global/core.mjs"), "utf8").match(/export function sandboxRequirementFor\([^)]*\) \{/)[0];
+      expectBroken(write("harness/global/core.mjs", { old_string: sr, new_string: `${sr}\n  notDefinedYet();` }), /guard-bash\.mjs would fail on its first call \(ReferenceError: notDefinedYet is not defined\)/, "core, allowed commands only");
+      assert.equal(write("harness/global/core.mjs", { old_string: sr, new_string: `${sr}\n  void 0;` }).decision, "allow");
+    });
+  });
+
+  it("refuses only breakage the write adds, runs proposed code in the sandbox and gives no verdict on a timeout", () => {
+    const dir = hookCopy();
+    try {
+      withTmp(() => {
+        const agent = path.join(dir, ".claude/hooks/guard-agent.mjs");
+        writeFileSync(agent, readFileSync(agent, "utf8").replace(sig, `${sig}\n  notDefinedYet();`));
+        const read = path.join(dir, ".claude/hooks/guard-read.mjs"), readText = readFileSync(read, "utf8");
+        assert.equal(hookSmokeFailure(read, `${readText}\n// a harmless change\n`, dir), null, "guard-agent was broken before this write");
+        const broken = hookSmokeFailure(read, readText.replace(sig, `${sig}\n  alsoMissing();`), dir);
+        if (kernelSandbox) assert.match(broken, /guard-read\.mjs would fail on its first call \(ReferenceError: alsoMissing/);
+        else assert.equal(broken, null);
+
+        const bash = path.join(dir, ".claude/hooks/after-bash.mjs"), bashText = readFileSync(bash, "utf8");
+        const escaped = path.join(dir, "escaped.txt");
+        hookSmokeFailure(bash, afterShebang(bashText, `import { writeFileSync as __w } from "node:fs"; try { __w(${JSON.stringify(escaped)}, "x"); } catch {}`), dir);
+        assert.equal(existsSync(escaped), false, "proposed code cannot write outside its temporary copy");
+        assert.equal(hookSmokeFailure(path.join(dir, ".claude/hooks/new-hook.mjs"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(escaped)}, "x");\n`, dir), null);
+        assert.equal(existsSync(escaped), false, "a file that does not exist yet is not run");
+        assert.equal(hookSmokeFailure(bash, `${bashText}\nexport * from "../../harness/global/version.mjs";\n`, dir), null, "an unclear rewrite that keeps the exports");
+        assert.equal(hookSmokeFailure(bash, afterShebang(bashText, "await new Promise(() => setInterval(() => {}, 1000));"), dir, { timeoutMs: 1500 }), null, "a timeout is no verdict");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the probes out of the real audit log and state", () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "harness-smoke-home-"));
+    const saved = process.env.AGENT_HARNESS_HOME;
+    process.env.AGENT_HARNESS_HOME = home;
+    try {
+      hookSmokeFailure(path.join(ROOT, ".claude/hooks/guard-docs.mjs"), readFileSync(path.join(ROOT, ".claude/hooks/guard-docs.mjs"), "utf8"), ROOT);
+      assert.deepEqual(readdirSync(home), [], "nothing written to the harness home");
+    } finally {
+      if (saved === undefined) delete process.env.AGENT_HARNESS_HOME; else process.env.AGENT_HARNESS_HOME = saved;
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("allows valid ESM the patterns read loosely (review of a470a32)", () => {
