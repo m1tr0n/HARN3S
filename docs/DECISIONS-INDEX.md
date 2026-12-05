@@ -53,3 +53,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-05 — Review findings on the guard smoke check: sandbox, allow paths, baseline · active · `harness/global/core.mjs`
 - 2026-12-05 — Second review of the guard smoke check: probe the real hook processes · active · `./x.mjs`, `agy-adapter.mjs`, `agy-global.mjs`, `docs/CHANGELOG.md`, `harness/global/claude-global.mjs`, `harness/global/core.mjs`, `host-adapter.mjs`
 - 2026-12-05 — Merge of the two second-review fixes of the guard smoke check · active · `./x.mjs`, `.cjs`, `.claude/hooks`, `.js`, `.mjs`, `claude/smoke-check-hosts-179650177012007`, `harness/global`, `harness/global/core.mjs`
+- 2026-12-05 — Fourth review of the guard smoke check: probe the approved protected write and Edit · active · `docs/CODING-STANDARDS.md`, `docs/DECISIONS.md`, `docs/PROTECTED.txt`, `harness/global/core.mjs`, `scripts/smoke-protected.mjs`

@@ -455,16 +455,42 @@ describe("C9: a write that would break a hook-loaded file is refused", () => {
     }
   });
 
-  it("keeps the probes out of the real audit log and state", () => {
+  it("keeps the probes out of the real audit log and state, even when a probe fails", () => {
     const home = mkdtempSync(path.join(os.tmpdir(), "harness-smoke-home-"));
-    const saved = process.env.AGENT_HARNESS_HOME;
-    process.env.AGENT_HARNESS_HOME = home;
+    const userHome = mkdtempSync(path.join(os.tmpdir(), "harness-smoke-user-"));
+    const saved = { AGENT_HARNESS_HOME: process.env.AGENT_HARNESS_HOME, HOME: process.env.HOME };
+    Object.assign(process.env, { AGENT_HARNESS_HOME: home, HOME: userHome });
     try {
-      hookSmokeFailure(path.join(ROOT, ".claude/hooks/guard-docs.mjs"), readFileSync(path.join(ROOT, ".claude/hooks/guard-docs.mjs"), "utf8"), ROOT);
-      assert.deepEqual(readdirSync(home), [], "nothing written to the harness home");
+      // A failing guard writes its fail-closed refusal to the audit log; it must land in the copy's home.
+      const docs = path.join(ROOT, ".claude/hooks/guard-docs.mjs");
+      const res = hookSmokeFailure(docs, readFileSync(docs, "utf8").replace(sig, `${sig}\n  existsSync(root);`), ROOT);
+      if (kernelSandbox) assert.ok(res, "the probe failed, so the guards wrote audit lines");
+      assert.deepEqual(readdirSync(home), [], "nothing written to AGENT_HARNESS_HOME");
+      assert.deepEqual(readdirSync(userHome), [], "nothing written to HOME");
     } finally {
-      if (saved === undefined) delete process.env.AGENT_HARNESS_HOME; else process.env.AGENT_HARNESS_HOME = saved;
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
       rmSync(home, { recursive: true, force: true });
+      rmSync(userHome, { recursive: true, force: true });
+    }
+  });
+
+  it("probes the approval path of a protected write and the Edit path, and copies untracked files (review of 8da951b)", () => {
+    withTmp(() => {
+      expectBroken(write("harness/global/core.mjs", { old_string: "export function decisionCoversPath(text, rel) {", new_string: "export function decisionCoversPath(text, rel) {\n  undefinedFn();" }),
+        failsOn("guard-docs.mjs", "an approved write to a protected module"), "approval path");
+      expectBroken(write("harness/global/core.mjs", { old_string: "if (e?.replace_all === true) {", new_string: "if (undefinedFn() || e?.replace_all === true) {" }),
+        failsOn("guard-docs.mjs", "an approved edit of a protected module"), "Edit path");
+    });
+    const dir = hookCopy();
+    try {
+      withTmp(() => {
+        execFileSync("git", ["init", "-q"], { cwd: dir });
+        writeFileSync(path.join(dir, "scripts", "hook-util.mjs"), "export const x = 1;\n");
+        const bash = path.join(dir, ".claude/hooks/guard-bash.mjs"), text = readFileSync(bash, "utf8");
+        assert.equal(hookSmokeFailure(bash, afterShebang(text, 'import { x as __hookUtil } from "../../scripts/hook-util.mjs"; void __hookUtil;'), dir), null, "a new untracked module the hook imports is in the copy");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
