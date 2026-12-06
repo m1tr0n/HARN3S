@@ -1,7 +1,10 @@
 # Changelog
 
-## [Unreleased] - guard smoke check
-### Fixed
+## [Unreleased] - guard smoke check (removed)
+### Removed
+- The guard smoke check and everything listed under "Fixed" below (DECISIONS "Remove the guard smoke check; a self-locked guard is a known limit"). Six reviews in a row rejected it. The write check for hook modules is again `node --check` plus the named-import check, as at 17962ef, and the latency and CQS exceptions in CONSTRAINTS and CODING-STANDARDS are gone. A guard that throws on its first call still locks the tools; the rule "definition first, then the call" and the owner's manual restore are the answer for now (BACKLOG).
+
+### Fixed (since removed)
 - A write to a module in `harness/global/` or `.claude/hooks/` is refused when the new text would make a hook throw on import or a guard throw on its first call (eval c9: a check used `existsSync` before importing it, and the guard then refused every write, its own fix included). The check runs a temporary copy in a child process, about 50 ms per hook-module write.
 - Review fixes for that check (REJECTED review of 415b6d2): proposed code runs only under `sandbox-run --strict-kernel --no-net` with a scrubbed environment and its own harness home, and not at all without a kernel sandbox or for a file that does not exist yet; each guard's `evaluate` runs on a refused and an allowed call, and a fail-closed answer counts as a failure; only failures the write adds refuse; the result goes through a file; symlinks are followed.
 - Second review fixes: the probe starts each hook entry point as its host does (the four guards, the Antigravity and Cursor adapters, the global Claude and Antigravity harness) on refused and allowed calls and on a write to a hook module, so a throw in `main()`, in the write path or in the global harness is caught; Windows skips the probe.

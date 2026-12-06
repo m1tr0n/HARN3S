@@ -15,7 +15,7 @@ Hard quantitative and structural invariants enforced mechanically by `scripts/ru
 ## 2. Security & Secret Perimeter
 - Secrets (`.env`, private keys, tokens, cloud credentials) must never be read, printed, logged, or committed.
 - All protected files in `docs/PROTECTED.txt` require owner approval plus a dated entry in `docs/DECISIONS.md`.
-- Hook evaluation p95 latency budget: `<= 25ms` (`scripts/ab-benchmark.mjs --redteam`). Exception: a write to an existing module in `harness/global/` or `.claude/hooks/` runs the guard smoke check, about 1 s and at most 12 s (DECISIONS 2026-12-05).
+- Hook evaluation p95 latency budget: `<= 25ms` (`scripts/ab-benchmark.mjs --redteam`).
 
 ## 3. Cognitive Context Budgets (Anti-Context-Rot)
 - `docs/SESSION.md`: strictly `<= 4,000` characters (`## 🚫 Dead ends (ruled out)` `<= 600` chars).

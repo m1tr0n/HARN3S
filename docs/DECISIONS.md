@@ -451,3 +451,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** leaving all symlinks out (an earlier review asked that a hook module reached through a symlink still be probed).
 - **Verified by:** a unit test with a link to a secret file in `tests/plan-opus-5-5.test.mjs`; `npm run verify -- --full` and CI on 3 OSes as recorded in the commit.
 - **Status:** active.
+
+## 2026-12-06 — Remove the guard smoke check; a self-locked guard is a known limit
+
+- **Decision:** Paths changed under this entry: `harness/global/core.mjs`, `docs/CODING-STANDARDS.md`, `docs/CONSTRAINTS.md`; outside the protected list `tests/plan-opus-5-5.test.mjs` (the smoke-probe test cases go with the feature they tested), `docs/BACKLOG.md`, `docs/CHANGELOG.md`, `docs/SESSION.md`. The write check for hook modules goes back to what it was at 17962ef: `node --check` and the named-import check. The smoke probe added by 415b6d2, 8cc2321, e70e612 and by the seven commits 8da951b–a7d035a is removed, with its tests, its latency-budget and pure-`decide()` exceptions and the `CodeContent` read added with it. The entries above from "A guard write is refused when the new guard would throw on its first call" on no longer describe the code. A guard that throws on its first call still locks the tools; the rule "definition first, then the call" (AGENTS.md, CODING-STANDARDS §5) and the owner's manual restore (`git checkout <commit> -- <file>` in the owner's own terminal) are the answer until a simpler fix is planned. Owner approval: the plan "Убрать пробный запуск guard'ов и записать ловушку как известное ограничение" approved on 2026-12-06.
+- **Why:** Six independent reviews in a row rejected the probe; each fix added namespaces, platform limits and budget exceptions to the fail-closed core, and the fifth review found a network gap in the version on `main` (8cc2321). The seven commits 8da951b–a7d035a came from a review session that had been told not to change or push anything.
+- **Rejected alternatives:** finishing the probe (a seventh review with no sign of convergence); keeping 8cc2321 on `main` (it runs proposed code with a network gap).
+- **Verified by:** `npm run verify -- --full` and CI on 3 OSes as recorded in the commit.
+- **Status:** active.

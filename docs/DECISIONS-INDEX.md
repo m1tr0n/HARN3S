@@ -58,3 +58,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-05 — The write check of a hook module is exempt from the latency budget and from pure decide() · active · `.claude/hooks`, `docs/CODING-STANDARDS.md`, `docs/CONSTRAINTS.md`, `harness/global`
 - 2026-12-05 — The guard smoke check runs on Linux only · active · `docs/CODING-STANDARDS.md`, `harness/global/core.mjs`, `sandbox-run.mjs`
 - 2026-12-05 — Sixth review of the guard smoke check: no secret through a symlink in the probe copy · active · `harness/global/core.mjs`, `sandbox-run.mjs`
+- 2026-12-06 — Remove the guard smoke check; a self-locked guard is a known limit · active · `docs/BACKLOG.md`, `docs/CHANGELOG.md`, `docs/CODING-STANDARDS.md`, `docs/CONSTRAINTS.md`, `docs/SESSION.md`, `harness/global/core.mjs`, `tests/plan-opus-5-5.test.mjs`
