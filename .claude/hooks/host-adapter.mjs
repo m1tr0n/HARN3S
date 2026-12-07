@@ -10,7 +10,7 @@
 // and fail-closed answers apply. A deny is answered in the host's JSON and with exit 2.
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { FAIL_CLOSED_REASON } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, patchAddedText } from "../../harness/global/core.mjs";
 import { ROOT, handle } from "./agy-adapter.mjs";
 
 const SHELL_TOOLS = /^(?:bash|shell|terminal|run_terminal_cmd|run_command|exec_command|local_shell|container\.exec)$/i;
@@ -58,8 +58,9 @@ export function toChecks(host, event, payload) {
   const patch = (text) => {
     const targets = patchTargets(text);
     if (!targets.length) return [["guard-docs", call("Write", { file_path: "" }, conv)]]; // refused: no target found
-    // `isPatch`: the text is a patch, not the file's new content (no syntax check of it).
-    return targets.map((t) => ["guard-docs", call("Write", { file_path: t, content: String(text), isPatch: true }, conv)]);
+    // Content checks read the lines the patch adds to `t`; the syntax check rebuilds the file from
+    // `patchText` (DECISIONS 2026-12-07).
+    return targets.map((t) => ["guard-docs", call("Write", { file_path: t, content: patchAddedText(text, t), isPatch: true, patchText: String(text) }, conv)]);
   };
 
   if (host === "cursor" && event === "beforeShellExecution") return [bash(commandText(payload.command))];

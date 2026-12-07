@@ -3,7 +3,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ../.claude/hooks/agy-adapter.mjs session-start",
+        "command": "node .claude/hooks/agy-adapter.mjs session-start",
         "timeout": 30
       }
     ]
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ../.claude/hooks/agy-adapter.mjs guard-bash || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
+            "command": "node .claude/hooks/agy-adapter.mjs guard-bash || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
             "timeout": 15
           }
         ]
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ../.claude/hooks/agy-adapter.mjs guard-docs || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
+            "command": "node .claude/hooks/agy-adapter.mjs guard-docs || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
             "timeout": 15
           }
         ]
@@ -35,7 +35,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ../.claude/hooks/agy-adapter.mjs guard-read || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
+            "command": "node .claude/hooks/agy-adapter.mjs guard-read || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
             "timeout": 15
           }
         ]
@@ -49,7 +49,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ../.claude/hooks/agy-adapter.mjs after-docs",
+            "command": "node .claude/hooks/agy-adapter.mjs after-docs",
             "timeout": 30
           }
         ]
@@ -59,7 +59,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ../.claude/hooks/agy-adapter.mjs after-bash"
+            "command": "node .claude/hooks/agy-adapter.mjs after-bash"
           }
         ]
       }
@@ -69,7 +69,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node ../.claude/hooks/agy-adapter.mjs stop-checks",
+        "command": "node .claude/hooks/agy-adapter.mjs stop-checks",
         "timeout": 45
       }
     ]
@@ -78,14 +78,14 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ../.claude/hooks/agy-adapter.mjs handoff",
+        "command": "node .claude/hooks/agy-adapter.mjs handoff",
         "timeout": 15
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "node ../.claude/hooks/agy-adapter.mjs handoff",
+        "command": "node .claude/hooks/agy-adapter.mjs handoff",
         "timeout": 15
       }
     ]

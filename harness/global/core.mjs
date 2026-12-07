@@ -1335,11 +1335,85 @@ export function classifyWriteContent(target, root, texts = []) {
   return hit ? { ruleId: REFUSAL_RULES.HOOKS_DISABLE, reason: `Blocked: writing \`${hit[0]}\` into ${rel} would switch harness guards off; only the owner may do that, by hand` } : null;
 }
 
+/** Lines of the Codex/Cursor `apply_patch` section for `rel` (Add or Update), or null when absent or not unique. */
+function patchSection(patch, rel) {
+  const norm = (p) => String(p ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  const want = norm(rel);
+  const sections = [];
+  let cur = null;
+  for (const line of String(patch ?? "").replace(/\r\n/g, "\n").split("\n")) {
+    const hdr = /^\*\*\* (Add|Update|Delete) File:\s*(.+)$/.exec(line);
+    if (hdr) { cur = norm(hdr[2]) === want ? { kind: hdr[1], lines: [] } : null; if (cur) sections.push(cur); continue; }
+    if (/^\*\*\* Move to:/.test(line) && cur) { cur.kind = "Move"; continue; }
+    if (line === "*** End of File") continue;
+    if (/^\*\*\* /.test(line)) { cur = null; continue; }
+    if (cur) cur.lines.push(line);
+  }
+  return sections.length === 1 ? sections[0] : null;
+}
+
+/**
+ * Added lines of the `apply_patch` section for `rel`: what a content check should read (DECISIONS
+ * 2026-12-07). Without one clear section the whole patch is read, as before.
+ */
+export function patchAddedText(patch, rel) {
+  const sec = patchSection(patch, rel);
+  return sec ? sec.lines.filter((l) => l.startsWith("+")).map((l) => l.slice(1)).join("\n") : String(patch ?? "");
+}
+
+/**
+ * Text of `rel` after a Codex/Cursor `apply_patch`, or null when it cannot be known exactly: an Add
+ * section is the file; each Update hunk's old lines must occur exactly once in `currentText`.
+ */
+export function patchFileText(patch, rel, currentText) {
+  const sec = patchSection(patch, rel);
+  if (!sec) return null;
+  if (sec.kind === "Add") return `${sec.lines.filter((l) => l.startsWith("+")).map((l) => l.slice(1)).join("\n")}\n`;
+  if (sec.kind !== "Update" || typeof currentText !== "string") return null;
+  const hunks = [];
+  let h = null;
+  for (const line of sec.lines) {
+    if (line.startsWith("@@")) { h = { old: [], add: [] }; hunks.push(h); continue; }
+    if (!h) { h = { old: [], add: [] }; hunks.push(h); }
+    const tag = line[0], body = line.slice(1);
+    if (tag === "-" ) h.old.push(body);
+    else if (tag === "+") h.add.push(body);
+    else if (tag === " " || line === "") { h.old.push(line === "" ? "" : body); h.add.push(line === "" ? "" : body); }
+    else return null;
+  }
+  let text = currentText;
+  for (const { old, add } of hunks) {
+    if (!old.length && !add.length) continue;
+    const oldS = old.join("\n");
+    if (!oldS) return null; // nothing to anchor the insertion on
+    const i = text.indexOf(oldS);
+    if (i < 0 || text.indexOf(oldS, i + 1) >= 0) return null;
+    text = text.slice(0, i) + add.join("\n") + text.slice(i + oldS.length);
+  }
+  return text;
+}
+
+/** `text` with the single occurrence of `oldS` inside lines `start`–`end` (1-based) replaced, or null. */
+function replaceInLines(text, oldS, newS, start, end) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) return null;
+  const lines = text.split("\n");
+  if (end > lines.length) return null;
+  const head = lines.slice(0, start - 1).join("\n"), win = lines.slice(start - 1, end).join("\n"), tail = lines.slice(end).join("\n");
+  const i = win.indexOf(oldS);
+  if (i < 0 || win.indexOf(oldS, i + 1) >= 0) return null;
+  return [start > 1 ? head : null, win.slice(0, i) + newS + win.slice(i + oldS.length), end < lines.length ? tail : null]
+    .filter((p) => p !== null).join("\n");
+}
+
 const LIVE_MODULE_RE = /^(?:harness\/global|\.claude\/hooks|scripts)\/[^/]+\.(?:mjs|js|cjs)$/i;
 
 /** Text a Write, Edit or MultiEdit call would leave in `abs`, or null when it cannot be known. */
 export function prospectiveWriteText(abs, input = {}) {
-  if (input?.isPatch === true) return null; // a Codex/Cursor patch is not the file's new text
+  if (input?.isPatch === true) { // a Codex/Cursor patch: rebuild the file it leaves (DECISIONS 2026-12-07)
+    let current = null;
+    try { current = readFileSync(abs, "utf8"); } catch {}
+    return patchFileText(input.patchText, input.file_path, current);
+  }
   if (typeof input?.content === "string") return input.content;
   if (typeof input?.CodeContent === "string") return input.CodeContent; // Antigravity's whole-file write
   const edits = Array.isArray(input?.edits) ? input.edits
@@ -1354,6 +1428,11 @@ export function prospectiveWriteText(abs, input = {}) {
       continue;
     }
     const i = text.indexOf(oldS);
+    if (i >= 0 && text.indexOf(oldS, i + 1) >= 0 && e?.StartLine !== undefined) { // Antigravity's line window
+      text = replaceInLines(text, oldS, newS, e.StartLine, e.EndLine);
+      if (text === null) return null;
+      continue;
+    }
     if (i < 0 || text.indexOf(oldS, i + 1) >= 0) return null; // the edit tool rejects it itself
     text = text.slice(0, i) + newS + text.slice(i + oldS.length);
   }
@@ -1634,6 +1713,29 @@ export function treeHasSecret(dir, maxDepth = 4, budget = { left: 5000 }) {
     if (e.isDirectory() && maxDepth > 0 && !TREE_SKIP_DIRS.has(e.name) && treeHasSecret(path.join(dir, e.name), maxDepth - 1, budget)) return true;
   }
   return false;
+}
+
+/**
+ * Audit F25, Grep tool (DECISIONS 2026-12-04 fix 14; moved here 2026-12-07 so the global hooks
+ * share it): matching lines from a whole tree that holds a secret file, with no file filter, would
+ * print secret values. Names-only output stays allowed. Returns the searched directory (relative
+ * to root) or null.
+ */
+export function grepOverSecretTree(toolName, input = {}, root = process.cwd(), cwd = null) {
+  const claude = toolName === "Grep", agy = toolName === "grep_search";
+  if (!claude && !agy) return null;
+  const lines = claude ? input?.output_mode === "content" : input?.MatchPerLine === true;
+  const filtered = claude ? Boolean(input?.glob || input?.type) : (Array.isArray(input?.Includes) ? input.Includes.length > 0 : Boolean(input?.Includes));
+  if (!lines || filtered) return null;
+  const base = cwd ? path.resolve(root, String(cwd)) : root;
+  const dir = path.resolve(base, String((claude ? input?.path : input?.SearchPath) || "."));
+  try { if (!statSync(dir).isDirectory()) return null; } catch { return null; }
+  return treeHasSecret(dir) ? (path.relative(root, dir).split(path.sep).join("/") || ".") : null;
+}
+
+/** The refusal text for grepOverSecretTree's directory. */
+export function grepTreeReason(tree) {
+  return `matching lines from '${tree}', a tree that holds secret files — ${SECRET_READ} Add a \`glob\` or \`type\` filter, search a narrower path, or list file names only (output_mode files_with_matches).`;
 }
 
 const isRecursiveGrep = (bin, args) =>

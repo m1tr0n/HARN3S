@@ -21,7 +21,7 @@
       ],
       "PreToolUse": [
         {
-          "matcher": "^Edit$|^Write$|^ApplyPatch$",
+          "matcher": "^Edit$|^MultiEdit$|^Write$|^ApplyPatch$",
           "hooks": [
             {
               "type": "command",
@@ -43,7 +43,7 @@
           ]
         },
         {
-          "matcher": "^Bash$",
+          "matcher": "^Bash$|^Monitor$|^PowerShell$",
           "hooks": [
             {
               "type": "command",
@@ -56,7 +56,7 @@
       ],
       "PostToolUse": [
         {
-          "matcher": "^Edit$|^Write$|^ApplyPatch$",
+          "matcher": "^Edit$|^MultiEdit$|^Write$|^ApplyPatch$",
           "hooks": [
             {
               "type": "command",
@@ -67,11 +67,11 @@
           ]
         },
         {
-          "matcher": "^Bash$",
+          "matcher": "^Bash$|^Monitor$|^PowerShell$",
           "hooks": [
             {
               "type": "command",
-              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/after-bash.mjs\"",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/after-bash.mjs\" --sensor-only",
               "timeout": 15
             }
           ]

@@ -84,7 +84,7 @@ const TAIL_BYTES = 4 * 1024 * 1024; // transcripts run to tens of MB; the end is
 const MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // older than this, SESSION.md is the better guide
 const NOTE_LIMIT = 2800;
 const SESSION_LIMIT = 4500; // docs/SESSION.md is kept under 4,000 characters (session-compact)
-const START_NOTE_LIMIT = 9000; // Claude Code cuts hook context at 10,000 characters
+const START_NOTE_LIMIT = 5000; // the plan's start budget (DECISIONS 2026-12-07); Claude Code cuts hook context at 10,000
 
 const clip = (text, n) => {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();

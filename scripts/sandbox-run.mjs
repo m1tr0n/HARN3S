@@ -558,10 +558,13 @@ export function sandboxCapabilities(options = {}) {
 
   let kernelReason = "";
   let unshareNet = false;
+  let mountProc = false;
   let darwinSeatbelt = false;
 
   if (process.platform === "linux") {
     unshareNet = spawnSync("unshare", ["-Unpf", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
+    // A private /proc hides host processes and their command lines (DECISIONS 2026-12-07); no `-r`.
+    mountProc = unshareNet && spawnSync("unshare", ["-Unpfm", "--mount-proc", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
     const probe = spawnSync("python3", [
       "-c",
       "import ctypes; libc=ctypes.CDLL(None,use_errno=True); print(libc.syscall(444,None,0,1))",
@@ -571,7 +574,7 @@ export function sandboxCapabilities(options = {}) {
     } else {
       const abi = Number(String(probe.stdout || "").trim());
       if (Number.isInteger(abi) && abi >= 1) {
-        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, darwinSeatbelt, fallbackAvailable: true };
+        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, darwinSeatbelt, fallbackAvailable: true };
       }
       kernelReason = "Kernel Landlock disabled or ABI < 1";
     }
@@ -593,9 +596,15 @@ export function sandboxCapabilities(options = {}) {
     mechanism: "userspace-confinement",
     abi: 0,
     unshareNet,
+    mountProc,
     darwinSeatbelt,
     reason: `${kernelReason}; using userspace-confinement`,
   };
+}
+
+/** `unshare` flags for a command's own user, network and PID namespaces, with its own /proc where it works. */
+function unshareFlags(caps) {
+  return caps?.mountProc ? ["-Unpfm", "--mount-proc"] : ["-Unpf"];
 }
 
 /**
@@ -1793,7 +1802,7 @@ export function runInSandbox(cmdArgs, options = {}) {
       }
       try {
         const baseArgs = resolveWin32Spawn(cmdArgs);
-        const spawnArgs = useUnshareNet ? ["unshare", "-Unpf", "--", ...baseArgs] : baseArgs;
+        const spawnArgs = useUnshareNet ? ["unshare", ...unshareFlags(caps), "--", ...baseArgs] : baseArgs;
         const res = withProtectedReadOnlyLock(effectiveRoot, () =>
           spawnSync(spawnArgs[0], spawnArgs.slice(1), {
             cwd: effectiveRoot,
@@ -1894,7 +1903,7 @@ export function runInSandbox(cmdArgs, options = {}) {
     const runnerArgs = viaNetns
       ? ["-Unpf", "-r", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
       : useUnshareNet
-        ? ["-Unpf", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
+        ? [...unshareFlags(caps), "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
         : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
     const res = spawnSync(runnerBin, runnerArgs, {
       cwd: policy.cwd,

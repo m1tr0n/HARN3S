@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency Universal mechanical checks for Universal OO-Harness v5.4 (OCP/SRP).
+// Zero-dependency Universal mechanical checks for Universal OO-Harness v5.5 (OCP/SRP).
 // Domain-specific checks live in `scripts/project-rules.mjs` (or `.ts`) and are loaded dynamically if present.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -357,6 +357,19 @@ export function createUniversalChecks(root = ROOT) {
           }
         }
         return broken.length > 0 ? broken.join("; ") : null;
+      },
+    },
+    {
+      name: "package.json version matches harness/global/VERSION",
+      run: () => {
+        if (!exists("package.json") || !exists("harness/global/VERSION")) return null;
+        let pkg;
+        try { pkg = JSON.parse(read("package.json")); } catch { return "package.json does not parse"; }
+        // Adopted projects get VERSION too but keep their own package version: check the harness only.
+        if (pkg?.name !== "universal-oo-harness" || pkg.version === undefined) return null;
+        const pkgVersion = pkg.version;
+        const harnessVersion = read("harness/global/VERSION").trim();
+        return pkgVersion === harnessVersion ? null : `package.json says ${pkgVersion}, harness/global/VERSION says ${harnessVersion}`;
       },
     },
   ];

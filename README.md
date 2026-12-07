@@ -1,4 +1,4 @@
-# H-RN3S — Universal OO-Harness (v5.4)
+# H-RN3S — Universal OO-Harness (v5.5)
 
 Zero-dependency, cross-shell AI coding harness with fail-closed pre-tool guards, Windows/POSIX shell & NTFS hardening, Floor Guard anti-reward-hacking sensors, Pattern 8 RLM Slicer, Pattern 19 Dead-End Compaction, Pattern 27 Hook Latency Degradation checks, and 5-Tier Quota-Aware Model Routing.
 

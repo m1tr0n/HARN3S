@@ -894,3 +894,120 @@ describe("External audit 2026-12-07: sandbox network, Codex and Antigravity writ
     }
   });
 });
+
+describe("External audit 2026-12-07, second wave: patches, StartLine, /proc, Floor Guard, parity", () => {
+  const approved = (rel) => ({ hasDecision: `\`${rel}\`` });
+  const hookRel = ".claude/hooks/after-bash.mjs";
+  const uniqueImport = () => {
+    const text = readFileSync(path.join(ROOT, hookRel), "utf8");
+    const line = text.split("\n").find((l) => l.startsWith("import ") && text.indexOf(l) === text.lastIndexOf(l));
+    assert.ok(line, "after-bash.mjs has a unique import line");
+    return { text, line };
+  };
+
+  it("rebuilds the file a Codex patch leaves, and gives no text when a hunk is ambiguous", async () => {
+    const { patchFileText, patchAddedText } = await import("../harness/global/core.mjs");
+    const add = "*** Begin Patch\n*** Add File: a.mjs\n+export const a = 1;\n+export const b = 2;\n*** End Patch\n";
+    assert.equal(patchFileText(add, "a.mjs", null), "export const a = 1;\nexport const b = 2;\n");
+    const upd = "*** Begin Patch\n*** Update File: a.mjs\n@@\n x\n-y\n+z\n*** End Patch\n";
+    assert.equal(patchFileText(upd, "a.mjs", "w\nx\ny\n"), "w\nx\nz\n");
+    assert.equal(patchFileText(upd, "a.mjs", "x\ny\nx\ny\n"), null, "the old block occurs twice");
+    assert.equal(patchFileText(upd, "a.mjs", "q\n"), null, "the old block is missing");
+    assert.equal(patchFileText(upd, "b.mjs", "x\ny\n"), null, "no section for this file");
+    assert.equal(patchFileText("*** Begin Patch\n*** Update File: a.mjs\n@@\n+only\n*** End Patch\n", "a.mjs", "x\n"), null, "nothing anchors the insertion");
+    assert.equal(patchAddedText(upd, "a.mjs"), "z");
+  });
+
+  it("refuses a Codex patch that breaks a hook module and allows a correct one", async () => {
+    const { toChecks } = await import("../.claude/hooks/host-adapter.mjs");
+    const { line } = uniqueImport();
+    const verdictFor = (replacement) => {
+      const patch = `*** Begin Patch\n*** Update File: ${hookRel}\n@@\n-${line}\n+${replacement}\n*** End Patch\n`;
+      const [[, payload]] = toChecks("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patch } });
+      return decideDocs({ tool_name: "Write", tool_input: { ...payload.toolCall.args } }, ROOT, approved(hookRel));
+    };
+    assert.equal(verdictFor("import {").ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    assert.notEqual(verdictFor(`${line}\n// a comment`).ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+  });
+
+  it("reads only the added lines of a patch to a hook-control file", async () => {
+    const { toChecks } = await import("../.claude/hooks/host-adapter.mjs");
+    const { classifyWriteContent } = await import("../harness/global/core.mjs");
+    const argsOf = (body) => toChecks("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: `*** Begin Patch\n*** Update File: .claude/settings.json\n@@\n${body}\n*** End Patch\n` } })[0][1].toolCall.args;
+    const removed = argsOf('-  "disableAllHooks": false,\n+  "model": "x",');
+    assert.equal(classifyWriteContent(removed.file_path, ROOT, [removed.content]), null);
+    const added = argsOf('-  "model": "x",\n+  "disableAllHooks": true,');
+    assert.equal(classifyWriteContent(added.file_path, ROOT, [added.content])?.ruleId, REFUSAL_RULES.HOOKS_DISABLE);
+  });
+
+  it("resolves an ambiguous Antigravity replacement inside StartLine–EndLine", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "startline-"));
+    try {
+      const file = path.join(dir, "f.mjs");
+      writeFileSync(file, "a\nb\na\n");
+      assert.equal(prospectiveWriteText(file, { TargetContent: "a", ReplacementContent: "c", StartLine: 3, EndLine: 3 }), "a\nb\nc\n");
+      assert.equal(prospectiveWriteText(file, { TargetContent: "a", ReplacementContent: "c" }), null);
+      assert.equal(prospectiveWriteText(file, { TargetContent: "a", ReplacementContent: "c", StartLine: 1, EndLine: 3 }), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hides host processes from the sandbox where a private /proc can be mounted", async () => {
+    const { runInSandbox, sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    const caps = sandboxCapabilities();
+    if (!caps.mountProc) return; // macOS, Windows and hosts without user namespaces: nothing to mount
+    const count = "console.log(require('node:fs').readdirSync('/proc').filter((n) => /^\\d+$/.test(n)).length)";
+    const r = runInSandbox([process.execPath, "-e", count], { root: ROOT, noNetIfSupported: true, timeout: 20_000 });
+    assert.ok(Number(r.stdout.trim()) > 0 && Number(r.stdout.trim()) < 10, `${r.stdout} ${r.stderr}`);
+  });
+
+  it("approves a test removal only through a dated DECISIONS entry that names the file", async () => {
+    const { decisionApproves } = await import("../scripts/floor-guard.mjs");
+    const file = "tests/a.test.mjs";
+    assert.equal(decisionApproves(`- stray note about \`${file}\`\n`, file), false);
+    assert.equal(decisionApproves(`## 2026-12-07 — Drop a check\n\n- **Decision:** remove \`${file}\`.\n`, file), true);
+    assert.equal(decisionApproves(`## 2026-12-07 — Other\n\n- **Decision:** remove \`tests/b.test.mjs\`.\n`, file), false);
+  });
+
+  it("zcode.json covers MultiEdit, Monitor and PowerShell and keeps after-bash a sensor", () => {
+    const events = JSON.parse(readFileSync(path.join(ROOT, "zcode.json"), "utf8")).hooks.events;
+    const covers = (list, tool) => list.some((g) => new RegExp(g.matcher).test(tool));
+    for (const tool of ["Edit", "MultiEdit", "Write", "ApplyPatch"]) assert.ok(covers(events.PreToolUse, tool), tool);
+    for (const tool of ["Bash", "Monitor", "PowerShell"]) assert.ok(covers(events.PreToolUse, tool) && covers(events.PostToolUse, tool), tool);
+    const afterBash = events.PostToolUse.flatMap((g) => g.hooks).find((h) => h.command.includes("after-bash.mjs"));
+    assert.match(afterBash.command, /--sensor-only/);
+  });
+
+  it("the global hooks refuse a line-printing Grep over a tree that holds secrets", async () => {
+    const { handle } = await import("../harness/global/claude-global.mjs");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "grep-tree-"));
+    try {
+      mkdirSync(path.join(dir, "sub"));
+      writeFileSync(path.join(dir, "sub", ".env.local"), "PLACEHOLDER=1\n");
+      const lines = handle("guard-read", { cwd: dir, tool_name: "Grep", tool_input: { pattern: "P", output_mode: "content" } });
+      assert.equal(lines.hookSpecificOutput?.permissionDecision, "deny");
+      assert.deepEqual(handle("guard-read", { cwd: dir, tool_name: "Grep", tool_input: { pattern: "P", output_mode: "files_with_matches" } }), {});
+      assert.deepEqual(handle("guard-read", { cwd: dir, tool_name: "Grep", tool_input: { pattern: "P", output_mode: "content", glob: "*.js" } }), {});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rules-check keeps the harness package version equal to harness/global/VERSION", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "version-rule-"));
+    try {
+      mkdirSync(path.join(dir, "harness", "global"), { recursive: true });
+      writeFileSync(path.join(dir, "harness", "global", "VERSION"), "5.5.0\n");
+      const rule = () => createUniversalChecks(dir).find((c) => c.name.startsWith("package.json version"));
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "universal-oo-harness", version: "5.4.0" }));
+      assert.match(String(rule().run()), /5\.4\.0.*5\.5\.0/);
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "universal-oo-harness", version: "5.5.0" }));
+      assert.equal(rule().run(), null);
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "an-adopting-project", version: "1.0.0" }));
+      assert.equal(rule().run(), null, "an adopting project keeps its own version");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

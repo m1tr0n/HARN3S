@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] - external audit, second wave (2026-12-07)
+### Security
+- Codex/Cursor `apply_patch` to a hook module is checked again: the guard rebuilds the file the patch leaves (`patchFileText`: an Add section, or Update hunks found exactly once in the current file) and refuses it when it no longer parses. The hook-disable check of a patch reads its added lines only, so removing `disableAllHooks` is no longer refused.
+- The guard sandbox mounts its own `/proc` where `unshare -Unpfm --mount-proc` works (no `-r`): host processes and their command lines are out of sight (4 PIDs here instead of 91).
+- Floor Guard: a test removal or test-script change is approved only by an added dated DECISIONS entry naming the file; the in-process Stop and critic-gate scans run `scanTestErosion`.
+- The global Claude and Antigravity harness refuse a line-printing `Grep`/`grep_search` over a tree that holds secret files (`grepOverSecretTree` moved to `core.mjs`).
+- Adopt's CI pins every setup action to a commit SHA read with `git ls-remote` from its official repository, and gets `concurrency`.
+### Fixed
+- Antigravity starts hooks in the repository root (auditor's live host): `.agents/hooks.json` and its template name `.claude/hooks/agy-adapter.mjs`.
+- An ambiguous Antigravity `replace_file_content` is resolved within `StartLine`–`EndLine`.
+- `zcode.json` matches `MultiEdit`, `Monitor` and `PowerShell` and runs `after-bash --sensor-only`; `after-docs` finds the root from its own path.
+- Start note capped at 5,000 characters; version strings say v5.5, and rules-check keeps the harness `package.json` version equal to `harness/global/VERSION` (20 rules).
+### Changed
+- The Stop hook runs verify as its own process group and kills the group on timeout; `agy-adapter.mjs` loads only the hook it runs.
+- CI: an informational `compat` job on Node 22 and 26.
+
 ## [Unreleased] - external audit fixes (2026-12-07)
 ### Security
 - The default guard sandbox (`--no-net-if-supported`, and `--no-net`) runs commands in their own user, network and PID namespaces wherever `unshare -Unpf` works, also on the userspace fallback. Before, only `--ro`/`--ephemeral` did, and Landlock's network rule held TCP only: a UDP packet left the sandbox on Landlock ABI 7.

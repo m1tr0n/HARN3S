@@ -31,6 +31,8 @@ import {
   extractReadCandidates,
   firstCall,
   gitLine,
+  grepOverSecretTree,
+  grepTreeReason,
   handoff,
   isSecretPath,
   loadProtectedPaths,
@@ -194,6 +196,11 @@ export function handle(hook, payload) {
         const res = deny(SECRET_READ);
         if (anomaly?.warning) res.reason = `${res.reason}\n${anomaly.warning}`;
         return res;
+      }
+      const tree = grepOverSecretTree(payload?.toolCall?.name, payload?.toolCall?.args ?? {}, auditRoot);
+      if (tree) {
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SECRET_FILE_READ, ...actorPatch, reason: `${tree} — tree-wide grep over secret files`, targetRel: tree, durationMs: performance.now() - t0 }, auditRoot);
+        return deny(grepTreeReason(tree));
       }
       safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", targetRel });
       safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "allow", ...actorPatch, targetRel, durationMs: performance.now() - t0 }, auditRoot);

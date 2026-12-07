@@ -20,7 +20,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
 import { loadProtectedPaths } from "../../harness/global/core.mjs";
 
@@ -50,7 +50,8 @@ function normaliseLineEndings(file) {
   }
 }
 
-const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+// Resolved from this file, not the working directory: hosts start hooks from different folders.
+const ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 function wholeFileRewriteNote(toolName, rel, absolute, root = ROOT) {
   if (toolName !== "Write") return null;

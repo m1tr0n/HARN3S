@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-Dependency 1-Command Project Onboarding & Stack Detector (Universal OO-Harness v5.4).
+// Zero-Dependency 1-Command Project Onboarding & Stack Detector (Universal OO-Harness v5.5).
 //
 // Detects project stack (python, node, go, rust, flutter, generic), discovers existing
 // plan/spec files, deploys the universal guard/hook/script layer and sterile templates
@@ -148,7 +148,7 @@ function nodeInstallStep(target) {
   const has = (f) => existsSync(path.join(target, f));
   if (has("pnpm-lock.yaml")) return ["      - run: corepack enable && pnpm install --frozen-lockfile"];
   if (has("yarn.lock")) return ["      - run: corepack enable && yarn install"];
-  if (has("bun.lockb") || has("bun.lock")) return ["      - uses: oven-sh/setup-bun@v2", "      - run: bun install --frozen-lockfile"];
+  if (has("bun.lockb") || has("bun.lock")) return ["      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0", "      - run: bun install --frozen-lockfile"];
   if (has("package-lock.json") || has("npm-shrinkwrap.json")) return ["      - run: npm ci"];
   return ["      - run: npm install"];
 }
@@ -188,20 +188,22 @@ function buildStackCiWorkflow(stackInfo, target) {
     "          node-version: 24",
   ];
   // Audit F17: install what the tests need; audit F15: run exactly the command AGENTS.md names.
+  // Actions are pinned to commit SHAs read with `git ls-remote` from their official repositories
+  // (DECISIONS 2026-12-07), never copied from pasted text.
   const has = (f) => existsSync(path.join(target, f));
   if (stackInfo.stack === "python") {
-    steps.push("      - uses: actions/setup-python@v5", "        with:", '          python-version: "3.12"');
+    steps.push("      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0", "        with:", '          python-version: "3.12"');
     if (has("requirements.txt")) steps.push("      - run: pip install -r requirements.txt");
     if (has("pyproject.toml") || has("setup.py")) steps.push("      - run: pip install -e .");
     steps.push("      - run: pip install pytest");
   } else if (stackInfo.stack === "node") {
     steps.push(...nodeInstallStep(target));
   } else if (stackInfo.stack === "go") {
-    steps.push("      - uses: actions/setup-go@v5", "        with:", "          go-version-file: go.mod");
+    steps.push("      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0", "        with:", "          go-version-file: go.mod");
   } else if (stackInfo.stack === "rust") {
-    steps.push("      - uses: dtolnay/rust-toolchain@stable");
+    steps.push("      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable");
   } else if (stackInfo.stack === "flutter") {
-    steps.push("      - uses: subosito/flutter-action@v2", "        with:", "          channel: stable", "      - run: flutter pub get");
+    steps.push("      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0", "        with:", "          channel: stable", "      - run: flutter pub get");
   }
   steps.push(
     "      - run: node scripts/rules-check.mjs",
@@ -218,6 +220,10 @@ function buildStackCiWorkflow(stackInfo, target) {
     "",
     "permissions:",
     "  contents: read",
+    "",
+    "concurrency:",
+    "  group: ci-${{ github.ref }}",
+    "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}",
     "",
     "jobs:",
     "  verify:",

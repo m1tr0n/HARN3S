@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Universal Cross-OS 1-Command Bootstrap for Universal OO-Harness (v5.4).
+// Universal Cross-OS 1-Command Bootstrap for Universal OO-Harness (v5.5).
 // Clones/updates a private or public GitHub repository into `~/.agent-harness/repo` (space-free path),
 // wires skills + Antigravity/Claude Code global hooks, writes `~/.agent-harness/config.json`,
 // and runs refusal smoke checks.

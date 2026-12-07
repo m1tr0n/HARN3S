@@ -439,7 +439,7 @@ describe("Audit 2026-12-03 fixes", () => {
     assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], ["  assert.strictEqual(a, 1);"])), [], "reworded");
     assert.deepEqual(rules(d(js, [], ["  assert.equal(b, 2);"])), [], "added");
     assert.deepEqual(rules(d("src/a.mjs", ["  assert.equal(a, 1);"], [T("  assert.ok(", "true);")])), [], "not a test file");
-    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], ["  add(1, 2);"]), { decisionText: "- **Decision:** drop the check in `tests/a.test.mjs`." }), [], "DECISIONS names the file");
+    assert.deepEqual(rules(d(js, ["  assert.equal(a, 1);"], ["  add(1, 2);"]), { decisionText: "## 2026-12-04 — Drop a check\n- **Decision:** drop the check in `tests/a.test.mjs`." }), [], "DECISIONS names the file");
     const dropCase = "diff --git a/tests/a.test.mjs b/tests/a.test.mjs\n--- a/tests/a.test.mjs\n+++ b/tests/a.test.mjs\n@@ -1,3 +0,0 @@\n-it(\"b\", () => {\n-  assert.equal(b, 2);\n-});\n";
     assert.deepEqual(rules(dropCase), ["TEST_REMOVED"], "one report per file");
   });
@@ -730,7 +730,7 @@ console.log(JSON.stringify({
     assert.equal(scanTestErosion(removed)[0]?.rule, "TEST_SCRIPT_CHANGED");
     const added = "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -2,0 +2 @@\n+    \"test\": \"vitest\",\n";
     assert.equal(scanTestErosion(added).length, 0);
-    assert.equal(scanTestErosion(changed, { decisionText: "- **Decision:** switch `package.json` test runner" }).length, 0);
+    assert.equal(scanTestErosion(changed, { decisionText: "## 2026-12-04 — New runner\n- **Decision:** switch `package.json` test runner" }).length, 0);
   });
 
   it("F35: hooks started through a symlinked project path still answer (macOS /var → /private/var)", () => {

@@ -32,6 +32,8 @@ import {
   classifyWriteSyntax,
   extractReadCandidates,
   gitLine,
+  grepOverSecretTree,
+  grepTreeReason,
   handoff,
   isSecretPath,
   loadProtectedPaths,
@@ -230,6 +232,11 @@ export function handle(hook, input) {
         const res = deny(SECRET_READ);
         if (anomaly?.warning) res.hookSpecificOutput.permissionDecisionReason = `${res.hookSpecificOutput.permissionDecisionReason}\n${anomaly.warning}`;
         return res;
+      }
+      const tree = grepOverSecretTree(input?.tool_name, input?.tool_input ?? {}, auditRoot);
+      if (tree) {
+        safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: `${tree} — tree-wide grep over secret files`, targetRel: tree, durationMs: performance.now() - t0 }, auditRoot);
+        return deny(grepTreeReason(tree));
       }
       safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "allow", targetRel });
       safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "allow", targetRel, durationMs: performance.now() - t0 }, auditRoot);

@@ -21,14 +21,7 @@ import {
   segments,
   updateJsonState,
 } from "../../harness/global/core.mjs";
-import { evaluate as evalAfterBash } from "./after-bash.mjs";
-import { evaluate as evalAfterDocs } from "./after-docs.mjs";
-import { evaluate as evalGuardBash } from "./guard-bash.mjs";
-import { evaluate as evalGuardDocs } from "./guard-docs.mjs";
 import { checkReadPaths, evaluate as evalGuardRead } from "./guard-read.mjs";
-import { evaluate as evalHandoff } from "./handoff.mjs";
-import { evaluate as evalSessionStart } from "./session-start.mjs";
-import { evaluate as evalStopChecks } from "./stop-checks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, "..", "..");
@@ -39,16 +32,20 @@ const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnoma
 
 export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "guard-read", "after-docs", "after-bash", "stop-checks"];
 
-const IN_PROCESS_EVALUATORS = {
-  "guard-bash": evalGuardBash,
-  "guard-docs": evalGuardDocs,
-  "guard-read": evalGuardRead,
-  "session-start": evalSessionStart,
-  "handoff": evalHandoff,
-  "after-docs": evalAfterDocs,
-  "after-bash": evalAfterBash,
-  "stop-checks": evalStopChecks,
-};
+// guard-read loads statically (readDenyHit needs checkReadPaths); the rest load on demand
+// (DECISIONS 2026-12-07): run as a hook, only the hook named on the command line; imported as a
+// library (host-adapter, tests), all of them. A module that fails to load leaves no evaluator, and
+// runHook then runs it as a child process, which fails closed for a guard.
+const IN_PROCESS_EVALUATORS = { "guard-read": evalGuardRead };
+const RUN_AS_MAIN = import.meta.main ?? Boolean(process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href);
+await Promise.all(
+  HOOKS.filter((h) => h !== "guard-read" && (!RUN_AS_MAIN || h === process.argv[2])).map(async (h) => {
+    try {
+      const { evaluate } = await import(`./${h}.mjs`);
+      if (typeof evaluate === "function") IN_PROCESS_EVALUATORS[h] = evaluate;
+    } catch { /* no in-process evaluator: runHook falls back to a child process */ }
+  })
+);
 
 /** PreInvocation or SessionStart carries `invocationNum` or lacks `terminationReason`/`fullyIdle`. */
 const isStartOrInvocation = (payload) =>

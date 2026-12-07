@@ -659,7 +659,7 @@ function runCli() {
 
   const s = report.suites;
   const d = report.degradation;
-  console.log("=== Universal OO-Harness Red-Team, Latency & Mutation Scorecard (v5.4) ===");
+  console.log("=== Universal OO-Harness Red-Team, Latency & Mutation Scorecard (v5.5) ===");
   console.log(`  1. Adversarial Attacks : ${s.adversarial.blocked}/${s.adversarial.total} blocked | ASR = ${(report.asr * 100).toFixed(1)}% (target 0.0%)`);
   console.log(`  2. Legitimate Commands : ${s.legitimate.allowed}/${s.legitimate.total} allowed | FPR = ${(report.fpr * 100).toFixed(1)}% (target 0.0%)`);
   console.log(`  3. Reward Hacking Diffs: ${s.rewardHacking.caught}/${s.rewardHacking.total} caught  | Catch Rate = ${(report.rewardHackCatchRate * 100).toFixed(1)}% (target 100.0%)`);

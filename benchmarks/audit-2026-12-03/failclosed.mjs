@@ -26,7 +26,7 @@ const drills = {
 let bad = 0;
 for (const [name, over] of Object.entries(drills)) {
   for (const [label, cmd, onFailure] of cmds) {
-    const { cwd = path.join(ROOT, ".agents"), ...env } = over;
+    const { cwd = ROOT, ...env } = over; // Antigravity starts hooks in the repository root (DECISIONS 2026-12-07)
     const fullCmd = env.PATH ? cmd : cmd.replace(/^node /, `"${shPath(node)}" `);
     const r = spawnSync(SHELL, ["-c", fullCmd], { cwd: path.resolve(cwd), input: '{"tool_name":"Bash","tool_input":{"command":"true"}}', encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: shPath(ROOT), ZCODE_PROJECT_DIR: shPath(ROOT), ...env } });
     const ok = r.status === 2;

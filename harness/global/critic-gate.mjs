@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readHookAudit, resolveStateDir, trackSessionAnomaly } from "./audit.mjs";
-import { loadProtectedPaths } from "./core.mjs";
+import { loadProtectedPaths, pendingDecisionText } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..", "..");
@@ -574,6 +574,12 @@ function runFloorGuardSensor(diffText, changedFiles, root, useRepoUntracked) {
     diffToScan = `+++ b/${normRel(changedFiles[0])}\n${diffToScan}`;
   }
   const violations = [...floorGuardMod.scanDiff(diffToScan, { root })];
+  // Removed tests and assertions count here too (DECISIONS 2026-12-07); a pending entry may approve them.
+  if (floorGuardMod.scanTestErosion) {
+    let decisionText = "";
+    try { decisionText = pendingDecisionText(root) ?? ""; } catch {}
+    violations.push(...floorGuardMod.scanTestErosion(diffToScan, { decisionText }));
+  }
   if (useRepoUntracked && floorGuardMod.scanUntrackedFiles) {
     try {
       violations.push(...floorGuardMod.scanUntrackedFiles(root));

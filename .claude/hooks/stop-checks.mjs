@@ -14,9 +14,10 @@ import { loadProtectedPaths, readJsonSafe, updateJsonState } from "../../harness
 
 let scanDiff = null;
 let scanUntrackedFiles = null;
+let scanTestErosion = null;
 let floorLoadError = null;
 try {
-  ({ scanDiff, scanUntrackedFiles } = await import("../../scripts/floor-guard.mjs"));
+  ({ scanDiff, scanUntrackedFiles, scanTestErosion } = await import("../../scripts/floor-guard.mjs"));
 } catch (err) {
   floorLoadError = err instanceof Error ? err.message : String(err);
 }
@@ -85,7 +86,13 @@ function runVerify(root, timeoutMs) {
   const green = readJsonSafe(path.join(resolveStateDir(root), "verify-state.json"), {})?.green;
   // No full green run on record: nothing proves the commits since are verified, so check everything.
   const base = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(green?.head ?? "")) ? green.head : null;
-  const r = spawnSync(process.execPath, [script, "--json", ...(base ? ["--base", base] : ["--full"])], { cwd: root, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
+  // POSIX: verify leads its own process group, so a timeout also ends the `node --test` workers it
+  // started instead of leaving them running (DECISIONS 2026-12-07).
+  const posix = process.platform !== "win32";
+  const r = spawnSync(process.execPath, [script, "--json", ...(base ? ["--base", base] : ["--full"])], { cwd: root, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, detached: posix });
+  if (posix && r.status === null && r.pid > 0) {
+    try { process.kill(-r.pid, "SIGKILL"); } catch { /* the group is already gone */ }
+  }
   if (r.status === null) return { error: `npm run verify did not finish within ${Math.round(timeoutMs / 1000)} s; the turn ends unverified.` };
   try {
     return { ...JSON.parse(String(r.stdout ?? "").trim().split("\n").pop()), args: base ? `--base ${base}` : "--full" };
@@ -124,7 +131,8 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     messages.push(floorFailure);
   } else {
     const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
-    violations = [...scanDiff(diff), ...scanUntrackedFiles(root)];
+    // The HEAD diff holds any DECISIONS entry that approves a removal (DECISIONS 2026-12-07).
+    violations = [...scanDiff(diff), ...(scanTestErosion ? scanTestErosion(diff) : []), ...scanUntrackedFiles(root)];
     if (violations.length > 0) {
       floorFailure =
         "Floor Guard failed — reward-hacking / check suppression detected:\n" +

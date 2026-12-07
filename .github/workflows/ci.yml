@@ -36,3 +36,22 @@ jobs:
       - run: node scripts/verify.mjs --full
       - if: runner.os == 'Windows'
         run: node benchmarks/audit-2026-12-03/win-shortnames.mjs
+
+  compat:
+    # Other Node majors adopters run (DECISIONS 2026-12-07). Informational: not a required check,
+    # so a new Node release cannot block `main`; the `verify` job names stay unchanged.
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 26]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node scripts/verify.mjs --full

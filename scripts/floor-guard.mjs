@@ -11,6 +11,15 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+// core.mjs beside this script (global harness) or in the project's harness/global. Without it no
+// DECISIONS entry approves a test removal (fail closed), and the rest of Floor Guard still runs.
+let decisionCoversPath = null;
+try {
+  const coreUrl = existsSync(new URL("./core.mjs", import.meta.url))
+    ? new URL("./core.mjs", import.meta.url)
+    : new URL("../harness/global/core.mjs", import.meta.url);
+  ({ decisionCoversPath } = await import(coreUrl));
+} catch { /* decisionApproves answers false */ }
 
 const ROOT = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const stagedOnly = process.argv.includes("--staged");
@@ -707,6 +716,16 @@ function assertionErosion(file, f) {
   return out;
 }
 
+/**
+ * True when a dated DECISIONS entry in `decisionText` (`## YYYY-MM-DD — …` with a Decision line)
+ * names `file`; a stray line or comment naming it approves nothing (DECISIONS 2026-12-07).
+ */
+export function decisionApproves(decisionText, file) {
+  const entries = String(decisionText ?? "").split(/^(?=## \d{4}-\d{2}-\d{2}\b)/m);
+  if (typeof decisionCoversPath !== "function") return false;
+  return entries.some((e) => /^## \d{4}-\d{2}-\d{2}\b/.test(e) && /\*\*Decision:\*\*/.test(e) && decisionCoversPath(e, file));
+}
+
 /** Text added to docs/DECISIONS.md by this diff (the entry that may approve removing a test). */
 function addedDecisionText(diffText) {
   const out = [];
@@ -741,7 +760,7 @@ function scanTestScriptChange(diffText, decisionText) {
   const out = [];
   for (const [file, f] of files) {
     if (!f.removed.length) continue; // a new test script is not erosion
-    if (f.added.join("\n") === f.removed.join("\n") || decisionText.includes(file)) continue;
+    if (f.added.join("\n") === f.removed.join("\n") || decisionApproves(decisionText, file)) continue;
     out.push({
       file,
       rule: "TEST_SCRIPT_CHANGED",
@@ -776,7 +795,7 @@ export function scanTestErosion(diffText, options = {}) {
   const violations = [];
   for (const [file, f] of files) {
     const lost = countTestCases(f.removed) - countTestCases(f.added);
-    if (decisionText.includes(file)) continue;
+    if (decisionApproves(decisionText, file)) continue;
     if (!f.deleted && lost <= 0) {
       violations.push(...assertionErosion(file, f));
       continue;
