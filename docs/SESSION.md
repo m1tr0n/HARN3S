@@ -4,8 +4,8 @@ Updated: 2026-12-07
 
 ## ✅ Done
 - Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
-- Guard smoke check removed 2026-12-06 (six rejected reviews); a self-locked guard is a known limit (BACKLOG). `main` at b5d3978, CI green on 3 OSes.
-- External audit 2026-12-07: verified fixes applied (DECISIONS "Fixes from the external four-stage audit"); rejected and deferred items in BACKLOG.
+- Guard smoke check removed 2026-12-06 (six rejected reviews); a self-locked guard is a known limit (BACKLOG). Rollback b5d3978, CI green on 3 OSes.
+- External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
