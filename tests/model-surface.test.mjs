@@ -103,3 +103,18 @@ describe("C13: the model surface of the hooks", () => {
     }
   });
 });
+
+describe("Antigravity agents declare the host's tool names (audit 2026-12-07)", () => {
+  const HOST_TOOLS = new Set(["view_file", "replace_file_content", "multi_replace_file_content", "write_to_file", "run_command",
+    "manage_task", "send_message", "grep_search", "find_by_name", "list_dir"]);
+  for (const dir of [".agents/agents", "harness/templates/agents"]) {
+    it(`${dir}: every listed tool is an Antigravity tool`, () => {
+      for (const name of ["argon-critic.md", "flash-explorer.md", "flash-worker.md"]) {
+        const head = readFileSync(path.join(dir, name), "utf8").split("\n---")[0];
+        const tools = [...head.matchAll(/^ {2}- (\S+)$/gm)].map((m) => m[1]);
+        assert.ok(tools.length > 0, `${dir}/${name} lists no tools`);
+        for (const t of tools) assert.ok(HOST_TOOLS.has(t), `${dir}/${name}: ${t} is not an Antigravity tool`);
+      }
+    });
+  }
+});

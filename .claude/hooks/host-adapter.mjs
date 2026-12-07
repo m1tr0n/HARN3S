@@ -58,7 +58,8 @@ export function toChecks(host, event, payload) {
   const patch = (text) => {
     const targets = patchTargets(text);
     if (!targets.length) return [["guard-docs", call("Write", { file_path: "" }, conv)]]; // refused: no target found
-    return targets.map((t) => ["guard-docs", call("Write", { file_path: t, content: String(text) }, conv)]);
+    // `isPatch`: the text is a patch, not the file's new content (no syntax check of it).
+    return targets.map((t) => ["guard-docs", call("Write", { file_path: t, content: String(text), isPatch: true }, conv)]);
   };
 
   if (host === "cursor" && event === "beforeShellExecution") return [bash(commandText(payload.command))];

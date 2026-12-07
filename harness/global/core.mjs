@@ -1218,7 +1218,7 @@ export function isHostPlanFile(absTarget, { home = os.homedir(), env = process.e
 
 /**
  * File-write perimeter guard returning `{ ruleId, reason }` or null.
- * Allows Antigravity brain artifacts inside `~/.gemini/antigravity/brain/` (excluding secrets) and
+ * Allows Antigravity brain artifacts inside `~/.gemini/{antigravity,jetski}/brain/` (excluding secrets) and
  * blocks out-of-workspace writes, `.git` hooks/config/info, secret files, and unapproved `PROTECTED.txt` edits.
  * With `planMode: true` (Claude Code plan mode) the host's own plan file is allowed (`isHostPlanFile`).
  */
@@ -1227,9 +1227,11 @@ export function classifyWriteRefusal(target, root, { hasDecision = false, planMo
   const cleanTarget = stripNtfsArtifacts(target);
   if (!cleanTarget) return null;
   const baseRoot = root ? path.resolve(root) : process.cwd(), absTarget = path.resolve(baseRoot, cleanTarget.replace(/\\/g, "/"));
-  const brainRelRaw = path.relative(path.resolve(os.homedir(), ".gemini", "antigravity", "brain"), absTarget);
-  const brainRel = brainRelRaw.split(path.sep).join("/");
-  if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretPath(absTarget)) return null;
+  for (const app of ["antigravity", "jetski"]) { // jetski: Antigravity's cloud runtime (DECISIONS 2026-12-07)
+    const brainRelRaw = path.relative(path.resolve(os.homedir(), ".gemini", app, "brain"), absTarget);
+    const brainRel = brainRelRaw.split(path.sep).join("/");
+    if (brainRel && !brainRel.startsWith("..") && !path.isAbsolute(brainRelRaw) && !path.posix.isAbsolute(brainRel) && !isSecretPath(absTarget)) return null;
+  }
   const relRaw = path.relative(baseRoot, absTarget);
   const outside = (r, raw) => r.startsWith("..") || path.isAbsolute(raw) || path.posix.isAbsolute(r);
   // A symlink may point the write elsewhere: check the real path as well (audit F28).
@@ -1337,14 +1339,17 @@ const LIVE_MODULE_RE = /^(?:harness\/global|\.claude\/hooks|scripts)\/[^/]+\.(?:
 
 /** Text a Write, Edit or MultiEdit call would leave in `abs`, or null when it cannot be known. */
 export function prospectiveWriteText(abs, input = {}) {
+  if (input?.isPatch === true) return null; // a Codex/Cursor patch is not the file's new text
   if (typeof input?.content === "string") return input.content;
-  const edits = Array.isArray(input?.edits) ? input.edits : [input];
+  if (typeof input?.CodeContent === "string") return input.CodeContent; // Antigravity's whole-file write
+  const edits = Array.isArray(input?.edits) ? input.edits
+    : Array.isArray(input?.ReplacementChunks) ? input.ReplacementChunks : [input];
   let text;
   try { text = readFileSync(abs, "utf8"); } catch { return null; }
   for (const e of edits) {
-    const oldS = e?.old_string, newS = e?.new_string;
+    const oldS = e?.old_string ?? e?.TargetContent, newS = e?.new_string ?? e?.ReplacementContent;
     if (typeof oldS !== "string" || typeof newS !== "string" || oldS === "") return null;
-    if (e?.replace_all === true) {
+    if (e?.replace_all === true || e?.AllowMultiple === true) {
       text = text.split(oldS).join(newS);
       continue;
     }

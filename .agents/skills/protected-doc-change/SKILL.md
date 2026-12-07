@@ -1,12 +1,12 @@
 ---
 name: protected-doc-change
 disable-model-invocation: true
-description: Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md (Universal OO-Harness v5.2+ / https://github.com/m1tr0n/H-RN3S.git).
+description: Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md (Universal OO-Harness v5.2+ / https://github.com/m1tr0n/HARN3S.git).
 ---
 
 # Changing a Protected Document
 
-Specifications, rule checks, and the harness itself are protected in `docs/PROTECTED.txt` (synced with Universal OO-Harness v5.2+ from `https://github.com/m1tr0n/H-RN3S.git`). `docs/PROTECTED.txt` includes itself and `scripts/rules-check.mjs` so an agent cannot pass a failing check by editing the check or removing a path from the protected list.
+Specifications, rule checks, and the harness itself are protected in `docs/PROTECTED.txt` (synced with Universal OO-Harness v5.2+ from `https://github.com/m1tr0n/HARN3S.git`). `docs/PROTECTED.txt` includes itself and `scripts/rules-check.mjs` so an agent cannot pass a failing check by editing the check or removing a path from the protected list.
 
 ## The Rule (`MODEL-RULES §14`)
 

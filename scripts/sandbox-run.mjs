@@ -1722,7 +1722,9 @@ export function runInSandbox(cmdArgs, options = {}) {
     fallbackWarning += `sandbox-run: --net-registry needs Linux user+network namespaces or macOS Seatbelt (${caps.mechanism}); the network is off\n`;
     if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
   }
-  const wantUnshareNet = Boolean(options.unshareNet) || ((ephemeral || ro) && Boolean(options.noNet || options.noNetIfSupported));
+  // Landlock's network rule holds TCP only: own user, network and PID namespaces wherever they work
+  // (DECISIONS 2026-12-07).
+  const wantUnshareNet = Boolean(options.unshareNet || options.noNet || options.noNetIfSupported);
   const useUnshareNet = Boolean(caps.unshareNet && wantUnshareNet);
   const effectiveNoNet =
     Boolean(options.noNet) ||
@@ -1790,7 +1792,8 @@ export function runInSandbox(cmdArgs, options = {}) {
         return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
       }
       try {
-        const spawnArgs = resolveWin32Spawn(cmdArgs);
+        const baseArgs = resolveWin32Spawn(cmdArgs);
+        const spawnArgs = useUnshareNet ? ["unshare", "-Unpf", "--", ...baseArgs] : baseArgs;
         const res = withProtectedReadOnlyLock(effectiveRoot, () =>
           spawnSync(spawnArgs[0], spawnArgs.slice(1), {
             cwd: effectiveRoot,
@@ -1808,7 +1811,7 @@ export function runInSandbox(cmdArgs, options = {}) {
           sandboxed: true,
           mechanism: "userspace-confinement",
           abi: 0,
-          unshareNet: false,
+          unshareNet: useUnshareNet,
           ephemeral,
           ro,
         }, options, root);

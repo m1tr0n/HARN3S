@@ -2,9 +2,9 @@
 name: flash-worker
 description: 5h-pool implementation worker for code, UI, migrations, and tests: Model="flash" -> gemini-4-hydrogen-tiered-high, Model="inherit" -> Neon, Model="pro" -> gemini-4-hydrogen-tiered-xhigh. Delegate a vertical slice (code plus its tests) with the spec path and the acceptance command, not a bare test run.
 tools:
-  - read_file
-  - edit_file
-  - write_file
+  - view_file
+  - replace_file_content
+  - write_to_file
   - run_command
   - manage_task
   - send_message

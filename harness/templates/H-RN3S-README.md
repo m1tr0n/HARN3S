@@ -8,7 +8,7 @@ If a user asks you to protect, onboard, or integrate `H-RN3S` into any existing 
 
 1. **Bootstrap & Adopt (1 command):**
    ```bash
-   git clone https://github.com/m1tr0n/H-RN3S.git ~/.agent-harness/repo   # skip if already cloned
+   git clone https://github.com/m1tr0n/HARN3S.git ~/.agent-harness/repo   # skip if already cloned
    node ~/.agent-harness/repo/scripts/adopt.mjs --target . --bootstrap-global
    ```
 2. **Tailor 5 domain files to the user's project plan** (`AGENTS.md`, `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, `scripts/project-rules.mjs`, `.agents/agents/{argon-critic,flash-worker}.md`), append an entry to `docs/DECISIONS.md`, and update `docs/SESSION.md`.

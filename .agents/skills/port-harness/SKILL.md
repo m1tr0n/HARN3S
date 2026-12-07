@@ -1,12 +1,12 @@
 ---
 name: port-harness
 disable-model-invocation: true
-description: Port or verify the universal OO-Harness v5.2+ (synced from https://github.com/m1tr0n/H-RN3S.git) across Claude Code, Antigravity 2.0, ZCode, Codex CLI, and Cursor.
+description: Port or verify the universal OO-Harness v5.2+ (synced from https://github.com/m1tr0n/HARN3S.git) across Claude Code, Antigravity 2.0, ZCode, Codex CLI, and Cursor.
 ---
 
 # Porting & Wiring the Universal OO-Harness
 
-Canonical upstream source: `https://github.com/m1tr0n/H-RN3S.git`.
+Canonical upstream source: `https://github.com/m1tr0n/HARN3S.git`.
 
 A port is finished only when four verifiable properties hold in the target shell — **proven by a refusal, not by a file existing**:
 
@@ -26,7 +26,7 @@ A port is finished only when four verifiable properties hold in the target shell
 
 ## Wiring Steps (New Machine or Target Repository)
 
-1. **Bootstrap `~/.agent-harness` from upstream (`https://github.com/m1tr0n/H-RN3S.git`):**
+1. **Bootstrap `~/.agent-harness` from upstream (`https://github.com/m1tr0n/HARN3S.git`):**
    ```bash
    node scripts/bootstrap.mjs
    ```

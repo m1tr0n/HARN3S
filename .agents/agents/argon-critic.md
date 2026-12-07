@@ -2,7 +2,7 @@
 name: argon-critic
 description: Zero-context Goldfish Antagonistic Reviewer: Model="pro" -> gemini-4-hydrogen-tiered-xhigh (5h pool default), Model="inherit" -> Gemini 4 Argon on ESCALATE_DIVERSE. Delegate with only the spec path, the changed file list, and the raw git diff; omit author explanations.
 tools:
-  - read_file
+  - view_file
   - run_command
   - send_message
 subagent: true

@@ -18,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const DEFAULT_REMOTE_URL = "https://github.com/m1tr0n/H-RN3S.git";
+export const DEFAULT_REMOTE_URL = "https://github.com/m1tr0n/HARN3S.git";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))

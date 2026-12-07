@@ -7,6 +7,16 @@
 ## Upcoming
 - [ ] Tailor `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `scripts/project-rules.mjs` to domain invariants.
 
+## External audit 2026-12-07 (pasted by the owner; fixes in DECISIONS of that date)
+- [ ] Live Antigravity check (owner): the agents' tool names, the `~/.gemini/jetski/brain` artifact path, and the working directory of `.agents/hooks.json` commands (`../.claude/...` works only from `.agents/`). Taken from the audit's live-host report, not checked here.
+- [ ] Pin the remaining setup actions in adopt's CI (`setup-python`, `setup-go`, `rust-toolchain`, `flutter-action`, `setup-bun`) once their SHAs are checked.
+- [ ] Performance (separate plan with measurements): lazy imports in `agy-adapter.mjs`, V8 compile cache, caching `sandboxCapabilities()` and the global git config read, parallel checks in `verify.mjs`. Here: sandbox start ~110 ms, `guard-bash` process ~43 ms (bare `node` 18 ms), `verify --full` ~7 s; the audit measured 4–5× more on its host.
+- [ ] Sandbox: host processes are visible in `/proc` inside `unshare` (needs a mount namespace and `--mount-proc`); `/opt` is readable (runtimes live there; secrets there are host-specific).
+- [ ] Parity: `guard-agent` on Antigravity, Cursor, Codex and ZCode; `MultiEdit`/`Monitor`/`PowerShell` matchers and `--sensor-only` in `zcode.json`; `Grep` over a secret tree in the global harness.
+- [ ] Floor Guard: a test-removal approval should need a valid DECISIONS entry, not any added line naming the file; `scanTestErosion` in the in-process Stop and critic-gate scans (Stop already runs verify, which has it).
+- [ ] `skills-lock.json` with content hashes; SBOM, secret and workflow scanners, a nightly run; a Node 26 compatibility job (separate from `verify`, whose job names the ruleset requires).
+- Rejected: a runtime probe of `decide()` before a hook write (the smoke check removed 2026-12-06); code-owner review in the ruleset (a single owner cannot approve their own pull request); the `~/.agent-harness/VERSION` format (version checks read the project's `harness/global/VERSION`, not that file).
+
 ## Opus 5.5 plan (`docs/PLAN-OPUS-5-5.md`)
 - [x] Phase 1A: `npm run verify`, Stop gate on verify, quiet sensors, plan-mode plan file, `WRITE_BREAKS_HOOK`, SESSION.md at session start (DECISIONS 2026-12-04).
 - [x] Phase 1B (entry B): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`; Gemini routing to `.agents/rules/model-routing.md`; DECISIONS index; CI runs `npm run verify -- --full`.

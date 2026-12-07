@@ -47,3 +47,13 @@
 /.github/workflows/ci.yml @m1tr0n
 /.claude/settings.local.json @m1tr0n
 /.github/CODEOWNERS @m1tr0n
+/scripts/project-rules.ts @m1tr0n
+/harness/global/version.mjs @m1tr0n
+/harness/global/VERSION @m1tr0n
+/.claude/hooks/host-adapter.mjs @m1tr0n
+/.claude/hooks/guard-agent.mjs @m1tr0n
+/.claude/agents/explorer.md @m1tr0n
+/.claude/agents/reviewer.md @m1tr0n
+/.cursor/hooks.json @m1tr0n
+/.codex/hooks.json @m1tr0n
+/scripts/verify.mjs @m1tr0n

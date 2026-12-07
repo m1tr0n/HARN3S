@@ -1,5 +1,5 @@
 interface:
   display_name: "port-harness"
-  short_description: "Port or verify the universal OO-Harness v5.2+ (synced from https://github.com/m1tr0n/H-RN3S.git) across Claude Code, Ant"
+  short_description: "Port or verify the universal OO-Harness v5.2+ (synced from https://github.com/m1tr0n/HARN3S.git) across Claude Code, Ant"
 policy:
   allow_implicit_invocation: false

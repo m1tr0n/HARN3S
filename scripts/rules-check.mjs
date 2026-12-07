@@ -183,6 +183,18 @@ export function createUniversalChecks(root = ROOT) {
       },
     },
     {
+      // DECISIONS 2026-12-07: CODEOWNERS, where a project keeps one, names every protected path.
+      name: "CODEOWNERS names every protected path",
+      run: () => {
+        const owners = ".github/CODEOWNERS";
+        if (!exists(owners) || !exists("docs/PROTECTED.txt")) return null;
+        const named = new Set(read(owners).split(/\r?\n/).map((l) => l.replace(/#.*$/, "").trim().split(/\s+/)[0])
+          .filter(Boolean).map((p) => p.replace(/^\//, "")));
+        const missing = protectedList().filter((p) => !named.has(p));
+        return missing.length ? `${owners} misses: ${missing.join(", ")}` : null;
+      },
+    },
+    {
       name: "every numbered specification is on the protected list",
       run: () => {
         if (!exists("docs/PROTECTED.txt")) return "missing docs/PROTECTED.txt";

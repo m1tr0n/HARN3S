@@ -17,7 +17,7 @@ import { machineHash } from "./harness-incident.mjs";
 import { saveSyncConfig, validateStagedCheckout } from "./harness-sync.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_REMOTE_URL = "https://github.com/m1tr0n/H-RN3S.git";
+export const DEFAULT_REMOTE_URL = "https://github.com/m1tr0n/HARN3S.git";
 const DEFAULT_HOME = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
 
 function run(cmd, args, opts = {}) {

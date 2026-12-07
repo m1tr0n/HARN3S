@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased] - external audit fixes (2026-12-07)
+### Security
+- The default guard sandbox (`--no-net-if-supported`, and `--no-net`) runs commands in their own user, network and PID namespaces wherever `unshare -Unpf` works, also on the userspace fallback. Before, only `--ro`/`--ephemeral` did, and Landlock's network rule held TCP only: a UDP packet left the sandbox on Landlock ABI 7.
+- CI actions pinned to full commit SHAs, a read-only workflow token, no persisted checkout credentials, one run per ref; adopted projects get the same for checkout and Node.
+- `.github/CODEOWNERS` names every protected path; rules-check keeps it so.
+### Fixed
+- Codex/Cursor `apply_patch` to a hook module is no longer refused as a syntax error of the patch text.
+- The hook-module write check reads Antigravity's `CodeContent` and `ReplacementChunks`.
+- Antigravity agents declare the host's tool names; artifact writes to `~/.gemini/jetski/brain` are allowed.
+- Clone URL is `m1tr0n/HARN3S`. `docs/SESSION.md` trimmed to its live state (the finished items are below in this file).
+
 ## [Unreleased] - guard smoke check (removed)
 ### Removed
 - The guard smoke check and everything listed under "Fixed" below (DECISIONS "Remove the guard smoke check; a self-locked guard is a known limit"). Six reviews in a row rejected it. The write check for hook modules is again `node --check` plus the named-import check, as at 17962ef, and the latency and CQS exceptions in CONSTRAINTS and CODING-STANDARDS are gone. A guard that throws on its first call still locks the tools; the rule "definition first, then the call" and the owner's manual restore are the answer for now (BACKLOG).

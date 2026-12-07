@@ -2,7 +2,7 @@
 name: flash-explorer
 description: Dynamic read-only codebase & spec explorer (Context Engineering & RLM Slicing): Model="flash_lite" -> gemini-3.5-flash-lite, Model="flash" -> gemini-4-hydrogen-tiered-high (5h pool).
 tools:
-  - read_file
+  - view_file
 subagent: true
 mainAgent: false
 commandExecutionPolicy: off

@@ -11,7 +11,7 @@ Use this two-phase protocol when onboarding `H-RN3S` (Universal OO-Harness v5.4)
 If `~/.agent-harness/repo` is not cloned yet on this machine (interactive Git Credential Manager is enabled by default):
 
 ```bash
-git clone https://github.com/m1tr0n/H-RN3S.git ~/.agent-harness/repo
+git clone https://github.com/m1tr0n/HARN3S.git ~/.agent-harness/repo
 ```
 
 Run `adopt.mjs` targeting the user's project directory (pass `--bootstrap-global` to wire global `~/.agent-harness` hooks in the same step):

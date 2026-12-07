@@ -179,10 +179,11 @@ export function discoverProjectSpecs(targetDir) {
 
 function buildStackCiWorkflow(stackInfo, target) {
   const steps = [
-    "      - uses: actions/checkout@v4",
+    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2",
     "        with:",
     "          fetch-depth: 0",
-    "      - uses: actions/setup-node@v4",
+    "          persist-credentials: false",
+    "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0",
     "        with:",
     "          node-version: 24",
   ];
@@ -214,6 +215,9 @@ function buildStackCiWorkflow(stackInfo, target) {
     "  push:",
     "    branches: [main, master]",
     "  pull_request:",
+    "",
+    "permissions:",
+    "  contents: read",
     "",
     "jobs:",
     "  verify:",

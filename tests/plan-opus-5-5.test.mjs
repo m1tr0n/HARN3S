@@ -847,3 +847,50 @@ describe("C14: an adopted project gets the phase 1 and 2 harness", () => {
     }
   });
 });
+
+describe("External audit 2026-12-07: sandbox network, Codex and Antigravity writes", () => {
+  const approved = (rel) => ({ hasDecision: `\`${rel}\`` });
+
+  it("gives no text for a host patch and reads Antigravity's write and replace fields", () => {
+    const hook = path.join(ROOT, ".claude/hooks/after-bash.mjs");
+    assert.equal(prospectiveWriteText(hook, { content: "*** Begin Patch\n", isPatch: true }), null);
+    assert.equal(prospectiveWriteText(hook, { CodeContent: "export const x = 1;\n" }), "export const x = 1;\n");
+    const original = readFileSync(hook, "utf8");
+    const line = original.split("\n").find((l) => l.startsWith("import "));
+    const replaced = prospectiveWriteText(hook, { ReplacementChunks: [{ TargetContent: line, ReplacementContent: `${line}\n// marker` }] });
+    assert.equal(replaced, original.replace(line, `${line}\n// marker`));
+  });
+
+  it("refuses a broken Antigravity write to a hook module and allows a Codex patch to one", async () => {
+    const rel = ".claude/hooks/after-bash.mjs";
+    const bad = decideDocs({ tool_name: "Write", tool_input: { file_path: rel, CodeContent: "export const x = ;\n" } }, ROOT, approved(rel));
+    assert.equal(bad.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+    const { toChecks } = await import("../.claude/hooks/host-adapter.mjs");
+    const patch = "*** Begin Patch\n*** Update File: scripts/verify.mjs\n@@\n-a\n+b\n*** End Patch\n";
+    const checks = toChecks("codex", "pre-tool", { tool_name: "apply_patch", tool_input: { input: patch } });
+    assert.equal(checks.length, 1);
+    const args = checks[0][1].toolCall.args;
+    assert.equal(args.isPatch, true);
+    const verdict = decideDocs({ tool_name: "Write", tool_input: { ...args } }, ROOT, approved(args.file_path));
+    assert.notEqual(verdict.ruleId, REFUSAL_RULES.WRITE_BREAKS_HOOK);
+  });
+
+  it("allows artifact writes to the Antigravity cloud runtime's brain folder", () => {
+    const target = path.join(os.homedir(), ".gemini", "jetski", "brain", "task", "notes.md");
+    assert.equal(classifyWriteRefusal(target, ROOT), null);
+    assert.notEqual(classifyWriteRefusal(path.join(os.homedir(), ".gemini", "jetski", "other.md"), ROOT), null);
+  });
+
+  it("keeps UDP out of the default guard sandbox where user namespaces work", async () => {
+    const { runInSandbox, sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    const caps = sandboxCapabilities();
+    const send = "require('node:dgram').createSocket('udp4').send('x',53,'192.0.2.1',(e)=>{console.log(e?'udp-blocked':'udp-sent');process.exit(0)})";
+    const r = runInSandbox([process.execPath, "-e", send], { root: ROOT, noNetIfSupported: true, timeout: 20_000 });
+    if (caps.unshareNet) {
+      assert.equal(r.unshareNet, true, r.stderr);
+      assert.match(r.stdout, /udp-blocked/, r.stderr);
+    } else {
+      assert.equal(r.unshareNet ?? false, false);
+    }
+  });
+});
