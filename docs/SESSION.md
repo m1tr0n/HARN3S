@@ -6,7 +6,8 @@ Updated: 2026-12-07
 - Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
 - Guard smoke check removed 2026-12-06 (six rejected reviews); a self-locked guard is a known limit (BACKLOG). Rollback b5d3978, CI green on 3 OSes.
 - External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
-- Second wave (step A, DECISIONS "Second wave from the external audit"): Codex patches rebuilt and syntax-checked, StartLine window, private `/proc`, Floor Guard approval by dated entry, zcode parity, global Grep guard, start note 5,000, v5.5 + version rule, pinned adopt actions, `compat` CI job, verify process-group kill, lazy agy-adapter. Next: step B (fallback validator against guard self-lock), its own DECISIONS entry first.
+- Second wave (step A, DECISIONS "Second wave from the external audit"): Codex patches rebuilt and syntax-checked, StartLine window, private `/proc`, Floor Guard approval by dated entry, zcode parity, global Grep guard, start note 5,000, v5.5 + version rule, pinned adopt actions, `compat` CI job, verify process-group kill, lazy agy-adapter (ad2242c).
+- Step B (DECISIONS "Fallback write guard for a self-locked guard-docs"): the Write/Edit hook runs `guard-docs-entry.mjs`; a last-known-good `lkg-write-guard.mjs` outside the repository repairs only a named, parseable hook module when guard-docs cannot answer.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).

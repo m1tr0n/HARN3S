@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - fallback write guard (2026-12-07)
+### Added
+- The Write/Edit hook runs `.claude/hooks/guard-docs-entry.mjs`, which imports only Node built-ins and returns guard-docs' answer unchanged. Only when guard-docs cannot answer (it throws on import or on its first call, or answers fail-closed) does it ask `lkg-write-guard.mjs` from a last-known-good copy outside the repository. The fallback allows only a Write/Edit/MultiEdit of a `.claude/hooks/` or `harness/global/` module that an added dated DECISIONS entry names and whose new text parses. A guard that locks itself can now be repaired without the owner, through the approved path only.
+- session-start refreshes that copy only when every guard probe passes and the validator passes its own probe; the probes cover the entry.
+### Fixed
+- `agy-adapter` refuses a guarded call whose guard file is missing (it answered allow), and runs guard-docs through the entry when its in-process evaluator is missing or throws.
+
 ## [Unreleased] - external audit, second wave (2026-12-07)
 ### Security
 - Codex/Cursor `apply_patch` to a hook module is checked again: the guard rebuilds the file the patch leaves (`patchFileText`: an Add section, or Update hunks found exactly once in the current file) and refuses it when it no longer parses. The hook-disable check of a patch reads its added lines only, so removing `disableAllHooks` is no longer refused.

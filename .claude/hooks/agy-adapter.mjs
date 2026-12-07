@@ -231,13 +231,22 @@ function runHook(hook, input) {
         ...(res.ruleId ? { ruleId: res.ruleId } : {}),
       };
     } catch {
-      return isPre
-        ? { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON }
-        : { status: 0, output: {}, stdout: "", stderr: "" };
+      // guard-docs threw: its entry below asks the last-known-good fallback (DECISIONS 2026-12-07).
+      if (hook !== "guard-docs") {
+        return isPre
+          ? { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON }
+          : { status: 0, output: {}, stdout: "", stderr: "" };
+      }
     }
   }
-  const file = path.join(HERE, `${hook}.mjs`);
-  if (!existsSync(file)) return { status: 0, output: {}, stdout: "", stderr: "" };
+  // guard-docs without a working in-process evaluator runs through its entry, which imports nothing
+  // from the working tree and falls back only when guard-docs cannot answer.
+  const file = path.join(HERE, hook === "guard-docs" ? "guard-docs-entry.mjs" : `${hook}.mjs`);
+  if (!existsSync(file)) {
+    return isPre // a guard that is not there refuses (audit F09), other hooks stay quiet
+      ? { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON }
+      : { status: 0, output: {}, stdout: "", stderr: "" };
+  }
   const child = spawnSync(process.execPath, [file], {
     cwd: ROOT,
     input: JSON.stringify(input),

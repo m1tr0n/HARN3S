@@ -31,6 +31,8 @@ harness/global/claude-global.mjs
 .claude/settings.local.json
 .claude/hooks/guard-bash.mjs
 .claude/hooks/guard-docs.mjs
+.claude/hooks/guard-docs-entry.mjs
+.claude/hooks/lkg-write-guard.mjs
 .claude/hooks/guard-read.mjs
 .claude/hooks/after-docs.mjs
 .claude/hooks/after-bash.mjs

@@ -25,7 +25,7 @@
           "hooks": [
             {
               "type": "command",
-              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-docs.mjs\" || exit 2",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-docs-entry.mjs\" || exit 2",
               "timeout": 15,
               "statusMessage": "Guard: protected documents"
             }

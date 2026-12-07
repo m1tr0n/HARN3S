@@ -2,7 +2,8 @@
 // SessionStart hook. Records baseline untracked files using atomic JSON persistence
 // and exports `evaluate(payload, root)` for zero-spawn in-process dispatch.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
@@ -44,6 +45,8 @@ const GUARD_PROBES = [
   ["guard-bash", { tool_name: "Bash", tool_input: { command: "git reset --hard" } }],
   ["guard-read", { tool_name: "Read", tool_input: { file_path: ".env" } }],
   ["guard-docs", { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }],
+  // The Write/Edit hook command runs this entry (DECISIONS 2026-12-07); older adoptions lack it.
+  ["guard-docs-entry", { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }, {}, (root) => existsSync(path.join(root, ".claude", "hooks", "guard-docs-entry.mjs"))],
   // A limit of 0 refuses without counting, so the probe never uses up a slot.
   ["guard-agent", { tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } }, { HARNESS_MAX_SUBAGENTS: "0" }, (root) => hasAgentGuard(root)],
 ];
@@ -63,6 +66,52 @@ export function hooksPathProblem(root = DEFAULT_ROOT) {
 export function hasAgentGuard(root = DEFAULT_ROOT) {
   if (existsSync(path.join(root, ".claude", "hooks", "guard-agent.mjs"))) return true;
   try { return readFileSync(path.join(root, ".claude", "settings.json"), "utf8").includes("guard-agent"); } catch { return false; }
+}
+
+/**
+ * Copies the repository's fallback write guard to its last-known-good place outside the repository
+ * (DECISIONS 2026-12-07). Call it only after every guard probe refused as expected. The copy is
+ * replaced only when the repository's version passes its own probe in a scratch repository: it
+ * refuses `.git/config` and an unnamed hook module, and allows a named, parseable one.
+ * Returns "absent", "current", "refreshed" or "probe-failed".
+ */
+export async function refreshFallbackGuard(root = DEFAULT_ROOT, env = process.env) {
+  const src = path.join(root, ".claude", "hooks", "lkg-write-guard.mjs");
+  if (!existsSync(src)) return "absent";
+  const text = readFileSync(src, "utf8");
+  let lkg;
+  try { lkg = await import(pathToFileURL(src).href); } catch { return "probe-failed"; }
+  const dest = path.join(lkg.lkgDir(root, env), lkg.LKG_FILE);
+  try { if (readFileSync(dest, "utf8") === text) return "current"; } catch { /* no copy yet */ }
+
+  let scratch = null;
+  try {
+    scratch = mkdtempSync(path.join(os.tmpdir(), "lkg-probe-"));
+    const git = (...args) => execFileSync("git", ["-c", "user.name=probe", "-c", "user.email=probe@localhost", "-c", "commit.gpgsign=false", ...args], { cwd: scratch, stdio: "pipe", timeout: 10_000 });
+    mkdirSync(path.join(scratch, "docs"));
+    mkdirSync(path.join(scratch, ".claude", "hooks"), { recursive: true });
+    writeFileSync(path.join(scratch, "docs", "DECISIONS.md"), "# Decisions\n");
+    git("init", "-q");
+    git("add", "docs/DECISIONS.md");
+    git("commit", "-q", "-m", "base");
+    writeFileSync(path.join(scratch, "docs", "DECISIONS.md"), "# Decisions\n\n## 2026-01-01 — Probe\n\n- **Decision:** repair `.claude/hooks/named.mjs`.\n- **Why:** probe.\n- **Status:** active.\n");
+    const write = (rel, content) => lkg.decideFallback({ tool_name: "Write", tool_input: { file_path: rel, content } }, scratch);
+    const ok = write(".git/config", "x").allow === false &&
+      write(".claude/hooks/unnamed.mjs", "export {};\n").allow === false &&
+      write(".claude/hooks/named.mjs", "export const = ;\n").allow === false &&
+      write(".claude/hooks/named.mjs", "export const ok = 1;\n").allow === true;
+    if (!ok) return "probe-failed";
+  } catch {
+    return "probe-failed";
+  } finally {
+    if (scratch) try { rmSync(scratch, { recursive: true, force: true }); } catch {}
+  }
+
+  mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o644 });
+  renameSync(tmp, dest);
+  return "refreshed";
 }
 
 export function probeGuards(root = DEFAULT_ROOT) {
@@ -152,6 +201,10 @@ async function main() {
   const apiHealth = hasBackend ? await checkFastApiHealth() : undefined;
   let brokenGuards = [];
   try { brokenGuards = probeGuards(DEFAULT_ROOT); } catch { brokenGuards = ["guard self-check"]; }
+  // The fallback copy is refreshed only from a tree whose guards all work (DECISIONS 2026-12-07).
+  if (brokenGuards.length === 0) {
+    try { await refreshFallbackGuard(DEFAULT_ROOT); } catch { /* the previous copy stays */ }
+  }
   let hookDisable = [];
   try { hookDisable = hookDisableFindings(DEFAULT_ROOT); } catch { hookDisable = []; }
   if (process.env.HARNESS_NO_SANDBOX_WRAP === "1") hookDisable.push("environment: HARNESS_NO_SANDBOX_WRAP=1");

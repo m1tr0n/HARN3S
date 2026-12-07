@@ -64,7 +64,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/guard-docs.mjs\" || exit 2",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/guard-docs-entry.mjs\" || exit 2",
             "onFailure": "block",
             "timeout": 15
           }

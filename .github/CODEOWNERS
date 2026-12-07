@@ -22,6 +22,8 @@
 /.claude/settings.json @m1tr0n
 /.claude/hooks/guard-bash.mjs @m1tr0n
 /.claude/hooks/guard-docs.mjs @m1tr0n
+/.claude/hooks/guard-docs-entry.mjs @m1tr0n
+/.claude/hooks/lkg-write-guard.mjs @m1tr0n
 /.claude/hooks/guard-read.mjs @m1tr0n
 /.claude/hooks/after-docs.mjs @m1tr0n
 /.claude/hooks/after-bash.mjs @m1tr0n
