@@ -6,6 +6,7 @@ Updated: 2026-12-09
 - Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
 - External audit 2026-12-07 waves 1–2 + LKG fallback write guard (281c080, ad2242c, 68547a5; CI green on 3 OSes).
 - Optimization Wave 1 (2026-12-09): model-controlled `--timeout` in `sandbox-run.mjs` + `guard-bash` forwarding, direct sandbox hint in `AGENTS.md`, opt-in procedural skills (`disable-model-invocation: true` on all 10 skills), `--model`/`--effort` in `evals/run.mjs`.
+- Optimization Wave 2 (2026-12-09): V8 compile cache in `~/.agent-harness/compile-cache`, private `~/.agent-harness/cache/` capability & git-config caching, parallel `verify.mjs` with process-group cleanup, 180 s Stop budget on Antigravity/ZCode, `agy-adapter`/`host-adapter` latency probes.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).

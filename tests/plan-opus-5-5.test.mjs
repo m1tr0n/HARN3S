@@ -1058,3 +1058,83 @@ describe("Wave 1 (2026-12-08): model-controlled sandbox timeout and opt-in proce
   });
 });
 
+describe("Wave 2 (2026-12-09): private sandbox cache, parallel verify process-group cleanup, Stop budgets", () => {
+  it("caches sandboxCapabilities in private AGENT_HARNESS_HOME/cache and rejects symlinked or world-writable cache files", async () => {
+    const { sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    await withHarnessHome(async (home) => {
+      const live = sandboxCapabilities({ noCache: true });
+      const cacheFile = path.join(home, "cache", "sandbox-caps-v1.json");
+      assert.equal(existsSync(cacheFile), true, "cache file written in private harness home");
+      const t0 = performance.now();
+      const cached = sandboxCapabilities();
+      const ms = performance.now() - t0;
+      assert.equal(cached.mechanism, live.mechanism);
+      assert.ok(ms < 30, `cached capability lookup took ${ms.toFixed(1)} ms`);
+
+      if (process.platform !== "win32") {
+        // World-writable cache file must be untrusted and bypassed (re-probed cleanly).
+        const { chmodSync } = await import("node:fs");
+        const tampered = JSON.parse(readFileSync(cacheFile, "utf8"));
+        tampered.caps.abi = 999;
+        writeFileSync(cacheFile, JSON.stringify(tampered));
+        chmodSync(cacheFile, 0o666);
+        const reprobed = sandboxCapabilities();
+        assert.notEqual(reprobed.abi, 999, "world-writable cache file must not be trusted");
+
+        // Symlinked cache file must be rejected.
+        const outside = path.join(os.tmpdir(), `fake-caps-${process.pid}.json`);
+        try {
+          writeFileSync(outside, JSON.stringify(tampered), { mode: 0o600 });
+          rmSync(cacheFile, { force: true });
+          symlinkSync(outside, cacheFile);
+          assert.notEqual(sandboxCapabilities().abi, 999, "symlinked cache file must not be trusted");
+        } finally {
+          rmSync(outside, { force: true });
+        }
+      }
+    });
+  });
+
+  it("runVerify runs independent checks concurrently and kills timed-out child process groups", async () => {
+    const pidFile = path.join(os.tmpdir(), `verify-orphan-${process.pid}-${Date.now()}.pid`);
+    const { dir } = tempRepo({
+      "package.json": JSON.stringify({
+        scripts: {
+          test: `node -e "const {spawn}=require('node:child_process'),fs=require('node:fs');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pidFile)},String(c.pid));setInterval(()=>{},1000);"`,
+        },
+      }),
+      "scripts/rules-check.mjs": 'console.log("rules ok");\n',
+      "a.mjs": "export const a = 1;\n",
+    });
+    try {
+      await withHarnessHome(async () => {
+        writeFileSync(path.join(dir, "a.mjs"), "export const a = 2;\n");
+        const r = await runVerify(dir, { cache: false, timeoutMs: 800 });
+        assert.equal(r.green, false);
+        assert.deepEqual(r.checks.map((c) => c.name), ["rules", "tests"], "CHECKS order preserved");
+        assert.equal(r.checks[0].ok, true);
+        assert.equal(r.checks[1].ok, false);
+        if (process.platform !== "win32" && existsSync(pidFile)) {
+          const grandChildPid = Number(readFileSync(pidFile, "utf8").trim());
+          await new Promise((res) => setTimeout(res, 150));
+          let alive = false;
+          try { process.kill(grandChildPid, 0); alive = true; } catch {}
+          assert.equal(alive, false, "grandchild process in group must be killed on verify timeout");
+        }
+      });
+    } finally {
+      rmSync(pidFile, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Antigravity and ZCode Stop hooks allocate 180s budget with --verify-timeout=165", () => {
+    const agyStop = JSON.parse(readFileSync(path.join(ROOT, ".agents", "hooks.json"), "utf8"))["harness-stop"].Stop[0];
+    assert.equal(agyStop.timeout, 180);
+    assert.match(agyStop.command, /--verify-timeout=165/);
+    const zStop = JSON.parse(readFileSync(path.join(ROOT, "zcode.json"), "utf8")).hooks.events.Stop[0].hooks[0];
+    assert.equal(zStop.timeout, 180);
+    assert.match(zStop.command, /--verify-timeout=165/);
+  });
+});
+

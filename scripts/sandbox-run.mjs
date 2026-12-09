@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, privateHarnessCacheDir, readJsonSafe, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
 
 const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
 
@@ -542,6 +542,56 @@ function applySandboxOutputCap(resultObj, options, wsRoot) {
   };
 }
 
+const CAPS_CACHE_TTL_MS = 60 * 60 * 1000;
+
+function readPrivateCache(fileName) {
+  const dir = privateHarnessCacheDir("cache");
+  if (!dir) return null;
+  const file = path.join(dir, fileName);
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const st = lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile() || (uid !== null && st.uid !== uid)) return null;
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) return null;
+    return readJsonSafe(file, null);
+  } catch {
+    return null;
+  }
+}
+
+function writePrivateCache(fileName, payload) {
+  const dir = privateHarnessCacheDir("cache");
+  if (!dir) return;
+  const file = path.join(dir, fileName);
+  try {
+    if (existsSync(file) && lstatSync(file).isSymbolicLink()) return;
+    writeAtomicJson(file, payload);
+    if (process.platform !== "win32") chmodSync(file, 0o600);
+  } catch {}
+}
+
+function capsCacheKey() {
+  let uidMap = "";
+  if (process.platform === "linux") {
+    try { uidMap = readFileSync("/proc/self/uid_map", "utf8").trim().replace(/\s+/g, " "); } catch {}
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  return `${process.platform}:${process.arch}:${os.release()}:${uid ?? "nouid"}:${uidMap}`;
+}
+
+function isValidCachedCaps(c) {
+  return Boolean(
+    c &&
+    typeof c === "object" &&
+    c.supported === true &&
+    ["linux-landlock", "darwin-seatbelt", "userspace-confinement"].includes(c.mechanism) &&
+    Number.isInteger(c.abi) &&
+    c.abi >= 0 &&
+    typeof c.unshareNet === "boolean" &&
+    typeof c.darwinSeatbelt === "boolean"
+  );
+}
+
 /** Probes Linux Landlock ABI + `unshare -Unpf` + macOS Seatbelt or falls back to `userspace-confinement`. */
 export function sandboxCapabilities(options = {}) {
   const strictKernel = Boolean(options?.strictKernel);
@@ -556,6 +606,15 @@ export function sandboxCapabilities(options = {}) {
       darwinSeatbelt: false,
       reason: "Forced userspace confinement (HARNESS_FORCE_USERSPACE_SANDBOX=1)",
     };
+  }
+
+  const canCache = !strictKernel && !forceUserspace;
+  const key = canCache ? capsCacheKey() : "";
+  if (canCache && options?.noCache !== true) {
+    const cached = readPrivateCache("sandbox-caps-v1.json");
+    if (cached && cached.key === key && Number.isFinite(cached.at) && Date.now() - cached.at < CAPS_CACHE_TTL_MS && isValidCachedCaps(cached.caps)) {
+      return { ...cached.caps };
+    }
   }
 
   let kernelReason = "";
@@ -576,14 +635,18 @@ export function sandboxCapabilities(options = {}) {
     } else {
       const abi = Number(String(probe.stdout || "").trim());
       if (Number.isInteger(abi) && abi >= 1) {
-        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, darwinSeatbelt, fallbackAvailable: true };
+        const caps = { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, darwinSeatbelt, fallbackAvailable: true };
+        if (canCache) writePrivateCache("sandbox-caps-v1.json", { key, at: Date.now(), caps });
+        return caps;
       }
       kernelReason = "Kernel Landlock disabled or ABI < 1";
     }
   } else if (process.platform === "darwin") {
     darwinSeatbelt = spawnSync("sandbox-exec", ["-p", "(version 1)(allow default)", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
     if (darwinSeatbelt) {
-      return { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
+      const caps = { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
+      if (canCache) writePrivateCache("sandbox-caps-v1.json", { key, at: Date.now(), caps });
+      return caps;
     }
     kernelReason = "macOS sandbox-exec unavailable";
   } else {
@@ -593,7 +656,7 @@ export function sandboxCapabilities(options = {}) {
   if (strictKernel) {
     return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
   }
-  return {
+  const caps = {
     supported: true,
     mechanism: "userspace-confinement",
     abi: 0,
@@ -602,6 +665,8 @@ export function sandboxCapabilities(options = {}) {
     darwinSeatbelt,
     reason: `${kernelReason}; using userspace-confinement`,
   };
+  if (canCache) writePrivateCache("sandbox-caps-v1.json", { key, at: Date.now(), caps });
+  return caps;
 }
 
 /** `unshare` flags for a command's own user, network and PID namespaces, with its own /proc where it works. */
@@ -1072,7 +1137,35 @@ export function scrubSandboxEnv(env = process.env, tmpDir = null) {
 // and `git init` failed. It gets its own global config with only these keys (DECISIONS 2026-12-04
 // fix 14): credentials, helpers and URL rewrites stay out.
 const SANDBOX_GIT_KEYS = ["user.name", "user.email", "init.defaultBranch"];
+function gitConfigCacheSig(env) {
+  if (env?.GIT_CONFIG_COUNT || env?.GIT_CONFIG_PARAMETERS) return null;
+  const home = String(env?.HOME || env?.USERPROFILE || os.homedir());
+  const xdg = String(env?.XDG_CONFIG_HOME || path.join(home, ".config"));
+  const candidates = env?.GIT_CONFIG_GLOBAL
+    ? [String(env.GIT_CONFIG_GLOBAL)]
+    : [path.join(home, ".gitconfig"), path.join(xdg, "git", "config")];
+  const parts = [];
+  for (const p of candidates) {
+    try {
+      const st = lstatSync(p);
+      parts.push(`${p}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+    } catch {
+      parts.push(`${p}:absent`);
+    }
+  }
+  return parts.join("|");
+}
+
 function writeSandboxGitConfig(dir, env) {
+  const sig = gitConfigCacheSig(env);
+  if (sig) {
+    const cached = readPrivateCache("gitconfig-sandbox-v1.json");
+    if (cached && cached.sig === sig && typeof cached.text === "string") {
+      const file = path.join(dir, ".gitconfig-sandbox");
+      writeFileSync(file, cached.text, { mode: 0o600 });
+      return file;
+    }
+  }
   const sections = {};
   for (const key of SANDBOX_GIT_KEYS) {
     const r = spawnSync("git", ["config", "--global", "--get", key], { encoding: "utf8", env, timeout: 5000 });
@@ -1083,6 +1176,7 @@ function writeSandboxGitConfig(dir, env) {
   }
   const file = path.join(dir, ".gitconfig-sandbox");
   const text = Object.entries(sections).map(([s, lines]) => `[${s}]\n${lines.join("\n")}\n`).join("");
+  if (sig) writePrivateCache("gitconfig-sandbox-v1.json", { sig, text });
   writeFileSync(file, text, { mode: 0o600 });
   return file;
 }
@@ -2052,7 +2146,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
   }
 
   if (checkOnly) {
-    const caps = sandboxCapabilities({ strictKernel });
+    const caps = sandboxCapabilities({ strictKernel, noCache: true });
     console.log(JSON.stringify(caps, null, 2));
     process.exit(caps.supported ? 0 : 126);
   }

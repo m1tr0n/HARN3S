@@ -69,8 +69,8 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node .claude/hooks/agy-adapter.mjs stop-checks",
-        "timeout": 45
+        "command": "node .claude/hooks/agy-adapter.mjs stop-checks --verify-timeout=165",
+        "timeout": 180
       }
     ]
   },

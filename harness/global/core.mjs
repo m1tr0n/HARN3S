@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
+import nodeModule from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -26,6 +27,40 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
 const harnessHome = () => process.env.AGENT_HARNESS_HOME || HOME;
 const stateDir = () => path.join(harnessHome(), "state");
+
+/**
+ * Returns a private, symlink-free, owner-verified directory under `~/.agent-harness/<subDir>`
+ * (never `/tmp`), or null when the home is read-only or fails ownership/symlink checks.
+ */
+export function privateHarnessCacheDir(subDir = "cache") {
+  try {
+    const base = path.resolve(harnessHome());
+    if (!existsSync(base)) return null;
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const baseSt = lstatSync(base);
+    if (baseSt.isSymbolicLink() || !baseSt.isDirectory() || (uid !== null && baseSt.uid !== uid)) return null;
+    const dir = path.join(base, subDir);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirSt = lstatSync(dir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory() || (uid !== null && dirSt.uid !== uid)) return null;
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+export function enableHarnessCompileCache() {
+  try {
+    if (typeof nodeModule.enableCompileCache !== "function") return null;
+    const dir = privateHarnessCacheDir("compile-cache");
+    if (!dir) return null;
+    return nodeModule.enableCompileCache(dir);
+  } catch {
+    return null;
+  }
+}
+
+enableHarnessCompileCache();
 
 export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it was refused and why, and change approach.";
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";

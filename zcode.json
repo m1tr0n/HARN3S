@@ -82,8 +82,8 @@
           "hooks": [
             {
               "type": "command",
-              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/stop-checks.mjs\"",
-              "timeout": 45,
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/stop-checks.mjs\" --verify-timeout=165",
+              "timeout": 180,
               "statusMessage": "Checking CI and what the session left behind"
             },
             {

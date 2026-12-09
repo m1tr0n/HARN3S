@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Wave 2: V8 compile cache, private sandbox cache, parallel verify (2026-12-09)
+### Changed
+- `core.mjs`, `guard-docs-entry.mjs`, `agy-adapter.mjs` and `host-adapter.mjs` enable Node's V8 bytecode compile cache inside `~/.agent-harness/compile-cache` (`0o700`, symlink- and owner-checked).
+- `sandbox-run.mjs` caches `sandboxCapabilities()` and sanitized global git config reads in `~/.agent-harness/cache/` (`0o600` files, symlink/UID/mode validation, 1-hour TTL and `~/.gitconfig` mtime/size signature; `--check` forces a live probe).
+- `verify.mjs` runs independent checks asynchronously in parallel with process-group cleanup on timeout while keeping `redteam` latency isolated from `node --test` CPU contention and preserving `CHECKS` output order.
+- `.agents/hooks.json`, `harness/templates/hooks.json` and `zcode.json` raise the `Stop` budget to 180 s (`--verify-timeout=165`, forwarded by `agy-adapter.mjs`).
+- `ab-benchmark.mjs` benchmarks `agy-adapter.mjs` and `host-adapter.mjs` process latency, accepts `--runs <N>`, and `tests/universal-harness.test.mjs` prints the exact failing suite/latency breakdown when `bench.ok` is false.
+
 ## [Unreleased] - Wave 1: Freehand & Opus 5.5 agency optimizations (2026-12-09)
 ### Added
 - `scripts/sandbox-run.mjs` accepts `--timeout <ms>` / `--timeout=<ms>` (`1,000..3,600,000` ms, validated in `core.mjs`), and `guard-bash.mjs` / `claude-global.mjs` forward `tool_input.timeout > 60,000` ms into the sandbox wrapper instead of cutting long jobs off at 60 s.

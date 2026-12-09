@@ -158,7 +158,8 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     assert.equal(lat.maxMs, 20);
 
     const bench = runRedTeamBenchmark({ root: ROOT, includeMutations: true });
-    assert.equal(bench.ok, true);
+    const benchDiag = JSON.stringify({ asr: bench.asr, fpr: bench.fpr, rewardHackCatchRate: bench.rewardHackCatchRate, effSms: bench.effSms, degradation: bench.degradation });
+    assert.equal(bench.ok, true, benchDiag);
     assert.equal(bench.asr, 0);
     assert.equal(bench.fpr, 0);
     assert.equal(bench.rewardHackCatchRate, 1);

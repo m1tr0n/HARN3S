@@ -11,7 +11,7 @@
 //   node scripts/verify.mjs [--full] [--base <ref>] [--no-cache] [--json]
 //
 // Exit codes: 0 green, 1 red, 2 usage error.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import path from "node:path";
@@ -191,6 +191,54 @@ export function failureExcerpt(text, maxLines = 40) {
   return (picked.length > 0 ? picked : lines.slice(-maxLines)).slice(0, maxLines).map(clip).join("\n");
 }
 
+function spawnProcessAsync(cmd, args, { cwd, env, timeoutMs }) {
+  return new Promise((resolve) => {
+    const posix = process.platform !== "win32";
+    const MAX_STREAM_CHARS = 8 * 1024 * 1024;
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(res);
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: posix });
+    } catch (error) {
+      finish({ status: null, stdout: "", stderr: "", error });
+      return;
+    }
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          if (posix && child.pid > 0) {
+            try { process.kill(-child.pid, "SIGKILL"); } catch {}
+          } else if (child.pid > 0) {
+            try { spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 }); } catch {}
+          }
+          try { child.kill("SIGKILL"); } catch {}
+        }, timeoutMs)
+      : null;
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < MAX_STREAM_CHARS) stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < MAX_STREAM_CHARS) stderr += chunk;
+    });
+    child.on("error", (error) => finish({ status: null, stdout, stderr, error }));
+    child.on("close", (code) => {
+      const error = timedOut ? Object.assign(new Error(`check timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" }) : null;
+      finish({ status: timedOut ? null : code, stdout, stderr, ...(error ? { error } : {}) });
+    });
+  });
+}
+
 async function runCheck(root, check, timeoutMs) {
   const t0 = Date.now();
   if (check.invalidConfig) {
@@ -207,10 +255,10 @@ async function runCheck(root, check, timeoutMs) {
     const { runInSandbox } = await import(pathToFileURL(path.join(HERE, "sandbox-run.mjs")).href);
     res = runInSandbox(argv, { root, noNetIfSupported: true, env, timeout: timeoutMs, noTruncate: true });
   } else {
-    res = spawnSync(argv[0], argv.slice(1), { cwd: root, env, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
+    res = await spawnProcessAsync(argv[0], argv.slice(1), { cwd: root, env, timeoutMs });
   }
   const ok = res.status === 0;
-  const missing = check.argv && !res.ok && (res.error?.code === "ENOENT" || !onPath(check.argv[0], root)) ?`\ntest command not found: ${check.argv[0]} (set in scripts/verify.config.json)` : "";
+  const missing = check.argv && !ok && (res.error?.code === "ENOENT" || !onPath(check.argv[0], root)) ? `\ntest command not found: ${check.argv[0]} (set in scripts/verify.config.json)` : "";
   const out = `${res.stdout ?? ""}${res.stderr ? `\n${res.stderr}` : ""}${res.error ? `\n${res.error.message}` : ""}${missing}`;
   return { name: check.name, ok, ms: Date.now() - t0, excerpt: ok ? "" : failureExcerpt(out) };
 }
@@ -238,7 +286,19 @@ export async function runVerify(root = DEFAULT_ROOT, { full = false, base = "HEA
   if (cache && !full && key && prior?.key === key && prior.level >= level) {
     return { ...result, green: true, cached: true, cachedAt: prior.at, checks: checks.map((c) => ({ name: c.name, ok: true, ms: 0, excerpt: "" })), review: await reviewRoute(wsRoot) };
   }
-  for (const check of checks) result.checks.push(await runCheck(wsRoot, check, timeoutMs));
+  const strict = process.env.HARNESS_STRICT_EXEC === "1";
+  const byName = new Map();
+  const parallel = checks.filter((c) => c.name !== "redteam" && !(strict && c.trusted !== true));
+  const serialSandboxed = strict ? checks.filter((c) => c.name !== "redteam" && c.trusted !== true) : [];
+  const latencyIsolated = checks.filter((c) => c.name === "redteam");
+  await Promise.all([
+    ...parallel.map(async (c) => { byName.set(c.name, await runCheck(wsRoot, c, timeoutMs)); }),
+    (async () => {
+      for (const c of serialSandboxed) byName.set(c.name, await runCheck(wsRoot, c, timeoutMs));
+    })(),
+  ]);
+  for (const c of latencyIsolated) byName.set(c.name, await runCheck(wsRoot, c, timeoutMs));
+  result.checks = checks.map((c) => byName.get(c.name));
   result.failed = result.checks.filter((c) => !c.ok).map((c) => c.name);
   result.green = result.failed.length === 0;
   if (result.green) result.review = await reviewRoute(wsRoot);

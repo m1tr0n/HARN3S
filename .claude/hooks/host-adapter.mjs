@@ -10,8 +10,10 @@
 // and fail-closed answers apply. A deny is answered in the host's JSON and with exit 2.
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { FAIL_CLOSED_REASON, patchAddedText } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, enableHarnessCompileCache, patchAddedText } from "../../harness/global/core.mjs";
 import { ROOT, handle } from "./agy-adapter.mjs";
+
+enableHarnessCompileCache();
 
 const SHELL_TOOLS = /^(?:bash|shell|terminal|run_terminal_cmd|run_command|exec_command|local_shell|container\.exec)$/i;
 const READ_TOOLS = /^(?:read|read_file|view_file|grep|glob|search|grep_search|file_search|codebase_search)$/i;
