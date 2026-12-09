@@ -78,10 +78,11 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
 
   // The host's working directory decides where relative script paths resolve (audit F20).
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
+  const timeoutMs = payload?.tool_input?.timeout;
   // Fix 19: a PowerShell cmdlet or call operator that runs a command the checks cannot see needs the sandbox too.
   const psOpaque = isPowerShell ? powerShellOpaqueExec(command) : null;
-  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd }) ||
-    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd }) : null) ||
+  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd, timeoutMs }) ||
+    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd, timeoutMs }) : null) ||
     (psOpaque ? { reason: `${psOpaque} requires OS sandbox confinement`, wrappedCommand: null } : null);
   // HARNESS_NO_SANDBOX_WRAP=1 no longer runs such a command bare: it refuses it (audit F21).
   if (req && sandboxWrapDisabled()) {

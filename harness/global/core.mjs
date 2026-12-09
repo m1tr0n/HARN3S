@@ -1062,13 +1062,34 @@ function findSandboxScriptIndex(bin, args) {
   return -1;
 }
 
+const MIN_SANDBOX_TIMEOUT_MS = 1_000;
+const MAX_SANDBOX_TIMEOUT_MS = 3_600_000;
+
+export function validateSandboxTimeoutArg(val) {
+  if (val === undefined || val === "") return "`--timeout` requires an integer millisecond duration (1000..3600000)";
+  const s = String(val).trim();
+  const n = /^\d+$/.test(s) ? Number(s) : Number.NaN;
+  if (!Number.isInteger(n) || n < MIN_SANDBOX_TIMEOUT_MS || n > MAX_SANDBOX_TIMEOUT_MS) {
+    return `\`--timeout\` value '${val}' is out of range (${MIN_SANDBOX_TIMEOUT_MS}..${MAX_SANDBOX_TIMEOUT_MS} ms)`;
+  }
+  return null;
+}
+
+export function sandboxTimeoutFlag(timeoutMs) {
+  const n = Number(timeoutMs);
+  if (!Number.isFinite(n) || n <= 60_000) return "";
+  return ` --timeout=${Math.min(MAX_SANDBOX_TIMEOUT_MS, Math.trunc(n))}`;
+}
+
 function checkSandboxRunnerFlags(bin, args, protectedList, root) {
   const sbxIdx = bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox" ? (args[2] === "--" ? 2 : 1) : findSandboxScriptIndex(bin, args);
   if (sbxIdx === -1) return null; let roMode = false, sawRw = false;
   for (let i = sbxIdx + 1; i < args.length && args[i] !== "--"; i++) {
-    const a = args[i], next = args[i + 1], eq = /^--(root|ro|rw)=(.*)$/.exec(a);
+    const a = args[i], next = args[i + 1], eq = /^--(root|ro|rw|timeout)=(.*)$/.exec(a);
     if (a === "--allow-unsandboxed") return "`--allow-unsandboxed` disables OS sandbox confinement";
-    if (a === "--read-only" || (a === "--ro" && (next === undefined || next === "--" || /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|root|ro|rw)(?:=|$)/.test(next)))) { roMode = true; continue; }
+    if (a === "--read-only" || (a === "--ro" && (next === undefined || next === "--" || /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|timeout|root|ro|rw)(?:=|$)/.test(next)))) { roMode = true; continue; }
+    if (eq && eq[1] === "timeout") { const bad = validateSandboxTimeoutArg(eq[2]); if (bad) return bad; continue; }
+    if (a === "--timeout") { const bad = validateSandboxTimeoutArg(args[++i]); if (bad) return bad; continue; }
     if (eq || a === "--root" || a === "--ro" || a === "--rw") { const f = eq ? `--${eq[1]}` : a; if (f === "--rw") sawRw = true; const bad = validateSandboxPathArg(f, eq ? eq[2] : args[++i], protectedList, root); if (bad) return bad; }
     else if (!a.startsWith("-")) break;
   }
@@ -1805,7 +1826,7 @@ export function powerShellOpaqueExec(command) {
  */
 export function powerShellSandboxRewrite(command, wrappedCommand, platform = process.platform) {
   if (platform === "win32" || powerShellOpaqueExec(command)) return null;
-  const m = /^node (\S+) (--[a-z-]+) -- /.exec(String(wrappedCommand ?? ""));
+  const m = /^node (\S+) (--[a-z-]+(?:\s+--timeout=\d+)?) -- /.exec(String(wrappedCommand ?? ""));
   if (!m) return null;
   const encoded = Buffer.from(String(command ?? ""), "utf16le").toString("base64");
   return `node ${m[1]} ${m[2]} pwsh -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
@@ -1862,9 +1883,10 @@ export function sandboxRequirementFor(command, options = {}) {
   // The hook process's environment is the host's: the agent's shell cannot switch this off.
   const strictExec = options.strictExec ?? process.env.HARNESS_STRICT_EXEC === "1";
   const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
+  const timeoutFlag = sandboxTimeoutFlag(options.timeoutMs);
   const wrap = (reason, argOffset = 1, net = "--no-net-if-supported") => ({
     reason,
-    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} ${net} -- ${trimmed}` : `node ${sandboxScript} ${net} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} ${net}${timeoutFlag} -- ${trimmed}` : `node ${sandboxScript} ${net}${timeoutFlag} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
   });
   const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
   // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.

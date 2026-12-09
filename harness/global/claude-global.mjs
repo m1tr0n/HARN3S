@@ -185,8 +185,9 @@ export function handle(hook, input) {
             ? globalSbx.replace(/\\/g, "/")
             : null;
       const cwd = typeof input?.cwd === "string" && input.cwd ? input.cwd : undefined; // audit F20
+      const timeoutMs = input?.tool_input?.timeout;
       const psOpaque = sandboxShellUnsupported(toolName) ? powerShellOpaqueExec(command) : null; // fix 19
-      const req = (sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd }) : null) ||
+      const req = (sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd, timeoutMs }) : null) ||
         (psOpaque ? { reason: `${psOpaque} requires OS sandbox confinement`, wrappedCommand: null } : null);
       if (req && sandboxWrapDisabled()) { // audit F21: no bare run of a command that needs the sandbox
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });

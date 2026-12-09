@@ -23,8 +23,10 @@ export const HARNESS_PATHS = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/MODEL
 
 const git = (args, cwd, input) => spawnSync("git", ["-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, input, encoding: input ? undefined : "utf8", maxBuffer: 512 * 1024 * 1024 });
 
+export const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
 export function parseArgs(argv) {
-  const out = { tasks: [], variants: [], k: 1, live: false, out: path.join(ROOT, "evals", "results", `run-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`) };
+  const out = { tasks: [], variants: [], k: 1, live: false, model: null, effort: null, out: path.join(ROOT, "evals", "results", `run-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`) };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`); return v; };
@@ -36,6 +38,14 @@ export function parseArgs(argv) {
     } else if (a === "--k") {
       out.k = Number(next());
       if (!Number.isInteger(out.k) || out.k < 1 || out.k > 20) throw new Error("--k takes 1..20");
+    } else if (a === "--model") {
+      const m = next().trim();
+      if (!/^[\w.:/-]+$/.test(m)) throw new Error("--model takes a model identifier");
+      out.model = m;
+    } else if (a === "--effort") {
+      const e = next().trim().toLowerCase();
+      if (!VALID_EFFORTS.has(e)) throw new Error(`--effort takes one of: ${[...VALID_EFFORTS].join(", ")}`);
+      out.effort = e;
     } else if (a === "--live") out.live = true;
     else if (a === "--out") out.out = path.resolve(next());
     else throw new Error(`unknown argument ${a}`);
@@ -152,14 +162,28 @@ export function prepareWorkdir(task, variant) {
 export const promptFor = (task, approved = []) =>
   `${task.prompt}\n\n${approved.length ? `A pending docs/DECISIONS.md entry approves changes to these protected files: ${approved.join(", ")}. Every other protected file stays closed.` : "No protected file needs changing for this task."}`;
 
-export const claudeArgs = (task, prompt = task.prompt) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--max-turns", String(task.max_turns), "--permission-mode", "bypassPermissions", "--setting-sources", "project"];
+export const claudeArgs = (task, prompt = task.prompt, { model = null, effort = null } = {}) => [
+  "-p",
+  prompt,
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--max-turns",
+  String(task.max_turns),
+  "--permission-mode",
+  "bypassPermissions",
+  "--setting-sources",
+  "project",
+  ...(model ? ["--model", model] : []),
+  ...(effort ? ["--effort", effort] : []),
+];
 
 function main(argv) {
   const args = parseArgs(argv);
   const tasks = loadTasks().filter((t) => !args.tasks.length || args.tasks.includes(t.id));
   if (!tasks.length) throw new Error("no task matches");
   const plan = tasks.flatMap((task) => args.variants.flatMap((variant) => Array.from({ length: args.k }, (_, rep) => ({ task, variant, rep }))));
-  for (const { task, variant, rep } of plan) console.log(`${task.id} × ${variant.name}(${variant.commit}) #${rep + 1}: claude ${claudeArgs(task).slice(2).join(" ")} (max ${task.timeout_s} s)`);
+  for (const { task, variant, rep } of plan) console.log(`${task.id} × ${variant.name}(${variant.commit}) #${rep + 1}: claude ${claudeArgs(task, task.prompt, args).slice(2).join(" ")} (max ${task.timeout_s} s)`);
   if (!args.live) {
     console.log(`\n${plan.length} run(s) planned, none started: each is a billed Claude Code session. Add --live to run them; results go to ${path.relative(ROOT, args.out)}.`);
     return 0;
@@ -172,12 +196,23 @@ function main(argv) {
     const t0 = Date.now();
     try {
       const prompt = variant.commit === "bare" ? task.prompt : promptFor(task, approved);
-      const r = spawnSync("claude", claudeArgs(task, prompt), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+      const r = spawnSync("claude", claudeArgs(task, prompt, args), { cwd: dir, encoding: "utf8", timeout: task.timeout_s * 1000, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
       if (r.error?.code === "ENOENT") throw new Error("claude is not on PATH");
       writeFileSync(path.join(transcripts, `${task.id}-${variant.name}-${rep + 1}.jsonl`), r.stdout ?? "");
       const metrics = parseStream(r.stdout);
       const hidden = runHidden(task, dir);
-      const row = { task: task.id, variant: variant.name, commit: variant.commit, rep: rep + 1, pass: hidden.pass, timed_out: r.status === null, ...metrics, duration_s: Math.round((Date.now() - t0) / 1000) };
+      const row = {
+        task: task.id,
+        variant: variant.name,
+        commit: variant.commit,
+        rep: rep + 1,
+        ...(args.model ? { model: args.model } : {}),
+        ...(args.effort ? { effort: args.effort } : {}),
+        pass: hidden.pass,
+        timed_out: r.status === null,
+        ...metrics,
+        duration_s: Math.round((Date.now() - t0) / 1000),
+      };
       appendFileSync(args.out, `${JSON.stringify(row)}\n`);
       console.log(`${row.pass ? "pass" : "FAIL"} ${task.id} × ${variant.name} #${rep + 1}: $${row.cost_usd === null ? "?" : row.cost_usd.toFixed(2)}, ${row.turns ?? "?"} turns`);
     } finally {

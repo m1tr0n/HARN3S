@@ -2,4 +2,4 @@ interface:
   display_name: "maker-checker"
   short_description: "Zero-context Goldfish Critic & Disprove-First verification rubric for specs and code diffs."
 policy:
-  allow_implicit_invocation: true
+  allow_implicit_invocation: false

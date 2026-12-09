@@ -426,11 +426,13 @@ cmd = policy["cmd"]
 os.execvp(cmd[0], cmd)
 `;
 
-const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|root|ro|rw)(?:=|$)/;
+const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|timeout|root|ro|rw)(?:=|$)/;
 
 /** Default per-stream output cap (alphaXiv:2611.harness-cg App. A.1: 20,000-char context offloading). */
 export const DEFAULT_MAX_OUTPUT_CHARS = 20_000;
 const MIN_MAX_OUTPUT_CHARS = 256;
+export const MIN_SANDBOX_TIMEOUT_MS = 1_000;
+export const MAX_SANDBOX_TIMEOUT_MS = 3_600_000;
 const OUTPUT_ERROR_LINE_RE =
   /\b(?:Error|Exception|FAIL|AssertionError|EACCES|ENOENT|SyntaxError|TypeError|ReferenceError|RangeError|Traceback)\b|✖|❌|Command exited with code [1-9]/i;
 
@@ -1970,10 +1972,21 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
   let strictKernel = false;
   let checkOnly = false;
   let maxOutputChars = null;
+  let timeoutMs = null;
   let noTruncate = false;
   const extraRo = [];
   const extraRw = [];
   const cmd = [];
+
+  const parseTimeoutArg = (raw) => {
+    const s = String(raw).trim();
+    const n = s ? Number(s) : Number.NaN;
+    if (!Number.isInteger(n) || n < MIN_SANDBOX_TIMEOUT_MS || n > MAX_SANDBOX_TIMEOUT_MS) {
+      console.error(`sandbox-run: invalid --timeout value '${raw}' (must be integer ${MIN_SANDBOX_TIMEOUT_MS}..${MAX_SANDBOX_TIMEOUT_MS})`);
+      process.exit(2);
+    }
+    return n;
+  };
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -1988,11 +2001,12 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
     if (a === "--strict-kernel") { strictKernel = true; continue; }
     if (a === "--allow-unsandboxed") { allowUnsandboxed = true; continue; }
     if (a === "--no-truncate") { noTruncate = true; continue; }
-    const eq = /^--(root|ro|rw|max-output)=(.*)$/.exec(a);
+    const eq = /^--(root|ro|rw|max-output|timeout)=(.*)$/.exec(a);
     if (eq) {
       if (eq[1] === "root") root = path.resolve(eq[2]);
       else if (eq[1] === "ro") extraRo.push(eq[2]);
       else if (eq[1] === "rw") extraRw.push(eq[2]);
+      else if (eq[1] === "timeout") timeoutMs = parseTimeoutArg(eq[2]);
       else {
         const s = String(eq[2]).trim();
         const n = s ? Number(s) : Number.NaN;
@@ -2013,7 +2027,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
       }
       continue;
     }
-    if (a === "--root" || a === "--rw" || a === "--max-output") {
+    if (a === "--root" || a === "--rw" || a === "--max-output" || a === "--timeout") {
       if (i + 1 >= args.length) {
         console.error(`sandbox-run: missing value for ${a}`);
         process.exit(2);
@@ -2021,6 +2035,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
       const val = args[++i];
       if (a === "--root") root = path.resolve(val);
       else if (a === "--rw") extraRw.push(val);
+      else if (a === "--timeout") timeoutMs = parseTimeoutArg(val);
       else {
         const s = String(val).trim();
         const n = s ? Number(s) : Number.NaN;
@@ -2042,7 +2057,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
     process.exit(caps.supported ? 0 : 126);
   }
   if (cmd.length === 0) {
-    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
+    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--timeout <ms>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
     process.exit(2);
   }
   const usePipe = !noTruncate && maxOutputChars !== null;
@@ -2058,6 +2073,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
     extraRw,
     allowUnsandboxed,
     strictKernel,
+    ...(timeoutMs !== null ? { timeout: timeoutMs } : {}),
     ...(usePipe ? { maxOutputChars, stdio: "pipe" } : { noTruncate, stdio: "inherit" }),
   });
   if (usePipe) {

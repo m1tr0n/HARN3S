@@ -33,9 +33,11 @@ Code, identifiers, comments and commits are in English unless the owner says oth
   tool, never the shell.
 - Tests are never weakened: no `.skip`, `.only`, removed assertions or early exits in tests.
 - Git: stage files by name; no force-push, `git reset --hard` or `--no-verify`.
-- Some commands run in the OS sandbox (no network, no writes outside the workspace); the hook says
-  when. `Permission denied` under `/tmp` or `~` then comes from the sandbox: split the command.
-  One-off scripts and their output go in `.scratch/` (git-ignored, writable in the sandbox).
+- Some commands run in the OS sandbox (no network, no writes outside the workspace; `--timeout <ms>`
+  up to 3,600,000 ms); the hook says when. `Permission denied` under `/tmp` or `~` then comes from
+  the sandbox: split the command. One-off scripts and their output go in `.scratch/` (git-ignored,
+  writable in the sandbox); on hosts without in-place command rewrite (Antigravity, Cursor, Codex),
+  invoke `node scripts/sandbox-run.mjs --no-net-if-supported -- <cmd>` directly.
 
 ## Working with the owner
 - Keep going while a step needs nothing from the owner. Ask only before irreversible or

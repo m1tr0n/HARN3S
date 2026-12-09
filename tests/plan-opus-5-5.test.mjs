@@ -1011,3 +1011,50 @@ describe("External audit 2026-12-07, second wave: patches, StartLine, /proc, Flo
     }
   });
 });
+
+describe("Wave 1 (2026-12-08): model-controlled sandbox timeout and opt-in procedural skills", () => {
+  it("forwards Bash tool_input.timeout > 60s into sandbox-run --timeout=<ms> (clamped to 3,600,000 ms)", async () => {
+    const { decide: decideBash } = await import("../.claude/hooks/guard-bash.mjs");
+    const { classifyCommandRefusal, powerShellSandboxRewrite } = await import("../harness/global/core.mjs");
+
+    const def = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs" } }, ROOT);
+    assert.equal(def.decision, "sandbox");
+    assert.doesNotMatch(def.wrappedCommand, /--timeout=/);
+
+    const short = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs", timeout: 45_000 } }, ROOT);
+    assert.doesNotMatch(short.wrappedCommand, /--timeout=/);
+
+    const long = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs", timeout: 300_000 } }, ROOT);
+    assert.equal(long.decision, "sandbox");
+    assert.match(long.wrappedCommand, /--no-net-if-supported --timeout=300000 -- node \.scratch\/job\.mjs$/);
+
+    const clamped = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs", timeout: 9_999_999 } }, ROOT);
+    assert.match(clamped.wrappedCommand, /--timeout=3600000 -- /);
+
+    const ps = powerShellSandboxRewrite("node .scratch/job.mjs", long.wrappedCommand, "linux");
+    assert.match(String(ps), /--no-net-if-supported --timeout=300000 pwsh -NoProfile/);
+
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --no-net-if-supported --timeout=180000 -- true", { root: ROOT }), null);
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --timeout 120000 -- true", { root: ROOT }), null);
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --timeout=500 -- true", { root: ROOT })?.ruleId, REFUSAL_RULES.SANDBOX_FLAGS_INVALID);
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --timeout=9999999 -- true", { root: ROOT })?.ruleId, REFUSAL_RULES.SANDBOX_FLAGS_INVALID);
+  });
+
+  it("sandbox-run CLI accepts valid --timeout and rejects out-of-range values with exit 2", () => {
+    const ok = spawnSync(process.execPath, ["scripts/sandbox-run.mjs", "--timeout=5000", "--", process.execPath, "-e", "process.exit(0)"], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(ok.status, 0, ok.stderr);
+    const bad = spawnSync(process.execPath, ["scripts/sandbox-run.mjs", "--timeout=100", "--", "true"], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /invalid --timeout/);
+  });
+
+  it("every project skill is opt-in (disable-model-invocation: true) so frontier models are not caged by preset checklists", () => {
+    const skillsDir = path.join(ROOT, ".agents", "skills");
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const md = readFileSync(path.join(skillsDir, entry.name, "SKILL.md"), "utf8");
+      assert.match(md, /^disable-model-invocation:\s*true\s*$/m, `${entry.name}/SKILL.md should have disable-model-invocation: true`);
+    }
+  });
+});
+

@@ -1,5 +1,6 @@
 ---
 name: maker-checker
+disable-model-invocation: true
 description: Zero-context Goldfish Critic & Disprove-First verification rubric for specs and code diffs.
 ---
 

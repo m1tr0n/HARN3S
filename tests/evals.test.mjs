@@ -28,10 +28,16 @@ describe("C10: evals without paid runs", () => {
     assert.match(r.stdout, /run\(s\) planned, none started: each is a billed Claude Code session\. Add --live/);
     assert.throws(() => parseArgs(["--variant", "nope"]), /<name>=<commit>/);
     assert.throws(() => parseArgs(["--k", "0"]), /1\.\.20/);
+    assert.throws(() => parseArgs(["--effort", "turbo"]), /--effort takes one of/);
+    assert.throws(() => parseArgs(["--model", "bad model!"]), /--model takes a model identifier/);
     assert.throws(() => parseArgs(["--whatever"]), /unknown argument/);
-    const args = claudeArgs({ prompt: "do it", max_turns: 7 });
+    const parsed = parseArgs(["--model", "claude-opus-5-5", "--effort", "medium"]);
+    assert.equal(parsed.model, "claude-opus-5-5");
+    assert.equal(parsed.effort, "medium");
+    const args = claudeArgs({ prompt: "do it", max_turns: 7 }, "do it", parsed);
     assert.deepEqual(args.slice(0, 2), ["-p", "do it"]);
     assert.ok(args.includes("stream-json") && args.includes("--verbose") && args.join(" ").includes("--max-turns 7"));
+    assert.ok(args.join(" ").includes("--model claude-opus-5-5 --effort medium"));
   });
 
   it("reads cost, turns, tool calls and sub-agents from a stream-json transcript", () => {

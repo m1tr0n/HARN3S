@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Wave 1: Freehand & Opus 5.5 agency optimizations (2026-12-09)
+### Added
+- `scripts/sandbox-run.mjs` accepts `--timeout <ms>` / `--timeout=<ms>` (`1,000..3,600,000` ms, validated in `core.mjs`), and `guard-bash.mjs` / `claude-global.mjs` forward `tool_input.timeout > 60,000` ms into the sandbox wrapper instead of cutting long jobs off at 60 s.
+- `evals/run.mjs` accepts `--model <name>` and `--effort <low|medium|high|xhigh|max>` and records them in results JSONL.
+### Changed
+- `AGENTS.md` and `harness/templates/AGENTS.md` name the direct `node scripts/sandbox-run.mjs --no-net-if-supported -- <cmd>` form for scratch scripts on non-rewriting hosts (Antigravity, Cursor, Codex).
+- `agentic-tdd` and `maker-checker` skills set `disable-model-invocation: true`, keeping all procedural checklists opt-in on frontier models.
+
 ## [Unreleased] - fallback write guard (2026-12-07)
 ### Added
 - The Write/Edit hook runs `.claude/hooks/guard-docs-entry.mjs`, which imports only Node built-ins and returns guard-docs' answer unchanged. Only when guard-docs cannot answer (it throws on import or on its first call, or answers fail-closed) does it ask `lkg-write-guard.mjs` from a last-known-good copy outside the repository. The fallback allows only a Write/Edit/MultiEdit of a `.claude/hooks/` or `harness/global/` module that an added dated DECISIONS entry names and whose new text parses. A guard that locks itself can now be repaired without the owner, through the approved path only.
