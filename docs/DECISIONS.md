@@ -508,5 +508,14 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Verified by:** unit tests in `tests/audit-fixes.test.mjs`, `tests/plan-opus-5-5.test.mjs` and `tests/model-surface.test.mjs`; `npm run verify -- --full`.
 - **Status:** active.
 
+## 2026-12-09 — Wave 4 (Supply chain & CI security): skills-lock SHA-256 digests, CycloneDX SBOM generator, and nightly security/provenance workflow
+
+- **Decision:** Paths changed under this entry: `scripts/link-agent-skills.mjs`, `scripts/rules-check.mjs`, `scripts/generate-sbom.mjs` (new), `.github/workflows/nightly-security.yml` (new), `docs/PROTECTED.txt`, `scripts/harness-sync.mjs`, `scripts/adopt.mjs`, `package.json`; outside the protected list `skills-lock.json`, `harness/templates/skills-lock.json`, `harness/templates/docs/PROTECTED.txt`, `harness/templates/package.starter.json`, `.github/CODEOWNERS`, `tests/universal-harness.test.mjs`, `tests/plan-opus-5-5.test.mjs`, `docs/DECISIONS-INDEX.md`, `docs/CHANGELOG.md`, `docs/SESSION.md`, `docs/BACKLOG.md`. (1) `skills-lock.json` and `harness/templates/skills-lock.json` gain an LF-normalized SHA-256 `"digests"` map for every skill's `SKILL.md`; `link-agent-skills.mjs` verifies `"digests"` before linking (and updates them only with `--update-lock`, used by `adopt.mjs` and `harness-sync.mjs` right after copying universal skills), and `rules-check.mjs` adds universal rule #21 (`skills-lock.json digests match every skill SKILL.md`). (2) `scripts/generate-sbom.mjs` generates a deterministic zero-dependency CycloneDX 1.5 JSON SBOM (`npm run sbom`, `--out <file>`) with SHA-256 hashes of every shipped module in `harness/`, `.claude/hooks/` and `scripts/`. (3) `.github/workflows/nightly-security.yml` runs on a daily schedule, `workflow_dispatch`, and `v*` release tags with 40-char SHA-pinned GitHub Actions (`zizmor`, `gitleaks`, `trivy`, a 10-run latency stress benchmark, and SLSA build-provenance + CycloneDX SBOM attestations on `v*` tags). Both `scripts/generate-sbom.mjs` and `.github/workflows/nightly-security.yml` are added to `docs/PROTECTED.txt`, `harness/templates/docs/PROTECTED.txt` and `.github/CODEOWNERS`. Owner approval: `implementation_plan.md` approved on 2026-12-08.
+- **Why:** Unhashed `SKILL.md` files, missing CycloneDX SBOM generation, and lack of scheduled workflow/secret/vulnerability scanning and SLSA release attestations were the final supply-chain items in `docs/BACKLOG.md`.
+- **Rejected alternatives:** raw byte hashing without LF normalization (breaks `skills-lock.json` digests on Windows `core.autocrlf=true` checkouts); external npm dependencies for CycloneDX SBOM generation (breaks the zero-dependency harness invariant); unpinned tag references in `nightly-security.yml`.
+- **Verified by:** unit tests in `tests/plan-opus-5-5.test.mjs` and `tests/universal-harness.test.mjs`; `npm run evals:dry`; `npm run verify -- --full`.
+- **Status:** active.
+
+
 
 

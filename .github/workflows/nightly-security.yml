@@ -1,0 +1,79 @@
+name: Nightly Security & Provenance
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-security-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: GitHub Actions static audit (zizmor)
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+      - name: Secret history scan (gitleaks)
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Filesystem vulnerability & misconfiguration scan (trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+      - name: Generate CycloneDX 1.5 SBOM & stress-test hook latency
+        run: |
+          node scripts/generate-sbom.mjs --out .scratch/harness.cdx.json
+          node scripts/ab-benchmark.mjs --redteam --runs 10
+
+  release-provenance:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [security-audit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Build release bundle & CycloneDX SBOM
+        run: |
+          mkdir -p .scratch/release
+          node scripts/generate-sbom.mjs --out .scratch/release/harness.cdx.json
+          tar -czf .scratch/release/harness-${GITHUB_REF_NAME}.tar.gz \
+            AGENTS.md CLAUDE.md GEMINI.md ADOPT.md package.json skills-lock.json zcode.json \
+            harness .claude .agents .cursor .codex .githooks scripts docs/PROTECTED.txt
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: .scratch/release/harness-${{ github.ref_name }}.tar.gz
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: .scratch/release/harness-${{ github.ref_name }}.tar.gz
+          sbom-path: .scratch/release/harness.cdx.json

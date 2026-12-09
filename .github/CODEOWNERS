@@ -60,3 +60,5 @@
 /.cursor/hooks.json @m1tr0n
 /.codex/hooks.json @m1tr0n
 /scripts/verify.mjs @m1tr0n
+/scripts/generate-sbom.mjs @m1tr0n
+/.github/workflows/nightly-security.yml @m1tr0n

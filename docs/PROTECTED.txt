@@ -58,9 +58,11 @@ scripts/verify.mjs
 scripts/bootstrap.mjs
 scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
+scripts/generate-sbom.mjs
 scripts/rlm-slice.mjs
 scripts/adopt.mjs
 .githooks/pre-commit
 zcode.json
 .agents/hooks.json
 .github/workflows/ci.yml
+.github/workflows/nightly-security.yml

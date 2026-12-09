@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Wave 4: Supply chain, skills-lock SHA-256 digests, CycloneDX SBOM & nightly security (2026-12-09)
+### Added
+- `scripts/generate-sbom.mjs` (`npm run sbom`, `--out <file>`): zero-dependency deterministic CycloneDX 1.5 JSON SBOM generator hashing `harness/`, `.claude/hooks/` and `scripts/`.
+- `.github/workflows/nightly-security.yml`: daily scheduled, manual (`workflow_dispatch`) and `v*`-tag workflow with 40-char SHA-pinned GitHub Actions (`zizmor`, `gitleaks`, `trivy`, a 10-run `ab-benchmark.mjs` latency stress check, and SLSA build-provenance + CycloneDX SBOM attestations on `v*` release tags).
+### Security
+- `skills-lock.json` and `harness/templates/skills-lock.json` record LF-normalized SHA-256 `"digests"` for every skill's `SKILL.md`; `scripts/link-agent-skills.mjs` verifies `"digests"` before linking (`--update-lock` refreshes them), and `scripts/rules-check.mjs` enforces rule #21 (`skills-lock.json digests match every skill SKILL.md`, 21/21 rules).
+
 ## [Unreleased] - Wave 3: Perimeter parity, private /run AF_UNIX isolation, capset(0) drop, cross-host guard-agent & guard-mcp (2026-12-09)
 ### Added
 - `.claude/hooks/guard-mcp.mjs`: silent deterministic `PreToolUse` guard for MCP calls across Claude Code (`mcp__.*`), Cursor (`beforeMCPExecution`), Codex (`mcp__*`) and Antigravity/ZCode; blocks secret file paths and `file://` URLs, inline tokens/private keys (`MCP_SECRET_EXPOSURE`), cloud-metadata/localhost SSRF (`MCP_SSRF_TARGET`, opt-in `HARNESS_MCP_ALLOW_LOCAL=1`), and out-of-workspace or unapproved protected file mutations.

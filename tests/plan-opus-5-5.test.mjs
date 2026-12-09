@@ -1265,4 +1265,60 @@ describe("Wave 3 (2026-12-09): private /run AF_UNIX isolation, capset(0) drop, c
   });
 });
 
+describe("Wave 4 (2026-12-09): skills-lock SHA-256 digests, CycloneDX SBOM, and SHA-pinned nightly security workflow", () => {
+  it("verifies LF-normalized SHA-256 digests in skills-lock.json and catches tampered SKILL.md files", async () => {
+    const { linkAgentSkills, skillDigest, verifySkillsLock } = await import("../scripts/link-agent-skills.mjs");
+    assert.equal(skillDigest("line1\r\nline2\r\n"), skillDigest("line1\nline2\n"), "CRLF and LF produce identical digests");
+    assert.equal(verifySkillsLock(ROOT).ok, true);
+
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "skills-lock-w4-"));
+    try {
+      mkdirSync(path.join(tmp, ".agents", "skills", "demo-skill"), { recursive: true });
+      writeFileSync(path.join(tmp, ".agents", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndisable-model-invocation: true\n---\n# Demo\n", "utf8");
+      const updated = linkAgentSkills(tmp, { updateLock: true, quiet: true });
+      assert.equal(updated.ok, true);
+      assert.equal(verifySkillsLock(tmp).ok, true);
+
+      // Tamper with SKILL.md without updating lock -> both verifySkillsLock, linkAgentSkills and rules-check fail
+      writeFileSync(path.join(tmp, ".agents", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\n---\n# Tampered\n", "utf8");
+      assert.equal(verifySkillsLock(tmp).ok, false);
+      assert.equal(linkAgentSkills(tmp, { quiet: true }).ok, false);
+      const rule = createUniversalChecks(tmp).find((c) => c.name === "skills-lock.json digests match every skill SKILL.md");
+      assert.match(String(rule.run()), /digest mismatch/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("generates a deterministic CycloneDX 1.5 JSON SBOM covering harness/, .claude/hooks/, and scripts/", async () => {
+    const { generateSbom } = await import("../scripts/generate-sbom.mjs");
+    const sbomA = generateSbom(ROOT);
+    const sbomB = generateSbom(ROOT);
+    assert.equal(sbomA.bomFormat, "CycloneDX");
+    assert.equal(sbomA.specVersion, "1.5");
+    assert.equal(sbomA.serialNumber, sbomB.serialNumber, "deterministic serialNumber across runs");
+    const names = new Set(sbomA.components.map((c) => c.name));
+    for (const mustHave of ["harness/global/core.mjs", ".claude/hooks/guard-mcp.mjs", "scripts/sandbox-run.mjs", "scripts/generate-sbom.mjs"]) {
+      assert.equal(names.has(mustHave), true, `SBOM includes ${mustHave}`);
+    }
+    for (const c of sbomA.components) {
+      assert.equal(c.hashes[0].alg, "SHA-256");
+      assert.match(c.hashes[0].content, /^[0-9a-f]{64}$/);
+    }
+  });
+
+  it("pins every GitHub Action in ci.yml and nightly-security.yml to a 40-char commit SHA with read-only default permissions", () => {
+    for (const rel of [".github/workflows/ci.yml", ".github/workflows/nightly-security.yml"]) {
+      const yml = readFileSync(path.join(ROOT, rel), "utf8");
+      assert.match(yml, /^permissions:\s*\n\s+contents:\s*read\b/m, `${rel} sets top-level contents: read`);
+      const uses = [...yml.matchAll(/^\s*-\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
+      assert.ok(uses.length > 0, `${rel} has uses steps`);
+      for (const u of uses) {
+        assert.match(u, /^[^@\s]+@[0-9a-f]{40}$/, `${rel}: '${u}' must be pinned to a 40-char commit SHA`);
+      }
+    }
+  });
+});
+
+
 

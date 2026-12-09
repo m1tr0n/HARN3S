@@ -58,6 +58,7 @@ scripts/harness-sync.mjs
 scripts/bootstrap.mjs
 scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
+scripts/generate-sbom.mjs
 scripts/rlm-slice.mjs
 scripts/verify.mjs
 scripts/verify.config.json

@@ -31,6 +31,7 @@
     "harness:propose": "node scripts/harness-sync.mjs --propose-fix --repo .",
     "verify": "node scripts/verify.mjs",
     "decisions:index": "node scripts/decisions-index.mjs",
+    "sbom": "node scripts/generate-sbom.mjs",
     "evals:dry": "node evals/dry-check.mjs",
     "evals:run": "node evals/run.mjs",
     "evals:report": "node evals/report.mjs"
