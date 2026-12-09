@@ -52,6 +52,28 @@
               "statusMessage": "Guard: destructive commands"
             }
           ]
+        },
+        {
+          "matcher": "^Agent$|^Task$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-agent.mjs\" || exit 2",
+              "timeout": 15,
+              "statusMessage": "Guard: sub-agent budget"
+            }
+          ]
+        },
+        {
+          "matcher": "^mcp__.*",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node \"${ZCODE_PROJECT_DIR}/.claude/hooks/guard-mcp.mjs\" || exit 2",
+              "timeout": 15,
+              "statusMessage": "Guard: MCP perimeter"
+            }
+          ]
         }
       ],
       "PostToolUse": [

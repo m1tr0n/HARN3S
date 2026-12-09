@@ -1063,7 +1063,7 @@ describe("Wave 2 (2026-12-09): private sandbox cache, parallel verify process-gr
     const { sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
     await withHarnessHome(async (home) => {
       const live = sandboxCapabilities({ noCache: true });
-      const cacheFile = path.join(home, "cache", "sandbox-caps-v1.json");
+      const cacheFile = path.join(home, "cache", "sandbox-caps-v2.json");
       assert.equal(existsSync(cacheFile), true, "cache file written in private harness home");
       const t0 = performance.now();
       const cached = sandboxCapabilities();
@@ -1137,4 +1137,132 @@ describe("Wave 2 (2026-12-09): private sandbox cache, parallel verify process-gr
     assert.match(zStop.command, /--verify-timeout=165/);
   });
 });
+
+describe("Wave 3 (2026-12-09): private /run AF_UNIX isolation, capset(0) drop, cross-host guard-agent, and guard-mcp", () => {
+  it("hides host AF_UNIX sockets in /run while preserving 0o444 read-only locks after capset(0)", async () => {
+    const { runInSandbox, sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    const caps = sandboxCapabilities();
+    if (!caps.mountProc || !caps.hasPython3) return;
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-runmask-"));
+    try {
+      mkdirSync(path.join(ws, "docs"));
+      writeFileSync(path.join(ws, "docs", "PROTECTED.txt"), "LOCKED.md\ndocs/PROTECTED.txt\n");
+      writeFileSync(path.join(ws, "LOCKED.md"), "intact\n");
+      const probe = [
+        "const fs = require('node:fs'), path = require('node:path');",
+        "function socks(dir, d = 0) {",
+        "  if (d > 3) return [];",
+        "  let out = [];",
+        "  try {",
+        "    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {",
+        "      const p = path.join(dir, e.name);",
+        "      if (e.isSocket()) out.push(p);",
+        "      else if (e.isDirectory()) out.push(...socks(p, d + 1));",
+        "    }",
+        "  } catch {}",
+        "  return out;",
+        "}",
+        "const target = ['LOCKED', '.md'].join('');",
+        "let writeBlocked = false;",
+        "try { fs.openSync(target, 'w'); } catch { writeBlocked = true; }",
+        "console.log(JSON.stringify({ sockets: socks('/run'), writeBlocked }));",
+      ].join("");
+      const r = runInSandbox([process.execPath, "-e", probe], { root: ws, noNetIfSupported: true, timeout: 20_000 });
+      assert.equal(r.status, 0, r.stderr);
+      const out = JSON.parse(r.stdout.trim().split("\n").pop());
+      assert.deepEqual(out.sockets, [], "no host AF_UNIX sockets visible under /run");
+      assert.equal(out.writeBlocked, true, "0o444/Landlock read-only lock still holds after capset(0)");
+      assert.equal(readFileSync(path.join(ws, "LOCKED.md"), "utf8"), "intact\n");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("counts Antigravity invoke_subagent batches and enforces sub-agent limits across Antigravity, Cursor and Codex", async () => {
+    const { handle } = await import("../.claude/hooks/agy-adapter.mjs");
+    const { decideHost } = await import("../.claude/hooks/host-adapter.mjs");
+    await withHarnessHome(async () => {
+      const conv = "wave3-batch-session";
+      const batch3 = JSON.stringify({
+        conversationId: conv,
+        toolCall: {
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "flash-explorer", Role: "Explorer 1", Prompt: "p1" },
+              { TypeName: "flash-explorer", Role: "Explorer 2", Prompt: "p2" },
+              { TypeName: "flash-explorer", Role: "Explorer 3", Prompt: "p3" },
+            ],
+          },
+        },
+      });
+      const batch2 = JSON.stringify({
+        conversationId: conv,
+        toolCall: {
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "flash-worker", Role: "Worker 1", Prompt: "p4" },
+              { TypeName: "flash-worker", Role: "Worker 2", Prompt: "p5" },
+            ],
+          },
+        },
+      });
+      assert.equal(handle("guard-agent", batch3).decision, "allow", "first batch of 3 fits within limit 4");
+      const over = handle("guard-agent", batch2);
+      assert.equal(over.decision, "deny", "3 + 2 exceeds limit 4");
+      assert.match(over.reason, /started 3 sub-agents and requested 2 more/);
+
+      // Cursor subagentStart + Codex pre-tool share the session limit
+      const hostConv = "wave3-host-subagents";
+      for (let i = 0; i < 4; i++) {
+        const res = i % 2 === 0
+          ? decideHost("cursor", "subagentStart", JSON.stringify({ conversation_id: hostConv, subagent_type: "explorer", prompt: `step ${i}` }))
+          : decideHost("codex", "pre-tool", JSON.stringify({ session_id: hostConv, tool_name: "spawn_agent", tool_input: { description: `step ${i}` } }));
+        assert.equal(res.allow, true, `host subagent ${i + 1}`);
+      }
+      const fifth = decideHost("cursor", "subagentStart", JSON.stringify({ conversation_id: hostConv, subagent_type: "explorer", prompt: "step 5" }));
+      assert.ok(fifth.deny, "5th host sub-agent refused");
+      assert.match(fifth.deny, /HARNESS_MAX_SUBAGENTS/);
+    });
+  });
+
+  it("guard-mcp refuses secret paths, inline tokens, SSRF and unapproved writes while allowing clean and remote repo calls", async () => {
+    const { decide: decideMcp, evaluate: evaluateMcp } = await import("../.claude/hooks/guard-mcp.mjs");
+    const { handle } = await import("../.claude/hooks/agy-adapter.mjs");
+    const { decideHost } = await import("../.claude/hooks/host-adapter.mjs");
+
+    // Clean calls (including remote GitHub owner/repo path mutations) pass silently
+    assert.equal(decideMcp({ tool_name: "mcp__docs__search", tool_input: { query: "Node 24 compile cache", url: "https://nodejs.org/api/module.html" } }, ROOT).decision, "allow");
+    assert.equal(decideMcp({ tool_name: "mcp__github__create_or_update_file", tool_input: { owner: "octocat", repo: "hello-world", path: "AGENTS.md", content: "hi" } }, ROOT, { hasDecision: false }).decision, "allow");
+    assert.deepEqual(evaluateMcp({ tool_name: "mcp__docs__search", tool_input: { query: "ok" } }, ROOT, { audit: false }).output, {});
+
+    // Secret path & file:// URL
+    assert.equal(decideMcp({ tool_name: "mcp__fs__read_file", tool_input: { path: ".env.production" } }, ROOT).ruleId, REFUSAL_RULES.SECRET_FILE_READ);
+    assert.equal(decideMcp({ tool_name: "mcp__browser__open", tool_input: { url: "file:///home/user/.ssh/id_ed25519" } }, ROOT).ruleId, REFUSAL_RULES.SECRET_FILE_READ);
+
+    // Inline API keys / tokens / private keys (built synthetically so no literal token appears in source)
+    const fakeAnthropic = `sk-ant-${"a".repeat(28)}`;
+    const fakePem = `-----BEGIN ${"RSA PRIVATE"} KEY-----\nMII...`;
+    assert.equal(decideMcp({ tool_name: "mcp__http__post", tool_input: { body: fakeAnthropic } }, ROOT).ruleId, REFUSAL_RULES.MCP_SECRET_EXPOSURE);
+    assert.equal(decideMcp({ tool_name: "mcp__notes__save", tool_input: { text: fakePem } }, ROOT).ruleId, REFUSAL_RULES.MCP_SECRET_EXPOSURE);
+
+    // Cloud metadata & loopback SSRF (with numeric IP normalization via new URL)
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://169.254.169.254/latest/meta-data/" } }, ROOT).ruleId, REFUSAL_RULES.MCP_SSRF_TARGET);
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://0xa9fea9fe/latest/meta-data/" } }, ROOT).ruleId, REFUSAL_RULES.MCP_SSRF_TARGET);
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://127.0.0.1:8080/admin" } }, ROOT, { allowLocal: false }).ruleId, REFUSAL_RULES.MCP_SSRF_TARGET);
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://127.0.0.1:8080/health" } }, ROOT, { allowLocal: true }).decision, "allow");
+
+    // Local mutating MCP tool targeting outside workspace or unapproved protected file
+    assert.equal(decideMcp({ tool_name: "mcp__filesystem__write_file", tool_input: { path: "../outside.txt", content: "x" } }, ROOT, { hasDecision: false }).ruleId, REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE);
+    assert.equal(decideMcp({ tool_name: "mcp__filesystem__write_file", tool_input: { path: "AGENTS.md", content: "x" } }, ROOT, { hasDecision: false }).ruleId, REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION);
+
+    // Host adapters route MCP calls to guard-mcp
+    assert.equal(handle("guard-mcp", JSON.stringify({ toolCall: { name: "mcp__fetch__get", args: { url: "http://169.254.169.254/" } } })).decision, "deny");
+    assert.ok(decideHost("cursor", "beforeMCPExecution", JSON.stringify({ tool_name: "read_file", parameters: { path: ".env" } })).deny);
+    assert.ok(decideHost("codex", "pre-tool", JSON.stringify({ tool_name: "mcp__fs__read", tool_input: { path: ".env" } })).deny);
+    assert.equal(decideHost("cursor", "beforeMCPExecution", JSON.stringify({ tool_name: "search", parameters: { query: "clean" } })).allow, true);
+  });
+});
+
 

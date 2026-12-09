@@ -18,6 +18,8 @@ enableHarnessCompileCache();
 const SHELL_TOOLS = /^(?:bash|shell|terminal|run_terminal_cmd|run_command|exec_command|local_shell|container\.exec)$/i;
 const READ_TOOLS = /^(?:read|read_file|view_file|grep|glob|search|grep_search|file_search|codebase_search)$/i;
 const WRITE_TOOLS = /^(?:write|edit|multiedit|delete|edit_file|write_file|delete_file|search_replace|create_file|str_replace)$/i;
+const AGENT_TOOLS = /^(?:agent|task|invoke_subagent|spawn_agent|subagent)$/i;
+const MCP_TOOL_RE = /^mcp__/i;
 const PATCH_FILE_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm;
 
 const quote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`);
@@ -49,8 +51,8 @@ export function patchTargets(patch) {
 const call = (name, args, conversationId) => ({ toolCall: { name, args }, conversationId });
 
 /**
- * Host payload → list of `[hook, antigravityPayload]` checks. An empty list means the tool is not guarded
- * (as in Claude Code: web, MCP and other tools have no harness hook). `null` means the payload is unusable.
+ * Host payload → list of `[hook, antigravityPayload]` checks. An empty list means the tool is not guarded.
+ * `null` means the payload is unusable.
  */
 export function toChecks(host, event, payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
@@ -68,6 +70,15 @@ export function toChecks(host, event, payload) {
   if (host === "cursor" && event === "beforeShellExecution") return [bash(commandText(payload.command))];
   if (host === "cursor" && event === "beforeReadFile") {
     return [["guard-read", call("Read", { file_path: String(payload.file_path ?? payload.path ?? "") }, conv)]];
+  }
+  if (host === "cursor" && event === "subagentStart") {
+    const subType = String(payload.subagent_type ?? payload.agent_type ?? payload.name ?? "subagent");
+    return [["guard-agent", call("Agent", { subagent_type: subType, description: String(payload.prompt ?? payload.description ?? "") }, conv)]];
+  }
+  if (host === "cursor" && event === "beforeMCPExecution") {
+    const mcpTool = String(payload.tool_name ?? payload.toolName ?? payload.command ?? "mcp");
+    const mcpArgs = payload.tool_input ?? payload.toolInput ?? payload.parameters ?? payload.arguments ?? {};
+    return [["guard-mcp", call(mcpTool, mcpArgs, conv)]];
   }
   if ((host === "cursor" && event === "preToolUse") || (host === "codex" && event === "pre-tool")) {
     const name = String(payload.tool_name ?? payload.toolName ?? "");
@@ -89,6 +100,12 @@ export function toChecks(host, event, payload) {
     if (WRITE_TOOLS.test(name)) {
       const target = input.file_path ?? input.path ?? input.target_file ?? "";
       return [["guard-docs", call(/^write|create/i.test(name) ? "Write" : "Edit", { ...input, file_path: String(target) }, conv)]];
+    }
+    if (AGENT_TOOLS.test(name)) {
+      return [["guard-agent", call(/^invoke_subagent$/i.test(name) ? "invoke_subagent" : "Agent", input, conv)]];
+    }
+    if (MCP_TOOL_RE.test(name)) {
+      return [["guard-mcp", call(name, input, conv)]];
     }
     return [];
   }

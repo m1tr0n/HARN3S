@@ -316,6 +316,7 @@ export function createUniversalChecks(root = ROOT) {
           ".claude/hooks/guard-bash.mjs",
           ".claude/hooks/guard-docs.mjs",
           ".claude/hooks/guard-read.mjs",
+          ...(exists(".claude/hooks/guard-mcp.mjs") ? [".claude/hooks/guard-mcp.mjs"] : []),
         ]) {
           if (!exists(hook)) return `missing ${hook}`;
           if (!read(hook).includes("export function decide(")) {

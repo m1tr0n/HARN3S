@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Wave 3: Perimeter parity, private /run AF_UNIX isolation, capset(0) drop, cross-host guard-agent & guard-mcp (2026-12-09)
+### Added
+- `.claude/hooks/guard-mcp.mjs`: silent deterministic `PreToolUse` guard for MCP calls across Claude Code (`mcp__.*`), Cursor (`beforeMCPExecution`), Codex (`mcp__*`) and Antigravity/ZCode; blocks secret file paths and `file://` URLs, inline tokens/private keys (`MCP_SECRET_EXPOSURE`), cloud-metadata/localhost SSRF (`MCP_SSRF_TARGET`, opt-in `HARNESS_MCP_ALLOW_LOCAL=1`), and out-of-workspace or unapproved protected file mutations.
+- Cross-host `guard-agent` routing across Antigravity (`invoke_subagent` batch `Subagents` array counting via `agy-adapter.mjs`), Cursor (`subagentStart` and `preToolUse`), Codex (`pre-tool`) and ZCode (`zcode.json`).
+### Security
+- Where Linux mount namespaces (`caps.mountProc`) and `python3` are available, `sandbox-run.mjs` bind-mounts a private read-only directory over `/run` (hiding host `AF_UNIX` daemon sockets), enables `--net-registry` (`linux-netns`) on `userspace-confinement` hosts by locking the workspace root `0o555` (opening only `installDepDirs`), and drops all capabilities via `libc.capset()` + `PR_SET_NO_NEW_PRIVS` before `execvp` so `0o444`/`0o555` locks hold.
+
 ## [Unreleased] - Wave 2: V8 compile cache, private sandbox cache, parallel verify (2026-12-09)
 ### Changed
 - `core.mjs`, `guard-docs-entry.mjs`, `agy-adapter.mjs` and `host-adapter.mjs` enable Node's V8 bytecode compile cache inside `~/.agent-harness/compile-cache` (`0o700`, symlink- and owner-checked).

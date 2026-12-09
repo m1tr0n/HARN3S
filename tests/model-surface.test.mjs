@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { evaluate as guardDocs } from "../.claude/hooks/guard-docs.mjs";
 import { evaluate as guardBash } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as guardRead } from "../.claude/hooks/guard-read.mjs";
+import { evaluate as guardMcp } from "../.claude/hooks/guard-mcp.mjs";
 import { evaluate as afterDocs } from "../.claude/hooks/after-docs.mjs";
 import { evaluate as afterBash } from "../.claude/hooks/after-bash.mjs";
 import { evaluate as stopChecks } from "../.claude/hooks/stop-checks.mjs";
@@ -55,9 +56,11 @@ describe("C13: the model surface of the hooks", () => {
     const read = { session_id: "s", tool_name: "Read", tool_input: { file_path: "src/a.mjs" } };
     const edit = { session_id: "s", tool_name: "Edit", tool_input: { file_path: "src/a.mjs", old_string: "1", new_string: "2" } };
     const test = { session_id: "s", tool_name: "Bash", tool_input: { command: "git status" } };
+    const mcp = { session_id: "s", tool_name: "mcp__docs__search", tool_input: { query: "Node 24" } };
     const steps = [
       ["guard-read", () => guardRead(read, dir, opts).output],
       ["guard-docs", () => guardDocs(edit, dir, opts).output],
+      ["guard-mcp", () => guardMcp(mcp, dir, opts).output],
       ["after-docs", () => {
         writeFileSync(path.join(dir, "src", "a.mjs"), "export const a = 2;\n");
         return afterDocs({ ...edit, tool_response: { filePath: path.join(dir, "src", "a.mjs") } }, dir, opts).output;
@@ -74,6 +77,8 @@ describe("C13: the model surface of the hooks", () => {
       guardBash({ session_id: "s", tool_name: "Bash", tool_input: { command: "git reset --hard" } }, dir, opts).output,
       guardBash({ session_id: "s", tool_name: "Bash", tool_input: { command: "git push --force origin main" } }, dir, opts).output,
       guardRead({ session_id: "s", tool_name: "Read", tool_input: { file_path: ".env" } }, dir, opts).output,
+      guardMcp({ session_id: "s", tool_name: "mcp__fetch__get", tool_input: { url: "http://169.254.169.254/latest/meta-data/" } }, dir, opts).output,
+      guardMcp({ session_id: "s", tool_name: "mcp__fs__read", tool_input: { path: ".env" } }, dir, opts).output,
     ];
     for (const out of refusals) {
       const texts = modelTexts(out);

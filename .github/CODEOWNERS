@@ -54,6 +54,7 @@
 /harness/global/VERSION @m1tr0n
 /.claude/hooks/host-adapter.mjs @m1tr0n
 /.claude/hooks/guard-agent.mjs @m1tr0n
+/.claude/hooks/guard-mcp.mjs @m1tr0n
 /.claude/agents/explorer.md @m1tr0n
 /.claude/agents/reviewer.md @m1tr0n
 /.cursor/hooks.json @m1tr0n

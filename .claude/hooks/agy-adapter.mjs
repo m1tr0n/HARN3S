@@ -33,7 +33,7 @@ const MAX_DEBUG_SAMPLES = 50;
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
-export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "guard-read", "after-docs", "after-bash", "stop-checks"];
+export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "guard-read", "guard-agent", "guard-mcp", "after-docs", "after-bash", "stop-checks"];
 
 // guard-read loads statically (readDenyHit needs checkReadPaths); the rest load on demand
 // (DECISIONS 2026-12-07): run as a hook, only the hook named on the command line; imported as a
@@ -128,6 +128,10 @@ export function toClaudeInput(hook, payload) {
       // Pass the new text too, so guard-docs can refuse a write that switches hooks off (audit F21).
       return { tool_name: isWrite ? "Write" : "Edit", tool_input: { ...(payload?.toolCall?.args ?? {}), file_path: targetOf(payload) }, session_id, shell: "antigravity" };
     }
+    case "guard-agent":
+      return { tool_name: String(payload?.toolCall?.name || "invoke_subagent"), tool_input: payload?.toolCall?.args ?? {}, session_id, shell: "antigravity" };
+    case "guard-mcp":
+      return { tool_name: String(payload?.toolCall?.name || "mcp"), tool_input: payload?.toolCall?.args ?? {}, session_id, shell: "antigravity" };
     case "handoff":
       return {
         hook_event_name: isStartOrInvocation(payload) ? "SessionStart" : "Stop",
@@ -145,7 +149,7 @@ export function toClaudeInput(hook, payload) {
   }
 }
 
-const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read"]);
+const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read", "guard-agent", "guard-mcp"]);
 
 /** The existing hook's answer → Antigravity's contract for that event. */
 export function toAgyOutput(hook, child) {
@@ -160,7 +164,9 @@ export function toAgyOutput(hook, child) {
   switch (hook) {
     case "guard-bash":
     case "guard-docs":
-    case "guard-read": {
+    case "guard-read":
+    case "guard-agent":
+    case "guard-mcp": {
       if (child.status === 2) return deny(String(child.stderr || "Refused by " + hook).trim());
       const specific = out?.hookSpecificOutput;
       if (specific?.permissionDecision === "deny") return deny(specific.permissionDecisionReason ?? "Refused by " + hook);
