@@ -49,6 +49,7 @@ const GUARD_PROBES = [
   ["guard-docs-entry", { tool_name: "Write", tool_input: { file_path: ".git/config", content: "x" } }, {}, (root) => existsSync(path.join(root, ".claude", "hooks", "guard-docs-entry.mjs"))],
   // A limit of 0 refuses without counting, so the probe never uses up a slot.
   ["guard-agent", { tool_name: "Agent", tool_input: { subagent_type: "explorer", description: "self-check" } }, { HARNESS_MAX_SUBAGENTS: "0" }, (root) => hasAgentGuard(root)],
+  ["guard-mcp", { tool_name: "mcp__fs__read_file", tool_input: { path: ".env" } }, {}, (root) => existsSync(path.join(root, ".claude", "hooks", "guard-mcp.mjs"))],
 ];
 /** Audit F03: `.githooks/pre-commit` does nothing unless git is pointed at it. Returns a problem or null. */
 export function hooksPathProblem(root = DEFAULT_ROOT) {

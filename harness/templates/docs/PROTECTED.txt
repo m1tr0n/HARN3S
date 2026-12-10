@@ -43,6 +43,7 @@ harness/global/claude-global.mjs
 .claude/hooks/agy-adapter.mjs
 .claude/hooks/host-adapter.mjs
 .claude/hooks/guard-agent.mjs
+.claude/hooks/guard-mcp.mjs
 .claude/agents/explorer.md
 .claude/agents/reviewer.md
 .cursor/hooks.json
@@ -57,6 +58,7 @@ scripts/harness-sync.mjs
 scripts/bootstrap.mjs
 scripts/install-global-harness.mjs
 scripts/link-agent-skills.mjs
+scripts/generate-sbom.mjs
 scripts/rlm-slice.mjs
 scripts/verify.mjs
 scripts/verify.config.json

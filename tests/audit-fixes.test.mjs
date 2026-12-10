@@ -71,7 +71,7 @@ describe("Audit 2026-12-03 fixes", () => {
       ...[".claude/settings.json", "harness/templates/claude-settings.json"].flatMap((rel) => json(rel).hooks.PreToolUse.flatMap((g) => g.hooks.map((h) => [rel, h]))),
       ...claudeHooks("/home/x/.agent-harness").PreToolUse.flatMap((g) => g.hooks.map((h) => ["install-global-harness", h])),
     ];
-    assert.equal(entries.length, 11, "four guards in each settings file (guard-agent since plan C8), three in the global install");
+    assert.equal(entries.length, 13, "five guards in each settings file (guard-agent + guard-mcp), three in the global install");
     for (const [where, h] of entries) {
       assert.match(h.command, /\|\| exit 2$/, where);
       assert.equal(h.onFailure, "block", where);
@@ -85,7 +85,7 @@ describe("Audit 2026-12-03 fixes", () => {
   it("F09: the fail-closed drill blocks on a missing guard, a load failure and a missing node", () => {
     const r = spawnSync(process.execPath, ["benchmarks/audit-2026-12-03/failclosed.mjs"], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stdout);
-    assert.equal((r.stdout.match(/^ok /gm) || []).length, 42, "three drills per guard entry; guard-agent adds two entries (plan C8)");
+    assert.equal((r.stdout.match(/^ok /gm) || []).length, 60, "three drills per guard entry across claude, template, zcode and agy (20 entries * 3)");
   });
 
   it("F20: a repository script is trusted by its real path, not by its name", () => {

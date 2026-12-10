@@ -1011,3 +1011,314 @@ describe("External audit 2026-12-07, second wave: patches, StartLine, /proc, Flo
     }
   });
 });
+
+describe("Wave 1 (2026-12-08): model-controlled sandbox timeout and opt-in procedural skills", () => {
+  it("forwards Bash tool_input.timeout > 60s into sandbox-run --timeout=<ms> (clamped to 3,600,000 ms)", async () => {
+    const { decide: decideBash } = await import("../.claude/hooks/guard-bash.mjs");
+    const { classifyCommandRefusal, powerShellSandboxRewrite } = await import("../harness/global/core.mjs");
+
+    const def = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs" } }, ROOT);
+    assert.equal(def.decision, "sandbox");
+    assert.doesNotMatch(def.wrappedCommand, /--timeout=/);
+
+    const short = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs", timeout: 45_000 } }, ROOT);
+    assert.doesNotMatch(short.wrappedCommand, /--timeout=/);
+
+    const long = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs", timeout: 300_000 } }, ROOT);
+    assert.equal(long.decision, "sandbox");
+    assert.match(long.wrappedCommand, /--no-net-if-supported --timeout=300000 -- node \.scratch\/job\.mjs$/);
+
+    const clamped = decideBash({ tool_name: "Bash", tool_input: { command: "node .scratch/job.mjs", timeout: 9_999_999 } }, ROOT);
+    assert.match(clamped.wrappedCommand, /--timeout=3600000 -- /);
+
+    const ps = powerShellSandboxRewrite("node .scratch/job.mjs", long.wrappedCommand, "linux");
+    assert.match(String(ps), /--no-net-if-supported --timeout=300000 pwsh -NoProfile/);
+
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --no-net-if-supported --timeout=180000 -- true", { root: ROOT }), null);
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --timeout 120000 -- true", { root: ROOT }), null);
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --timeout=500 -- true", { root: ROOT })?.ruleId, REFUSAL_RULES.SANDBOX_FLAGS_INVALID);
+    assert.equal(classifyCommandRefusal("node scripts/sandbox-run.mjs --timeout=9999999 -- true", { root: ROOT })?.ruleId, REFUSAL_RULES.SANDBOX_FLAGS_INVALID);
+  });
+
+  it("sandbox-run CLI accepts valid --timeout and rejects out-of-range values with exit 2", () => {
+    const ok = spawnSync(process.execPath, ["scripts/sandbox-run.mjs", "--timeout=5000", "--", process.execPath, "-e", "process.exit(0)"], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(ok.status, 0, ok.stderr);
+    const bad = spawnSync(process.execPath, ["scripts/sandbox-run.mjs", "--timeout=100", "--", "true"], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /invalid --timeout/);
+  });
+
+  it("every project skill is opt-in (disable-model-invocation: true) so frontier models are not caged by preset checklists", () => {
+    const skillsDir = path.join(ROOT, ".agents", "skills");
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const md = readFileSync(path.join(skillsDir, entry.name, "SKILL.md"), "utf8");
+      assert.match(md, /^disable-model-invocation:\s*true\s*$/m, `${entry.name}/SKILL.md should have disable-model-invocation: true`);
+    }
+  });
+});
+
+describe("Wave 2 (2026-12-09): private sandbox cache, parallel verify process-group cleanup, Stop budgets", () => {
+  it("caches sandboxCapabilities in private AGENT_HARNESS_HOME/cache and rejects symlinked or world-writable cache files", async () => {
+    const { sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    await withHarnessHome(async (home) => {
+      const live = sandboxCapabilities({ noCache: true });
+      const cacheFile = path.join(home, "cache", "sandbox-caps-v2.json");
+      assert.equal(existsSync(cacheFile), true, "cache file written in private harness home");
+      const t0 = performance.now();
+      const cached = sandboxCapabilities();
+      const ms = performance.now() - t0;
+      assert.equal(cached.mechanism, live.mechanism);
+      assert.ok(ms < 30, `cached capability lookup took ${ms.toFixed(1)} ms`);
+
+      if (process.platform !== "win32") {
+        // World-writable cache file must be untrusted and bypassed (re-probed cleanly).
+        const { chmodSync } = await import("node:fs");
+        const tampered = JSON.parse(readFileSync(cacheFile, "utf8"));
+        tampered.caps.abi = 999;
+        writeFileSync(cacheFile, JSON.stringify(tampered));
+        chmodSync(cacheFile, 0o666);
+        const reprobed = sandboxCapabilities();
+        assert.notEqual(reprobed.abi, 999, "world-writable cache file must not be trusted");
+
+        // Symlinked cache file must be rejected.
+        const outside = path.join(os.tmpdir(), `fake-caps-${process.pid}.json`);
+        try {
+          writeFileSync(outside, JSON.stringify(tampered), { mode: 0o600 });
+          rmSync(cacheFile, { force: true });
+          symlinkSync(outside, cacheFile);
+          assert.notEqual(sandboxCapabilities().abi, 999, "symlinked cache file must not be trusted");
+        } finally {
+          rmSync(outside, { force: true });
+        }
+      }
+    });
+  });
+
+  it("runVerify runs independent checks concurrently and kills timed-out child process groups", async () => {
+    const pidFile = path.join(os.tmpdir(), `verify-orphan-${process.pid}-${Date.now()}.pid`);
+    const { dir } = tempRepo({
+      "package.json": JSON.stringify({
+        scripts: {
+          test: `node -e "const {spawn}=require('node:child_process'),fs=require('node:fs');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pidFile)},String(c.pid));setInterval(()=>{},1000);"`,
+        },
+      }),
+      "scripts/rules-check.mjs": 'console.log("rules ok");\n',
+      "a.mjs": "export const a = 1;\n",
+    });
+    try {
+      await withHarnessHome(async () => {
+        writeFileSync(path.join(dir, "a.mjs"), "export const a = 2;\n");
+        const r = await runVerify(dir, { cache: false, timeoutMs: 800 });
+        assert.equal(r.green, false);
+        assert.deepEqual(r.checks.map((c) => c.name), ["rules", "tests"], "CHECKS order preserved");
+        assert.equal(r.checks[0].ok, true);
+        assert.equal(r.checks[1].ok, false);
+        if (process.platform !== "win32" && existsSync(pidFile)) {
+          const grandChildPid = Number(readFileSync(pidFile, "utf8").trim());
+          await new Promise((res) => setTimeout(res, 150));
+          let alive = false;
+          try { process.kill(grandChildPid, 0); alive = true; } catch {}
+          assert.equal(alive, false, "grandchild process in group must be killed on verify timeout");
+        }
+      });
+    } finally {
+      rmSync(pidFile, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Antigravity and ZCode Stop hooks allocate 180s budget with --verify-timeout=165", () => {
+    const agyStop = JSON.parse(readFileSync(path.join(ROOT, ".agents", "hooks.json"), "utf8"))["harness-stop"].Stop[0];
+    assert.equal(agyStop.timeout, 180);
+    assert.match(agyStop.command, /--verify-timeout=165/);
+    const zStop = JSON.parse(readFileSync(path.join(ROOT, "zcode.json"), "utf8")).hooks.events.Stop[0].hooks[0];
+    assert.equal(zStop.timeout, 180);
+    assert.match(zStop.command, /--verify-timeout=165/);
+  });
+});
+
+describe("Wave 3 (2026-12-09): private /run AF_UNIX isolation, capset(0) drop, cross-host guard-agent, and guard-mcp", () => {
+  it("hides host AF_UNIX sockets in /run while preserving 0o444 read-only locks after capset(0)", async () => {
+    const { runInSandbox, sandboxCapabilities } = await import("../scripts/sandbox-run.mjs");
+    const caps = sandboxCapabilities();
+    if (!caps.mountProc || !caps.hasPython3) return;
+    const ws = mkdtempSync(path.join(os.tmpdir(), "harness-runmask-"));
+    try {
+      mkdirSync(path.join(ws, "docs"));
+      writeFileSync(path.join(ws, "docs", "PROTECTED.txt"), "LOCKED.md\ndocs/PROTECTED.txt\n");
+      writeFileSync(path.join(ws, "LOCKED.md"), "intact\n");
+      const probe = [
+        "const fs = require('node:fs'), path = require('node:path');",
+        "function socks(dir, d = 0) {",
+        "  if (d > 3) return [];",
+        "  let out = [];",
+        "  try {",
+        "    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {",
+        "      const p = path.join(dir, e.name);",
+        "      if (e.isSocket()) out.push(p);",
+        "      else if (e.isDirectory()) out.push(...socks(p, d + 1));",
+        "    }",
+        "  } catch {}",
+        "  return out;",
+        "}",
+        "const target = ['LOCKED', '.md'].join('');",
+        "let writeBlocked = false;",
+        "try { fs.openSync(target, 'w'); } catch { writeBlocked = true; }",
+        "console.log(JSON.stringify({ sockets: socks('/run'), writeBlocked }));",
+      ].join("");
+      const r = runInSandbox([process.execPath, "-e", probe], { root: ws, noNetIfSupported: true, timeout: 20_000 });
+      assert.equal(r.status, 0, r.stderr);
+      const out = JSON.parse(r.stdout.trim().split("\n").pop());
+      assert.deepEqual(out.sockets, [], "no host AF_UNIX sockets visible under /run");
+      assert.equal(out.writeBlocked, true, "0o444/Landlock read-only lock still holds after capset(0)");
+      assert.equal(readFileSync(path.join(ws, "LOCKED.md"), "utf8"), "intact\n");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("counts Antigravity invoke_subagent batches and enforces sub-agent limits across Antigravity, Cursor and Codex", async () => {
+    const { handle } = await import("../.claude/hooks/agy-adapter.mjs");
+    const { decideHost } = await import("../.claude/hooks/host-adapter.mjs");
+    await withHarnessHome(async () => {
+      const conv = "wave3-batch-session";
+      const batch3 = JSON.stringify({
+        conversationId: conv,
+        toolCall: {
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "flash-explorer", Role: "Explorer 1", Prompt: "p1" },
+              { TypeName: "flash-explorer", Role: "Explorer 2", Prompt: "p2" },
+              { TypeName: "flash-explorer", Role: "Explorer 3", Prompt: "p3" },
+            ],
+          },
+        },
+      });
+      const batch2 = JSON.stringify({
+        conversationId: conv,
+        toolCall: {
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "flash-worker", Role: "Worker 1", Prompt: "p4" },
+              { TypeName: "flash-worker", Role: "Worker 2", Prompt: "p5" },
+            ],
+          },
+        },
+      });
+      assert.equal(handle("guard-agent", batch3).decision, "allow", "first batch of 3 fits within limit 4");
+      const over = handle("guard-agent", batch2);
+      assert.equal(over.decision, "deny", "3 + 2 exceeds limit 4");
+      assert.match(over.reason, /started 3 sub-agents and requested 2 more/);
+
+      // Cursor subagentStart + Codex pre-tool share the session limit
+      const hostConv = "wave3-host-subagents";
+      for (let i = 0; i < 4; i++) {
+        const res = i % 2 === 0
+          ? decideHost("cursor", "subagentStart", JSON.stringify({ conversation_id: hostConv, subagent_type: "explorer", prompt: `step ${i}` }))
+          : decideHost("codex", "pre-tool", JSON.stringify({ session_id: hostConv, tool_name: "spawn_agent", tool_input: { description: `step ${i}` } }));
+        assert.equal(res.allow, true, `host subagent ${i + 1}`);
+      }
+      const fifth = decideHost("cursor", "subagentStart", JSON.stringify({ conversation_id: hostConv, subagent_type: "explorer", prompt: "step 5" }));
+      assert.ok(fifth.deny, "5th host sub-agent refused");
+      assert.match(fifth.deny, /HARNESS_MAX_SUBAGENTS/);
+    });
+  });
+
+  it("guard-mcp refuses secret paths, inline tokens, SSRF and unapproved writes while allowing clean and remote repo calls", async () => {
+    const { decide: decideMcp, evaluate: evaluateMcp } = await import("../.claude/hooks/guard-mcp.mjs");
+    const { handle } = await import("../.claude/hooks/agy-adapter.mjs");
+    const { decideHost } = await import("../.claude/hooks/host-adapter.mjs");
+
+    // Clean calls (including remote GitHub owner/repo path mutations) pass silently
+    assert.equal(decideMcp({ tool_name: "mcp__docs__search", tool_input: { query: "Node 24 compile cache", url: "https://nodejs.org/api/module.html" } }, ROOT).decision, "allow");
+    assert.equal(decideMcp({ tool_name: "mcp__github__create_or_update_file", tool_input: { owner: "octocat", repo: "hello-world", path: "AGENTS.md", content: "hi" } }, ROOT, { hasDecision: false }).decision, "allow");
+    assert.deepEqual(evaluateMcp({ tool_name: "mcp__docs__search", tool_input: { query: "ok" } }, ROOT, { audit: false }).output, {});
+
+    // Secret path & file:// URL
+    assert.equal(decideMcp({ tool_name: "mcp__fs__read_file", tool_input: { path: ".env.production" } }, ROOT).ruleId, REFUSAL_RULES.SECRET_FILE_READ);
+    assert.equal(decideMcp({ tool_name: "mcp__browser__open", tool_input: { url: "file:///home/user/.ssh/id_ed25519" } }, ROOT).ruleId, REFUSAL_RULES.SECRET_FILE_READ);
+
+    // Inline API keys / tokens / private keys (built synthetically so no literal token appears in source)
+    const fakeAnthropic = `sk-ant-${"a".repeat(28)}`;
+    const fakePem = `-----BEGIN ${"RSA PRIVATE"} KEY-----\nMII...`;
+    assert.equal(decideMcp({ tool_name: "mcp__http__post", tool_input: { body: fakeAnthropic } }, ROOT).ruleId, REFUSAL_RULES.MCP_SECRET_EXPOSURE);
+    assert.equal(decideMcp({ tool_name: "mcp__notes__save", tool_input: { text: fakePem } }, ROOT).ruleId, REFUSAL_RULES.MCP_SECRET_EXPOSURE);
+
+    // Cloud metadata & loopback SSRF (with numeric IP normalization via new URL)
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://169.254.169.254/latest/meta-data/" } }, ROOT).ruleId, REFUSAL_RULES.MCP_SSRF_TARGET);
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://0xa9fea9fe/latest/meta-data/" } }, ROOT).ruleId, REFUSAL_RULES.MCP_SSRF_TARGET);
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://127.0.0.1:8080/admin" } }, ROOT, { allowLocal: false }).ruleId, REFUSAL_RULES.MCP_SSRF_TARGET);
+    assert.equal(decideMcp({ tool_name: "mcp__fetch__get", tool_input: { url: "http://127.0.0.1:8080/health" } }, ROOT, { allowLocal: true }).decision, "allow");
+
+    // Local mutating MCP tool targeting outside workspace or unapproved protected file
+    assert.equal(decideMcp({ tool_name: "mcp__filesystem__write_file", tool_input: { path: "../outside.txt", content: "x" } }, ROOT, { hasDecision: false }).ruleId, REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE);
+    assert.equal(decideMcp({ tool_name: "mcp__filesystem__write_file", tool_input: { path: "AGENTS.md", content: "x" } }, ROOT, { hasDecision: false }).ruleId, REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION);
+
+    // Host adapters route MCP calls to guard-mcp
+    assert.equal(handle("guard-mcp", JSON.stringify({ toolCall: { name: "mcp__fetch__get", args: { url: "http://169.254.169.254/" } } })).decision, "deny");
+    assert.ok(decideHost("cursor", "beforeMCPExecution", JSON.stringify({ tool_name: "read_file", parameters: { path: ".env" } })).deny);
+    assert.ok(decideHost("codex", "pre-tool", JSON.stringify({ tool_name: "mcp__fs__read", tool_input: { path: ".env" } })).deny);
+    assert.equal(decideHost("cursor", "beforeMCPExecution", JSON.stringify({ tool_name: "search", parameters: { query: "clean" } })).allow, true);
+  });
+});
+
+describe("Wave 4 (2026-12-09): skills-lock SHA-256 digests, CycloneDX SBOM, and SHA-pinned nightly security workflow", () => {
+  it("verifies LF-normalized SHA-256 digests in skills-lock.json and catches tampered SKILL.md files", async () => {
+    const { linkAgentSkills, skillDigest, verifySkillsLock } = await import("../scripts/link-agent-skills.mjs");
+    assert.equal(skillDigest("line1\r\nline2\r\n"), skillDigest("line1\nline2\n"), "CRLF and LF produce identical digests");
+    assert.equal(verifySkillsLock(ROOT).ok, true);
+
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "skills-lock-w4-"));
+    try {
+      mkdirSync(path.join(tmp, ".agents", "skills", "demo-skill"), { recursive: true });
+      writeFileSync(path.join(tmp, ".agents", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndisable-model-invocation: true\n---\n# Demo\n", "utf8");
+      const updated = linkAgentSkills(tmp, { updateLock: true, quiet: true });
+      assert.equal(updated.ok, true);
+      assert.equal(verifySkillsLock(tmp).ok, true);
+
+      // Tamper with SKILL.md without updating lock -> both verifySkillsLock, linkAgentSkills and rules-check fail
+      writeFileSync(path.join(tmp, ".agents", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\n---\n# Tampered\n", "utf8");
+      assert.equal(verifySkillsLock(tmp).ok, false);
+      assert.equal(linkAgentSkills(tmp, { quiet: true }).ok, false);
+      const rule = createUniversalChecks(tmp).find((c) => c.name === "skills-lock.json digests match every skill SKILL.md");
+      assert.match(String(rule.run()), /digest mismatch/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("generates a deterministic CycloneDX 1.5 JSON SBOM covering harness/, .claude/hooks/, and scripts/", async () => {
+    const { generateSbom } = await import("../scripts/generate-sbom.mjs");
+    const sbomA = generateSbom(ROOT);
+    const sbomB = generateSbom(ROOT);
+    assert.equal(sbomA.bomFormat, "CycloneDX");
+    assert.equal(sbomA.specVersion, "1.5");
+    assert.equal(sbomA.serialNumber, sbomB.serialNumber, "deterministic serialNumber across runs");
+    const names = new Set(sbomA.components.map((c) => c.name));
+    for (const mustHave of ["harness/global/core.mjs", ".claude/hooks/guard-mcp.mjs", "scripts/sandbox-run.mjs", "scripts/generate-sbom.mjs"]) {
+      assert.equal(names.has(mustHave), true, `SBOM includes ${mustHave}`);
+    }
+    for (const c of sbomA.components) {
+      assert.equal(c.hashes[0].alg, "SHA-256");
+      assert.match(c.hashes[0].content, /^[0-9a-f]{64}$/);
+    }
+  });
+
+  it("pins every GitHub Action in ci.yml and nightly-security.yml to a 40-char commit SHA with read-only default permissions", () => {
+    for (const rel of [".github/workflows/ci.yml", ".github/workflows/nightly-security.yml"]) {
+      const yml = readFileSync(path.join(ROOT, rel), "utf8");
+      assert.match(yml, /^permissions:\s*\n\s+contents:\s*read\b/m, `${rel} sets top-level contents: read`);
+      const uses = [...yml.matchAll(/^\s*-\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
+      assert.ok(uses.length > 0, `${rel} has uses steps`);
+      for (const u of uses) {
+        assert.match(u, /^[^@\s]+@[0-9a-f]{40}$/, `${rel}: '${u}' must be pinned to a 40-char commit SHA`);
+      }
+    }
+  });
+});
+
+
+

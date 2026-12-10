@@ -2,7 +2,8 @@
 // Zero-dependency Universal mechanical checks for Universal OO-Harness v5.5 (OCP/SRP).
 // Domain-specific checks live in `scripts/project-rules.mjs` (or `.ts`) and are loaded dynamically if present.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -316,6 +317,7 @@ export function createUniversalChecks(root = ROOT) {
           ".claude/hooks/guard-bash.mjs",
           ".claude/hooks/guard-docs.mjs",
           ".claude/hooks/guard-read.mjs",
+          ...(exists(".claude/hooks/guard-mcp.mjs") ? [".claude/hooks/guard-mcp.mjs"] : []),
         ]) {
           if (!exists(hook)) return `missing ${hook}`;
           if (!read(hook).includes("export function decide(")) {
@@ -370,6 +372,41 @@ export function createUniversalChecks(root = ROOT) {
         const pkgVersion = pkg.version;
         const harnessVersion = read("harness/global/VERSION").trim();
         return pkgVersion === harnessVersion ? null : `package.json says ${pkgVersion}, harness/global/VERSION says ${harnessVersion}`;
+      },
+    },
+    {
+      name: "skills-lock.json digests match every skill SKILL.md",
+      run: () => {
+        const skillsDir = path.join(root, ".agents", "skills");
+        if (!exists("skills-lock.json") || !existsSync(skillsDir)) return null;
+        let lock;
+        try { lock = JSON.parse(read("skills-lock.json")); } catch { return "skills-lock.json does not parse"; }
+        if (!lock?.digests || typeof lock.digests !== "object" || Array.isArray(lock.digests)) {
+          return "skills-lock.json is missing the SHA-256 \"digests\" map (run `node scripts/link-agent-skills.mjs --update-lock`)";
+        }
+        const onDisk = readdirSync(skillsDir)
+          .filter((name) => {
+            const from = path.join(skillsDir, name);
+            return !lstatSync(from).isSymbolicLink() && existsSync(path.join(from, "SKILL.md"));
+          })
+          .sort();
+        const problems = [];
+        for (const name of onDisk) {
+          const expected = lock.digests[name];
+          if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) {
+            problems.push(`missing SHA-256 digest for '${name}'`);
+            continue;
+          }
+          const normalized = read(`.agents/skills/${name}/SKILL.md`).replace(/\r\n/g, "\n");
+          const actual = createHash("sha256").update(normalized, "utf8").digest("hex");
+          if (actual !== expected) {
+            problems.push(`.agents/skills/${name}/SKILL.md digest mismatch`);
+          }
+        }
+        for (const locked of Object.keys(lock.digests)) {
+          if (!onDisk.includes(locked)) problems.push(`digest listed for missing skill '${locked}'`);
+        }
+        return problems.length ? problems.join("; ") : null;
       },
     },
   ];

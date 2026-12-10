@@ -1,5 +1,6 @@
 ---
 name: agentic-tdd
+disable-model-invocation: true
 description: Agentic Test-Driven Development (Vertical Slice Red-Green-Refactor + Floor Guard).
 ---
 

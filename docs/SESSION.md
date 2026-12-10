@@ -1,13 +1,14 @@
 # Session State
 
-Updated: 2026-12-07
+Updated: 2026-12-10
 
 ## ✅ Done
 - Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
-- Guard smoke check removed 2026-12-06 (six rejected reviews); a self-locked guard is a known limit (BACKLOG). Rollback b5d3978, CI green on 3 OSes.
-- External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
-- Second wave (step A, DECISIONS "Second wave from the external audit"): Codex patches rebuilt and syntax-checked, StartLine window, private `/proc`, Floor Guard approval by dated entry, zcode parity, global Grep guard, start note 5,000, v5.5 + version rule, pinned adopt actions, `compat` CI job, verify process-group kill, lazy agy-adapter (ad2242c).
-- Step B (DECISIONS "Fallback write guard for a self-locked guard-docs"): the Write/Edit hook runs `guard-docs-entry.mjs`; a last-known-good `lkg-write-guard.mjs` outside the repository repairs only a named, parseable hook module when guard-docs cannot answer.
+- External audit 2026-12-07 waves 1–2 + LKG fallback write guard (281c080, ad2242c, 68547a5; CI green on 3 OSes).
+- Optimization Wave 1 (2026-12-09): model-controlled `--timeout` in `sandbox-run.mjs` + `guard-bash` forwarding, direct sandbox hint in `AGENTS.md`, opt-in procedural skills (`disable-model-invocation: true` on all 10 skills), `--model`/`--effort` in `evals/run.mjs`.
+- Optimization Wave 2 (2026-12-09): V8 compile cache in `~/.agent-harness/compile-cache`, private `~/.agent-harness/cache/` capability & git-config caching, parallel `verify.mjs` with process-group cleanup, 180 s Stop budget on Antigravity/ZCode, `agy-adapter`/`host-adapter` latency probes.
+- Optimization Wave 3 (2026-12-09): private `/run` bind-mount (`AF_UNIX` isolation) + `libc.capset(0)` drop enabling `--net-registry` without Landlock, cross-host `guard-agent` (`invoke_subagent` batch counting, Cursor `subagentStart`, Codex, ZCode), and silent deterministic `.claude/hooks/guard-mcp.mjs`.
+- Optimization Wave 4 (2026-12-09): LF-normalized SHA-256 `"digests"` in `skills-lock.json` (rule #21, 21/21 rules), zero-dependency CycloneDX 1.5 SBOM (`scripts/generate-sbom.mjs`), and SHA-pinned `.github/workflows/nightly-security.yml` (`zizmor`, `gitleaks`, `trivy`, SLSA/SBOM attestations).
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).

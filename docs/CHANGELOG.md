@@ -1,5 +1,35 @@
 # Changelog
 
+## [Unreleased] - Wave 4: Supply chain, skills-lock SHA-256 digests, CycloneDX SBOM & nightly security (2026-12-09)
+### Added
+- `scripts/generate-sbom.mjs` (`npm run sbom`, `--out <file>`): zero-dependency deterministic CycloneDX 1.5 JSON SBOM generator hashing `harness/`, `.claude/hooks/` and `scripts/`.
+- `.github/workflows/nightly-security.yml`: daily scheduled, manual (`workflow_dispatch`) and `v*`-tag workflow with 40-char SHA-pinned GitHub Actions (`zizmor`, `gitleaks`, `trivy`, a 10-run `ab-benchmark.mjs` latency stress check, and SLSA build-provenance + CycloneDX SBOM attestations on `v*` release tags).
+### Security
+- `skills-lock.json` and `harness/templates/skills-lock.json` record LF-normalized SHA-256 `"digests"` for every skill's `SKILL.md`; `scripts/link-agent-skills.mjs` verifies `"digests"` before linking (`--update-lock` refreshes them), and `scripts/rules-check.mjs` enforces rule #21 (`skills-lock.json digests match every skill SKILL.md`, 21/21 rules).
+
+## [Unreleased] - Wave 3: Perimeter parity, private /run AF_UNIX isolation, capset(0) drop, cross-host guard-agent & guard-mcp (2026-12-09)
+### Added
+- `.claude/hooks/guard-mcp.mjs`: silent deterministic `PreToolUse` guard for MCP calls across Claude Code (`mcp__.*`), Cursor (`beforeMCPExecution`), Codex (`mcp__*`) and Antigravity/ZCode; blocks secret file paths and `file://` URLs, inline tokens/private keys (`MCP_SECRET_EXPOSURE`), cloud-metadata/localhost SSRF (`MCP_SSRF_TARGET`, opt-in `HARNESS_MCP_ALLOW_LOCAL=1`), and out-of-workspace or unapproved protected file mutations.
+- Cross-host `guard-agent` routing across Antigravity (`invoke_subagent` batch `Subagents` array counting via `agy-adapter.mjs`), Cursor (`subagentStart` and `preToolUse`), Codex (`pre-tool`) and ZCode (`zcode.json`).
+### Security
+- Where Linux mount namespaces (`caps.mountProc`) and `python3` are available, `sandbox-run.mjs` bind-mounts a private read-only directory over `/run` (hiding host `AF_UNIX` daemon sockets), enables `--net-registry` (`linux-netns`) on `userspace-confinement` hosts by locking the workspace root `0o555` (opening only `installDepDirs`), and drops all capabilities via `libc.capset()` + `PR_SET_NO_NEW_PRIVS` before `execvp` so `0o444`/`0o555` locks hold.
+
+## [Unreleased] - Wave 2: V8 compile cache, private sandbox cache, parallel verify (2026-12-09)
+### Changed
+- `core.mjs`, `guard-docs-entry.mjs`, `agy-adapter.mjs` and `host-adapter.mjs` enable Node's V8 bytecode compile cache inside `~/.agent-harness/compile-cache` (`0o700`, symlink- and owner-checked).
+- `sandbox-run.mjs` caches `sandboxCapabilities()` and sanitized global git config reads in `~/.agent-harness/cache/` (`0o600` files, symlink/UID/mode validation, 1-hour TTL and `~/.gitconfig` mtime/size signature; `--check` forces a live probe).
+- `verify.mjs` runs independent checks asynchronously in parallel with process-group cleanup on timeout while keeping `redteam` latency isolated from `node --test` CPU contention and preserving `CHECKS` output order.
+- `.agents/hooks.json`, `harness/templates/hooks.json` and `zcode.json` raise the `Stop` budget to 180 s (`--verify-timeout=165`, forwarded by `agy-adapter.mjs`).
+- `ab-benchmark.mjs` benchmarks `agy-adapter.mjs` and `host-adapter.mjs` process latency, accepts `--runs <N>`, and `tests/universal-harness.test.mjs` prints the exact failing suite/latency breakdown when `bench.ok` is false.
+
+## [Unreleased] - Wave 1: Freehand & Opus 5.5 agency optimizations (2026-12-09)
+### Added
+- `scripts/sandbox-run.mjs` accepts `--timeout <ms>` / `--timeout=<ms>` (`1,000..3,600,000` ms, validated in `core.mjs`), and `guard-bash.mjs` / `claude-global.mjs` forward `tool_input.timeout > 60,000` ms into the sandbox wrapper instead of cutting long jobs off at 60 s.
+- `evals/run.mjs` accepts `--model <name>` and `--effort <low|medium|high|xhigh|max>` and records them in results JSONL.
+### Changed
+- `AGENTS.md` and `harness/templates/AGENTS.md` name the direct `node scripts/sandbox-run.mjs --no-net-if-supported -- <cmd>` form for scratch scripts on non-rewriting hosts (Antigravity, Cursor, Codex).
+- `agentic-tdd` and `maker-checker` skills set `disable-model-invocation: true`, keeping all procedural checklists opt-in on frontier models.
+
 ## [Unreleased] - fallback write guard (2026-12-07)
 ### Added
 - The Write/Edit hook runs `.claude/hooks/guard-docs-entry.mjs`, which imports only Node built-ins and returns guard-docs' answer unchanged. Only when guard-docs cannot answer (it throws on import or on its first call, or answers fail-closed) does it ask `lkg-write-guard.mjs` from a last-known-good copy outside the repository. The fallback allows only a Write/Edit/MultiEdit of a `.claude/hooks/` or `harness/global/` module that an added dated DECISIONS entry names and whose new text parses. A guard that locks itself can now be repaired without the owner, through the approved path only.

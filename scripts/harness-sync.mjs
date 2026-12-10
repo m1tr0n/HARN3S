@@ -1008,6 +1008,7 @@ export const PROJECT_SCRIPTS = [
   // Opus 5.5 plan: the Stop hook runs verify.mjs; AGENTS.md points at the decisions index.
   "verify.mjs",
   "decisions-index.mjs",
+  "generate-sbom.mjs",
 ];
 
 /** Claude Code agents the harness ships (plan C8); protected in the adopted project too. */
@@ -1053,6 +1054,7 @@ const STARTER_SCAFFOLD_FILES = [
   "scripts/rules-check.ts",
   ".claude/settings.json",
   ".agents/hooks.json",
+  "skills-lock.json",
 ];
 
 const PROTECTED_DOMAIN_FILES = new Set([
@@ -1198,7 +1200,7 @@ export function applyHarnessToProject({
   let linkOk = true;
   const linkScript = path.join(target, "scripts", "link-agent-skills.mjs");
   if (existsSync(linkScript)) {
-    const linkRes = spawnSync(process.execPath, [linkScript], {
+    const linkRes = spawnSync(process.execPath, [linkScript, "--update-lock"], {
       cwd: target,
       encoding: "utf8",
       timeout: 15_000,
@@ -1278,13 +1280,13 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     assert.equal(agyRes.decision, "deny");
   });
 
-  it("enforces Floor Guard, rules-check.mjs (18/18), and Red-Team + Latency Degradation benchmark", async () => {
+  it("enforces Floor Guard, rules-check.mjs (21/21), and Red-Team + Latency Degradation benchmark", async () => {
     assert.equal(scanDiff("+++ b/src/a.ts\\n+  debugger;\\n").some((v) => v.rule === "DEBUGGER_STATEMENT"), true);
     assert.equal(scanBoyScoutHygiene("+++ b/src/huge.ts\\n" + Array.from({ length: 145 }, (_, i) => \`+const x\${i} = \${i};\`).join("\\n")).some((w) => w.rule === "GOD_HUNK_ADDED"), true);
 
     const rules = await runAllChecks(ROOT, { json: true });
     assert.equal(rules.failed, 0);
-    assert.equal(rules.total, 18);
+    assert.equal(rules.total, 21);
 
     const lat = computeLatencyStats([1, 2, 3, 4, 20]);
     assert.equal(lat.count, 5);
@@ -1354,7 +1356,7 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     }
   });
 
-  it("adopts a sterile Python repository with zero node_modules and passes 18/18 rules checks", async () => {
+  it("adopts a sterile Python repository with zero node_modules and passes 21/21 rules checks", async () => {
     const tmpPy = mkdtempSync(path.join(os.tmpdir(), "hrn3s-py-adopt-"));
     try {
       writeFileSync(path.join(tmpPy, "pyproject.toml"), '[project]\\nname = "demo-py"\\nversion = "0.1.0"\\n', "utf8");
@@ -1363,8 +1365,8 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
       assert.equal(res.ok, true);
       assert.equal(res.detectedStack, "python");
       assert.ok(res.discoveredSpecs.includes("PLAN.md"));
-      assert.equal(res.rulesCheck.passed, 18);
-      assert.equal(res.rulesCheck.total, 18);
+      assert.equal(res.rulesCheck.passed, 21);
+      assert.equal(res.rulesCheck.total, 21);
       assert.equal(existsSync(path.join(tmpPy, "node_modules")), false);
       execFileSync(process.execPath, [path.join(tmpPy, "scripts", "rules-check.mjs")], { cwd: tmpPy, stdio: "pipe" });
     } finally {

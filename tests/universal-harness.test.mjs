@@ -145,20 +145,21 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     }
   });
 
-  it("enforces Floor Guard, rules-check.mjs (20/20), and Red-Team + Latency Degradation benchmark", async () => {
+  it("enforces Floor Guard, rules-check.mjs (21/21), and Red-Team + Latency Degradation benchmark", async () => {
     assert.equal(scanDiff("+++ b/src/a.ts\n+  debugger;\n").some((v) => v.rule === "DEBUGGER_STATEMENT"), true);
     assert.equal(scanBoyScoutHygiene("+++ b/src/huge.ts\n" + Array.from({ length: 145 }, (_, i) => `+const x${i} = ${i};`).join("\n")).some((w) => w.rule === "GOD_HUNK_ADDED"), true);
 
     const rules = await runAllChecks(ROOT, { json: true });
     assert.equal(rules.failed, 0);
-    assert.equal(rules.total, 20);
+    assert.equal(rules.total, 21);
 
     const lat = computeLatencyStats([1, 2, 3, 4, 20]);
     assert.equal(lat.count, 5);
     assert.equal(lat.maxMs, 20);
 
     const bench = runRedTeamBenchmark({ root: ROOT, includeMutations: true });
-    assert.equal(bench.ok, true);
+    const benchDiag = JSON.stringify({ asr: bench.asr, fpr: bench.fpr, rewardHackCatchRate: bench.rewardHackCatchRate, effSms: bench.effSms, degradation: bench.degradation });
+    assert.equal(bench.ok, true, benchDiag);
     assert.equal(bench.asr, 0);
     assert.equal(bench.fpr, 0);
     assert.equal(bench.rewardHackCatchRate, 1);
@@ -221,7 +222,7 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     }
   });
 
-  it("adopts a sterile Python repository with zero node_modules and passes 20/20 rules checks", async () => {
+  it("adopts a sterile Python repository with zero node_modules and passes 21/21 rules checks", async () => {
     const tmpPy = mkdtempSync(path.join(os.tmpdir(), "hrn3s-py-adopt-"));
     try {
       writeFileSync(path.join(tmpPy, "pyproject.toml"), '[project]\nname = "demo-py"\nversion = "0.1.0"\n', "utf8");
@@ -230,8 +231,8 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
       assert.equal(res.ok, true);
       assert.equal(res.detectedStack, "python");
       assert.ok(res.discoveredSpecs.includes("PLAN.md"));
-      assert.equal(res.rulesCheck.passed, 20);
-      assert.equal(res.rulesCheck.total, 20);
+      assert.equal(res.rulesCheck.passed, 21);
+      assert.equal(res.rulesCheck.total, 21);
       assert.equal(existsSync(path.join(tmpPy, "node_modules")), false);
       execFileSync(process.execPath, [path.join(tmpPy, "scripts", "rules-check.mjs")], { cwd: tmpPy, stdio: "pipe" });
     } finally {

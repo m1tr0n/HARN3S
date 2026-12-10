@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
+import nodeModule from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -26,6 +27,40 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
 const harnessHome = () => process.env.AGENT_HARNESS_HOME || HOME;
 const stateDir = () => path.join(harnessHome(), "state");
+
+/**
+ * Returns a private, symlink-free, owner-verified directory under `~/.agent-harness/<subDir>`
+ * (never `/tmp`), or null when the home is read-only or fails ownership/symlink checks.
+ */
+export function privateHarnessCacheDir(subDir = "cache") {
+  try {
+    const base = path.resolve(harnessHome());
+    if (!existsSync(base)) return null;
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const baseSt = lstatSync(base);
+    if (baseSt.isSymbolicLink() || !baseSt.isDirectory() || (uid !== null && baseSt.uid !== uid)) return null;
+    const dir = path.join(base, subDir);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirSt = lstatSync(dir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory() || (uid !== null && dirSt.uid !== uid)) return null;
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+export function enableHarnessCompileCache() {
+  try {
+    if (typeof nodeModule.enableCompileCache !== "function") return null;
+    const dir = privateHarnessCacheDir("compile-cache");
+    if (!dir) return null;
+    return nodeModule.enableCompileCache(dir);
+  } catch {
+    return null;
+  }
+}
+
+enableHarnessCompileCache();
 
 export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it was refused and why, and change approach.";
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";
@@ -82,6 +117,9 @@ export const REFUSAL_RULES = Object.freeze({
   WRITE_BREAKS_HOOK: "WRITE_BREAKS_HOOK",
   // Plan C8: sub-agents per session past HARNESS_MAX_SUBAGENTS (default 4).
   SUBAGENT_LIMIT: "SUBAGENT_LIMIT",
+  // Wave 3 (2026-12-09): MCP PreToolUse perimeter rules.
+  MCP_SECRET_EXPOSURE: "MCP_SECRET_EXPOSURE",
+  MCP_SSRF_TARGET: "MCP_SSRF_TARGET",
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -157,7 +195,7 @@ export const BUILTIN_PROTECTED = Object.freeze([
   "AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/PROTECTED.txt", "docs/MODEL-RULES.md",
   ".claude/settings.json", ".claude/settings.local.json", "zcode.json", ".agents/hooks.json",
   ".cursor/hooks.json", ".codex/hooks.json",
-  ...["guard-bash", "guard-docs", "guard-read", "guard-agent", "agy-adapter", "host-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
+  ...["guard-bash", "guard-docs", "guard-docs-entry", "lkg-write-guard", "guard-read", "guard-agent", "guard-mcp", "agy-adapter", "host-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
   ...["core", "shell-parser", "audit", "claude-global", "agy-global", "critic-gate", "version"].map((m) => `harness/global/${m}.mjs`),
   "harness/global/VERSION",
   ...["rules-check", "project-rules", "floor-guard", "sandbox-run", "adopt", "harness-sync", "install-global-harness"].map((s) => `scripts/${s}.mjs`),
@@ -1062,13 +1100,34 @@ function findSandboxScriptIndex(bin, args) {
   return -1;
 }
 
+const MIN_SANDBOX_TIMEOUT_MS = 1_000;
+const MAX_SANDBOX_TIMEOUT_MS = 3_600_000;
+
+export function validateSandboxTimeoutArg(val) {
+  if (val === undefined || val === "") return "`--timeout` requires an integer millisecond duration (1000..3600000)";
+  const s = String(val).trim();
+  const n = /^\d+$/.test(s) ? Number(s) : Number.NaN;
+  if (!Number.isInteger(n) || n < MIN_SANDBOX_TIMEOUT_MS || n > MAX_SANDBOX_TIMEOUT_MS) {
+    return `\`--timeout\` value '${val}' is out of range (${MIN_SANDBOX_TIMEOUT_MS}..${MAX_SANDBOX_TIMEOUT_MS} ms)`;
+  }
+  return null;
+}
+
+export function sandboxTimeoutFlag(timeoutMs) {
+  const n = Number(timeoutMs);
+  if (!Number.isFinite(n) || n <= 60_000) return "";
+  return ` --timeout=${Math.min(MAX_SANDBOX_TIMEOUT_MS, Math.trunc(n))}`;
+}
+
 function checkSandboxRunnerFlags(bin, args, protectedList, root) {
   const sbxIdx = bin === "npm" && (args[0] === "run" || args[0] === "run-script") && args[1] === "sandbox" ? (args[2] === "--" ? 2 : 1) : findSandboxScriptIndex(bin, args);
   if (sbxIdx === -1) return null; let roMode = false, sawRw = false;
   for (let i = sbxIdx + 1; i < args.length && args[i] !== "--"; i++) {
-    const a = args[i], next = args[i + 1], eq = /^--(root|ro|rw)=(.*)$/.exec(a);
+    const a = args[i], next = args[i + 1], eq = /^--(root|ro|rw|timeout)=(.*)$/.exec(a);
     if (a === "--allow-unsandboxed") return "`--allow-unsandboxed` disables OS sandbox confinement";
-    if (a === "--read-only" || (a === "--ro" && (next === undefined || next === "--" || /^--(?:check|no-net(?:-if-supported)?|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|root|ro|rw)(?:=|$)/.test(next)))) { roMode = true; continue; }
+    if (a === "--read-only" || (a === "--ro" && (next === undefined || next === "--" || /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|timeout|root|ro|rw)(?:=|$)/.test(next)))) { roMode = true; continue; }
+    if (eq && eq[1] === "timeout") { const bad = validateSandboxTimeoutArg(eq[2]); if (bad) return bad; continue; }
+    if (a === "--timeout") { const bad = validateSandboxTimeoutArg(args[++i]); if (bad) return bad; continue; }
     if (eq || a === "--root" || a === "--ro" || a === "--rw") { const f = eq ? `--${eq[1]}` : a; if (f === "--rw") sawRw = true; const bad = validateSandboxPathArg(f, eq ? eq[2] : args[++i], protectedList, root); if (bad) return bad; }
     else if (!a.startsWith("-")) break;
   }
@@ -1805,7 +1864,7 @@ export function powerShellOpaqueExec(command) {
  */
 export function powerShellSandboxRewrite(command, wrappedCommand, platform = process.platform) {
   if (platform === "win32" || powerShellOpaqueExec(command)) return null;
-  const m = /^node (\S+) (--[a-z-]+) -- /.exec(String(wrappedCommand ?? ""));
+  const m = /^node (\S+) (--[a-z-]+(?:\s+--timeout=\d+)?) -- /.exec(String(wrappedCommand ?? ""));
   if (!m) return null;
   const encoded = Buffer.from(String(command ?? ""), "utf16le").toString("base64");
   return `node ${m[1]} ${m[2]} pwsh -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
@@ -1862,9 +1921,10 @@ export function sandboxRequirementFor(command, options = {}) {
   // The hook process's environment is the host's: the agent's shell cannot switch this off.
   const strictExec = options.strictExec ?? process.env.HARNESS_STRICT_EXEC === "1";
   const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
+  const timeoutFlag = sandboxTimeoutFlag(options.timeoutMs);
   const wrap = (reason, argOffset = 1, net = "--no-net-if-supported") => ({
     reason,
-    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} ${net} -- ${trimmed}` : `node ${sandboxScript} ${net} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} ${net}${timeoutFlag} -- ${trimmed}` : `node ${sandboxScript} ${net}${timeoutFlag} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
   });
   const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
   // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.

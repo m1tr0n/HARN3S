@@ -9,6 +9,12 @@
     ],
     "preToolUse": [
       { "command": "node .claude/hooks/host-adapter.mjs cursor preToolUse", "failClosed": true }
+    ],
+    "beforeMCPExecution": [
+      { "command": "node .claude/hooks/host-adapter.mjs cursor beforeMCPExecution", "failClosed": true }
+    ],
+    "subagentStart": [
+      { "command": "node .claude/hooks/host-adapter.mjs cursor subagentStart", "failClosed": true }
     ]
   }
 }

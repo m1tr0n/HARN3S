@@ -6,10 +6,29 @@
 // answers with the fail-closed reason) does it ask the last-known-good fallback guard that
 // session-start keeps outside the repository; without that copy it fails closed, as before.
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
+import nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+try {
+  if (typeof nodeModule.enableCompileCache === "function") {
+    const base = path.resolve(process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness"));
+    if (existsSync(base)) {
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      const baseSt = lstatSync(base);
+      if (!baseSt.isSymbolicLink() && baseSt.isDirectory() && (uid === null || baseSt.uid === uid)) {
+        const dir = path.join(base, "compile-cache");
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const dirSt = lstatSync(dir);
+        if (!dirSt.isSymbolicLink() && dirSt.isDirectory() && (uid === null || dirSt.uid === uid)) {
+          nodeModule.enableCompileCache(dir);
+        }
+      }
+    }
+  }
+} catch {}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");

@@ -16,12 +16,15 @@ import {
   FAIL_CLOSED_REASON,
   REFUSAL_RULES,
   classifyCommandRefusal,
+  enableHarnessCompileCache,
   loadProtectedPaths,
   readJsonSafe,
   segments,
   updateJsonState,
 } from "../../harness/global/core.mjs";
 import { checkReadPaths, evaluate as evalGuardRead } from "./guard-read.mjs";
+
+enableHarnessCompileCache();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, "..", "..");
@@ -30,7 +33,7 @@ const MAX_DEBUG_SAMPLES = 50;
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
-export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "guard-read", "after-docs", "after-bash", "stop-checks"];
+export const HOOKS = ["session-start", "handoff", "guard-bash", "guard-docs", "guard-read", "guard-agent", "guard-mcp", "after-docs", "after-bash", "stop-checks"];
 
 // guard-read loads statically (readDenyHit needs checkReadPaths); the rest load on demand
 // (DECISIONS 2026-12-07): run as a hook, only the hook named on the command line; imported as a
@@ -125,6 +128,10 @@ export function toClaudeInput(hook, payload) {
       // Pass the new text too, so guard-docs can refuse a write that switches hooks off (audit F21).
       return { tool_name: isWrite ? "Write" : "Edit", tool_input: { ...(payload?.toolCall?.args ?? {}), file_path: targetOf(payload) }, session_id, shell: "antigravity" };
     }
+    case "guard-agent":
+      return { tool_name: String(payload?.toolCall?.name || "invoke_subagent"), tool_input: payload?.toolCall?.args ?? {}, session_id, shell: "antigravity" };
+    case "guard-mcp":
+      return { tool_name: String(payload?.toolCall?.name || "mcp"), tool_input: payload?.toolCall?.args ?? {}, session_id, shell: "antigravity" };
     case "handoff":
       return {
         hook_event_name: isStartOrInvocation(payload) ? "SessionStart" : "Stop",
@@ -142,7 +149,7 @@ export function toClaudeInput(hook, payload) {
   }
 }
 
-const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read"]);
+const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read", "guard-agent", "guard-mcp"]);
 
 /** The existing hook's answer → Antigravity's contract for that event. */
 export function toAgyOutput(hook, child) {
@@ -157,7 +164,9 @@ export function toAgyOutput(hook, child) {
   switch (hook) {
     case "guard-bash":
     case "guard-docs":
-    case "guard-read": {
+    case "guard-read":
+    case "guard-agent":
+    case "guard-mcp": {
       if (child.status === 2) return deny(String(child.stderr || "Refused by " + hook).trim());
       const specific = out?.hookSpecificOutput;
       if (specific?.permissionDecision === "deny") return deny(specific.permissionDecisionReason ?? "Refused by " + hook);
@@ -217,12 +226,13 @@ function keepSample(hook, raw) {
  * Dispatches hook evaluation in-process when an ESM `evaluate` export exists (<2ms),
  * falling back to `spawnSync` only for external scripts.
  */
-function runHook(hook, input) {
+function runHook(hook, input, opts = {}) {
   const isPre = PRE_TOOL.has(hook);
   const evaluator = IN_PROCESS_EVALUATORS[hook];
+  const evalOpts = { audit: false, ...(Number(opts?.verifyTimeoutMs) > 0 ? { verifyTimeoutMs: Number(opts.verifyTimeoutMs) } : {}) };
   if (evaluator) {
     try {
-      const res = evaluator(input, ROOT, { audit: false });
+      const res = evaluator(input, ROOT, evalOpts);
       return {
         status: res.status ?? 0,
         output: res.output ?? {},
@@ -247,12 +257,13 @@ function runHook(hook, input) {
       ? { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON }
       : { status: 0, output: {}, stdout: "", stderr: "" };
   }
-  const child = spawnSync(process.execPath, [file], {
+  const extraArgs = hook === "stop-checks" && Number(opts?.verifyTimeoutMs) > 0 ? [`--verify-timeout=${Math.round(Number(opts.verifyTimeoutMs) / 1000)}`] : [];
+  const child = spawnSync(process.execPath, [file, ...extraArgs], {
     cwd: ROOT,
     input: JSON.stringify(input),
     encoding: "utf8",
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ROOT },
-    timeout: 12_000,
+    timeout: Number(opts?.verifyTimeoutMs) > 0 ? Number(opts.verifyTimeoutMs) + 10_000 : 12_000,
   });
   if (isPre && (child.error || (child.status !== 0 && child.status !== 2))) {
     return { status: 2, output: {}, stdout: "", stderr: FAIL_CLOSED_REASON };
@@ -268,7 +279,7 @@ function settings() {
   }
 }
 
-export function handle(hook, raw) {
+export function handle(hook, raw, opts = {}) {
   const t0 = performance.now();
   const isPre = PRE_TOOL.has(hook);
   const envSub = process.env.HARNESS_ACTOR === "sub";
@@ -337,7 +348,7 @@ export function handle(hook, raw) {
     if (hook === "session-start" && !firstCallOf(payload?.conversationId, hook)) return {};
     if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook)) return {};
 
-    const child = runHook(hook, toClaudeInput(hook, payload));
+    const child = runHook(hook, toClaudeInput(hook, payload), opts);
     let agyOut = toAgyOutput(hook, child);
 
     let decision = "allow";
@@ -386,12 +397,14 @@ export function handle(hook, raw) {
 
 async function main() {
   const hook = process.argv[2] ?? "";
+  const seconds = Number(process.argv.slice(3).find((a) => a.startsWith("--verify-timeout="))?.slice("--verify-timeout=".length));
+  const opts = seconds > 0 ? { verifyTimeoutMs: seconds * 1000 } : {};
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
   keepSample(hook, raw);
   let answer;
   try {
-    answer = HOOKS.includes(hook) ? handle(hook, raw) : {};
+    answer = HOOKS.includes(hook) ? handle(hook, raw, opts) : {};
   } catch {
     answer = PRE_TOOL.has(hook) ? deny(FAIL_CLOSED_REASON) : {};
   }

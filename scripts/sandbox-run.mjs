@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, privateHarnessCacheDir, readJsonSafe, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
 
 const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
 
@@ -74,6 +74,9 @@ export function recoverOrphanedVaults(root = process.cwd()) {
           chmodSync(rec.abs, rec.mode);
         }
       } catch {}
+    }
+    if (data.wsRoot && typeof data.wsRootMode === "number" && existsSync(data.wsRoot)) {
+      try { chmodSync(data.wsRoot, data.wsRootMode); } catch {}
     }
     if (data.vaultDir && existsSync(data.vaultDir)) {
       try { rmSync(data.vaultDir, { recursive: true, force: true }); } catch {}
@@ -223,57 +226,34 @@ function startRegistryProxy(sandboxTmp, useSocket) {
   return null;
 }
 
-const LANDLOCK_LAUNCHER_PY = `
-import ctypes, json, os, sys
+const NS_HELPERS_PY = `
+def mask_run_dir(libc, empty_run_dir):
+    if not empty_run_dir or not os.path.isdir("/run"):
+        return
+    # MS_BIND | MS_REC = 0x1000 | 0x4000 = 0x5000
+    rc = libc.mount(empty_run_dir.encode("utf-8"), b"/run", None, 0x5000, None)
+    if rc != 0:
+        sys.stderr.write(f"sandbox-run: bind-mount over /run failed errno={ctypes.get_errno()}\\n")
+        sys.exit(126)
 
-policy_path = sys.argv[1]
-with open(policy_path, "r", encoding="utf-8") as f:
-    policy = json.load(f)
-try:
-    os.unlink(policy_path)
-except OSError:
-    pass
-
-libc = ctypes.CDLL(None, use_errno=True)
-SYS_CREATE = 444
-SYS_ADD_RULE = 445
-SYS_RESTRICT = 446
-abi = libc.syscall(SYS_CREATE, None, 0, 1)
-if abi < 1:
-    sys.stderr.write(f"sandbox-run: Landlock unavailable (abi={abi})\\n")
-    sys.exit(126)
-
-FS_EXECUTE = 1 << 0
-FS_WRITE_FILE = 1 << 1
-FS_READ_FILE = 1 << 2
-FS_READ_DIR = 1 << 3
-FS_REMOVE_DIR = 1 << 4
-FS_REMOVE_FILE = 1 << 5
-FS_MAKE_DIR = 1 << 7
-FS_MAKE_REG = 1 << 8
-FS_MAKE_SOCK = 1 << 9
-FS_MAKE_FIFO = 1 << 10
-FS_MAKE_SYM = 1 << 12
-FS_REFER = 1 << 13
-FS_TRUNCATE = 1 << 14
-
-handled_fs = 0x1FFF
-if abi >= 2:
-    handled_fs |= FS_REFER
-if abi >= 3:
-    handled_fs |= FS_TRUNCATE
-
-want_no_net = bool(policy.get("noNet"))
-if want_no_net and abi < 4:
-    sys.stderr.write(f"sandbox-run: --no-net requires Landlock ABI >= 4 (got abi={abi})\\n")
-    sys.exit(126)
-
-no_net = want_no_net
+def drop_all_caps(libc):
+    if not hasattr(libc, "capset"):
+        sys.stderr.write("sandbox-run: libc.capset unavailable; refusing to retain userns capabilities\\n")
+        sys.exit(126)
+    class CapHeader(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+    class CapData(ctypes.Structure):
+        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32), ("inheritable", ctypes.c_uint32)]
+    hdr = CapHeader(0x20080522, 0)  # _LINUX_CAPABILITY_VERSION_3
+    data = (CapData * 2)()
+    if libc.capset(ctypes.byref(hdr), ctypes.byref(data)) != 0:
+        sys.stderr.write(f"sandbox-run: capset drop failed errno={ctypes.get_errno()}\\n")
+        sys.exit(126)
 
 # Fix 18: registry-only network. This process is uid 0 of its own user and network namespace
 # (unshare -Unpf -r): bring loopback up, then a forked bridge passes one loopback port to the
 # registry proxy's Unix socket outside. Nothing else in this namespace has a route anywhere.
-def start_registry_bridge(sock_path):
+def start_registry_bridge(sock_path, libc):
     import fcntl, socket, struct, threading
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     fcntl.ioctl(s, 0x8914, struct.pack("16sh14s", b"lo", 0x1 | 0x8 | 0x40, b"\\x00" * 14))  # SIOCSIFFLAGS: UP|LOOPBACK|RUNNING
@@ -283,6 +263,8 @@ def start_registry_bridge(sock_path):
     lst.listen(64)
     port = lst.getsockname()[1]
     if os.fork() == 0:
+        drop_all_caps(libc)
+        libc.prctl(38, 1, 0, 0, 0)
         def pump(a, b):
             try:
                 while True:
@@ -326,14 +308,99 @@ def start_registry_bridge(sock_path):
         os.environ[k] = proxy
     os.environ["npm_config_noproxy"] = ""
     return port
+`;
+
+const USERSPACE_NS_LAUNCHER_PY = `
+import ctypes, json, os, sys
+${NS_HELPERS_PY}
+policy_path = sys.argv[1]
+with open(policy_path, "r", encoding="utf-8") as f:
+    policy = json.load(f)
+try:
+    os.unlink(policy_path)
+except OSError:
+    pass
+
+libc = ctypes.CDLL(None, use_errno=True)
+mask_run_dir(libc, policy.get("emptyRunDir"))
+
+if policy.get("registrySocket"):
+    try:
+        start_registry_bridge(policy["registrySocket"], libc)
+    except OSError as e:
+        sys.stderr.write(f"sandbox-run: registry bridge failed: {e}\\n")
+        sys.exit(126)
+
+if policy.get("dropCaps"):
+    drop_all_caps(libc)
+if libc.prctl(38, 1, 0, 0, 0) != 0:
+    sys.stderr.write("sandbox-run: prctl PR_SET_NO_NEW_PRIVS failed\\n")
+    sys.exit(126)
+
+os.chdir(policy["cwd"])
+cmd = policy["cmd"]
+os.execvp(cmd[0], cmd)
+`;
+
+const LANDLOCK_LAUNCHER_PY = `
+import ctypes, json, os, sys
+${NS_HELPERS_PY}
+policy_path = sys.argv[1]
+with open(policy_path, "r", encoding="utf-8") as f:
+    policy = json.load(f)
+try:
+    os.unlink(policy_path)
+except OSError:
+    pass
+
+libc = ctypes.CDLL(None, use_errno=True)
+mask_run_dir(libc, policy.get("emptyRunDir"))
+
+SYS_CREATE = 444
+SYS_ADD_RULE = 445
+SYS_RESTRICT = 446
+abi = libc.syscall(SYS_CREATE, None, 0, 1)
+if abi < 1:
+    sys.stderr.write(f"sandbox-run: Landlock unavailable (abi={abi})\\n")
+    sys.exit(126)
+
+FS_EXECUTE = 1 << 0
+FS_WRITE_FILE = 1 << 1
+FS_READ_FILE = 1 << 2
+FS_READ_DIR = 1 << 3
+FS_REMOVE_DIR = 1 << 4
+FS_REMOVE_FILE = 1 << 5
+FS_MAKE_DIR = 1 << 7
+FS_MAKE_REG = 1 << 8
+FS_MAKE_SOCK = 1 << 9
+FS_MAKE_FIFO = 1 << 10
+FS_MAKE_SYM = 1 << 12
+FS_REFER = 1 << 13
+FS_TRUNCATE = 1 << 14
+
+handled_fs = 0x1FFF
+if abi >= 2:
+    handled_fs |= FS_REFER
+if abi >= 3:
+    handled_fs |= FS_TRUNCATE
+
+want_no_net = bool(policy.get("noNet"))
+if want_no_net and abi < 4:
+    sys.stderr.write(f"sandbox-run: --no-net requires Landlock ABI >= 4 (got abi={abi})\\n")
+    sys.exit(126)
+
+no_net = want_no_net
 
 bridge_port = None
 if policy.get("registrySocket"):
     try:
-        bridge_port = start_registry_bridge(policy["registrySocket"])
+        bridge_port = start_registry_bridge(policy["registrySocket"], libc)
     except OSError as e:
         sys.stderr.write(f"sandbox-run: registry bridge failed: {e}\\n")
         sys.exit(126)
+
+if policy.get("dropCaps"):
+    drop_all_caps(libc)
 
 use_net_rules = no_net or (bridge_port is not None and abi >= 4)
 handled_net = 3 if use_net_rules else 0
@@ -426,11 +493,13 @@ cmd = policy["cmd"]
 os.execvp(cmd[0], cmd)
 `;
 
-const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|root|ro|rw)(?:=|$)/;
+const SANDBOX_FLAG_RE = /^--(?:check|no-net(?:-if-supported)?|net-registry|unshare-net|ephemeral|read-only|strict-kernel|allow-unsandboxed|max-output|no-truncate|timeout|root|ro|rw)(?:=|$)/;
 
 /** Default per-stream output cap (alphaXiv:2611.harness-cg App. A.1: 20,000-char context offloading). */
 export const DEFAULT_MAX_OUTPUT_CHARS = 20_000;
 const MIN_MAX_OUTPUT_CHARS = 256;
+export const MIN_SANDBOX_TIMEOUT_MS = 1_000;
+export const MAX_SANDBOX_TIMEOUT_MS = 3_600_000;
 const OUTPUT_ERROR_LINE_RE =
   /\b(?:Error|Exception|FAIL|AssertionError|EACCES|ENOENT|SyntaxError|TypeError|ReferenceError|RangeError|Traceback)\b|✖|❌|Command exited with code [1-9]/i;
 
@@ -540,6 +609,56 @@ function applySandboxOutputCap(resultObj, options, wsRoot) {
   };
 }
 
+const CAPS_CACHE_TTL_MS = 60 * 60 * 1000;
+
+function readPrivateCache(fileName) {
+  const dir = privateHarnessCacheDir("cache");
+  if (!dir) return null;
+  const file = path.join(dir, fileName);
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const st = lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile() || (uid !== null && st.uid !== uid)) return null;
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) return null;
+    return readJsonSafe(file, null);
+  } catch {
+    return null;
+  }
+}
+
+function writePrivateCache(fileName, payload) {
+  const dir = privateHarnessCacheDir("cache");
+  if (!dir) return;
+  const file = path.join(dir, fileName);
+  try {
+    if (existsSync(file) && lstatSync(file).isSymbolicLink()) return;
+    writeAtomicJson(file, payload);
+    if (process.platform !== "win32") chmodSync(file, 0o600);
+  } catch {}
+}
+
+function capsCacheKey() {
+  let uidMap = "";
+  if (process.platform === "linux") {
+    try { uidMap = readFileSync("/proc/self/uid_map", "utf8").trim().replace(/\s+/g, " "); } catch {}
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  return `${process.platform}:${process.arch}:${os.release()}:${uid ?? "nouid"}:${uidMap}`;
+}
+
+function isValidCachedCaps(c) {
+  return Boolean(
+    c &&
+    typeof c === "object" &&
+    c.supported === true &&
+    ["linux-landlock", "darwin-seatbelt", "userspace-confinement"].includes(c.mechanism) &&
+    Number.isInteger(c.abi) &&
+    c.abi >= 0 &&
+    typeof c.unshareNet === "boolean" &&
+    typeof c.darwinSeatbelt === "boolean"
+  );
+}
+
 /** Probes Linux Landlock ABI + `unshare -Unpf` + macOS Seatbelt or falls back to `userspace-confinement`. */
 export function sandboxCapabilities(options = {}) {
   const strictKernel = Boolean(options?.strictKernel);
@@ -556,32 +675,48 @@ export function sandboxCapabilities(options = {}) {
     };
   }
 
+  const canCache = !strictKernel && !forceUserspace;
+  const key = canCache ? capsCacheKey() : "";
+  if (canCache && options?.noCache !== true) {
+    const cached = readPrivateCache("sandbox-caps-v2.json");
+    if (cached && cached.key === key && Number.isFinite(cached.at) && Date.now() - cached.at < CAPS_CACHE_TTL_MS && isValidCachedCaps(cached.caps)) {
+      return { ...cached.caps };
+    }
+  }
+
   let kernelReason = "";
   let unshareNet = false;
   let mountProc = false;
+  let hasPython3 = false;
   let darwinSeatbelt = false;
 
   if (process.platform === "linux") {
     unshareNet = spawnSync("unshare", ["-Unpf", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
-    // A private /proc hides host processes and their command lines (DECISIONS 2026-12-07); no `-r`.
+    // A private /proc hides host processes and their command lines (DECISIONS 2026-12-07).
     mountProc = unshareNet && spawnSync("unshare", ["-Unpfm", "--mount-proc", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
     const probe = spawnSync("python3", [
       "-c",
-      "import ctypes; libc=ctypes.CDLL(None,use_errno=True); print(libc.syscall(444,None,0,1))",
+      "import ctypes; libc=ctypes.CDLL(None,use_errno=True); print(1 if hasattr(libc,'capset') else 0); print(libc.syscall(444,None,0,1))",
     ], { encoding: "utf8", timeout: 3000 });
     if (probe.status !== 0) {
       kernelReason = "python3 unavailable for Landlock syscall ABI";
     } else {
-      const abi = Number(String(probe.stdout || "").trim());
+      const lines = String(probe.stdout || "").trim().split(/\r?\n/);
+      hasPython3 = lines[0] === "1";
+      const abi = Number(lines[1] ?? lines[0]);
       if (Number.isInteger(abi) && abi >= 1) {
-        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, darwinSeatbelt, fallbackAvailable: true };
+        const caps = { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, hasPython3, darwinSeatbelt, fallbackAvailable: true };
+        if (canCache) writePrivateCache("sandbox-caps-v2.json", { key, at: Date.now(), caps });
+        return caps;
       }
       kernelReason = "Kernel Landlock disabled or ABI < 1";
     }
   } else if (process.platform === "darwin") {
     darwinSeatbelt = spawnSync("sandbox-exec", ["-p", "(version 1)(allow default)", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
     if (darwinSeatbelt) {
-      return { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
+      const caps = { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
+      if (canCache) writePrivateCache("sandbox-caps-v2.json", { key, at: Date.now(), caps });
+      return caps;
     }
     kernelReason = "macOS sandbox-exec unavailable";
   } else {
@@ -591,20 +726,50 @@ export function sandboxCapabilities(options = {}) {
   if (strictKernel) {
     return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
   }
-  return {
+  const caps = {
     supported: true,
     mechanism: "userspace-confinement",
     abi: 0,
     unshareNet,
     mountProc,
+    hasPython3,
     darwinSeatbelt,
     reason: `${kernelReason}; using userspace-confinement`,
   };
+  if (canCache) writePrivateCache("sandbox-caps-v2.json", { key, at: Date.now(), caps });
+  return caps;
 }
 
 /** `unshare` flags for a command's own user, network and PID namespaces, with its own /proc where it works. */
-function unshareFlags(caps) {
-  return caps?.mountProc ? ["-Unpfm", "--mount-proc"] : ["-Unpf"];
+function unshareFlags(caps, { mapRoot = false } = {}) {
+  if (caps?.mountProc) return mapRoot ? ["-Unpfm", "-r", "--mount-proc"] : ["-Unpfm", "--mount-proc"];
+  return mapRoot ? ["-Unpf", "-r"] : ["-Unpf"];
+}
+
+/**
+ * Prepares a clean directory to bind-mount over `/run` inside a private mount namespace so host
+ * `AF_UNIX` daemon sockets (`/run/docker.sock`, `/run/dbus/*`, `/run/user/*`) are invisible.
+ * Preserves only `/etc/resolv.conf`'s resolved regular-file target when it points into `/run/...`.
+ */
+function prepareEmptyRunDir(sandboxTmp) {
+  const dir = path.join(sandboxTmp, "empty-run");
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  try {
+    if (existsSync("/etc/resolv.conf") && lstatSync("/etc/resolv.conf").isSymbolicLink()) {
+      const real = realpathSync("/etc/resolv.conf");
+      if ((real.startsWith("/run/") || real.startsWith("/var/run/")) && lstatSync(real).isFile()) {
+        const rel = real.startsWith("/var/run/") ? real.slice("/var/run/".length) : real.slice("/run/".length);
+        if (rel && !rel.startsWith("..")) {
+          const dst = path.join(dir, rel);
+          mkdirSync(path.dirname(dst), { recursive: true, mode: 0o755 });
+          copyFileSync(real, dst);
+          chmodSync(dst, 0o444);
+        }
+      }
+    }
+  } catch {}
+  chmodSync(dir, 0o555);
+  return dir;
 }
 
 /**
@@ -1070,7 +1235,35 @@ export function scrubSandboxEnv(env = process.env, tmpDir = null) {
 // and `git init` failed. It gets its own global config with only these keys (DECISIONS 2026-12-04
 // fix 14): credentials, helpers and URL rewrites stay out.
 const SANDBOX_GIT_KEYS = ["user.name", "user.email", "init.defaultBranch"];
+function gitConfigCacheSig(env) {
+  if (env?.GIT_CONFIG_COUNT || env?.GIT_CONFIG_PARAMETERS) return null;
+  const home = String(env?.HOME || env?.USERPROFILE || os.homedir());
+  const xdg = String(env?.XDG_CONFIG_HOME || path.join(home, ".config"));
+  const candidates = env?.GIT_CONFIG_GLOBAL
+    ? [String(env.GIT_CONFIG_GLOBAL)]
+    : [path.join(home, ".gitconfig"), path.join(xdg, "git", "config")];
+  const parts = [];
+  for (const p of candidates) {
+    try {
+      const st = lstatSync(p);
+      parts.push(`${p}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+    } catch {
+      parts.push(`${p}:absent`);
+    }
+  }
+  return parts.join("|");
+}
+
 function writeSandboxGitConfig(dir, env) {
+  const sig = gitConfigCacheSig(env);
+  if (sig) {
+    const cached = readPrivateCache("gitconfig-sandbox-v1.json");
+    if (cached && cached.sig === sig && typeof cached.text === "string") {
+      const file = path.join(dir, ".gitconfig-sandbox");
+      writeFileSync(file, cached.text, { mode: 0o600 });
+      return file;
+    }
+  }
   const sections = {};
   for (const key of SANDBOX_GIT_KEYS) {
     const r = spawnSync("git", ["config", "--global", "--get", key], { encoding: "utf8", env, timeout: 5000 });
@@ -1081,6 +1274,7 @@ function writeSandboxGitConfig(dir, env) {
   }
   const file = path.join(dir, ".gitconfig-sandbox");
   const text = Object.entries(sections).map(([s, lines]) => `[${s}]\n${lines.join("\n")}\n`).join("");
+  if (sig) writePrivateCache("gitconfig-sandbox-v1.json", { sig, text });
   writeFileSync(file, text, { mode: 0o600 });
   return file;
 }
@@ -1144,7 +1338,7 @@ function collectSecretFiles(wsRoot, vaultDir) {
  * protected files (`docs/PROTECTED.txt` + `.githooks/*` + `.git/hooks/*`) to `0o444`
  * during `fn()`, then restores vaulted secrets, original modes, and verifies SHA-256 integrity.
  */
-export function withProtectedReadOnlyLock(root, fn) {
+export function withProtectedReadOnlyLock(root, fn, opts = {}) {
   const wsRoot = path.resolve(root);
   recoverOrphanedVaults(wsRoot);
   const records = snapshotProtectedFiles(wsRoot);
@@ -1152,11 +1346,18 @@ export function withProtectedReadOnlyLock(root, fn) {
   const secretRecords = collectSecretFiles(wsRoot, vaultDir);
   const manifestPath = path.join(vaultStateDir(wsRoot), `active-vault-${process.pid}.json`);
   const vaulted = [];
+  const lockRootDir = Boolean(opts?.lockRootDir) && process.platform !== "win32" && existsSync(wsRoot);
+  const origRootMode = lockRootDir ? (lstatSync(wsRoot).mode & 0o777) : null;
+  let rootLocked = false;
   let restored = false;
 
   const restoreAndVerify = () => {
     if (restored) return;
     restored = true;
+    if (rootLocked && origRootMode !== null) {
+      try { chmodSync(wsRoot, origRootMode); } catch {}
+      rootLocked = false;
+    }
     const tampered = [];
     for (const sec of vaulted) {
       try {
@@ -1202,11 +1403,12 @@ export function withProtectedReadOnlyLock(root, fn) {
 
   let isAsync = false;
   try {
-    if (secretRecords.length > 0 || records.length > 0) {
+    if (secretRecords.length > 0 || records.length > 0 || origRootMode !== null) {
       try {
         writeAtomicJson(manifestPath, {
           pid: process.pid,
           wsRoot,
+          ...(origRootMode !== null ? { wsRootMode: origRootMode } : {}),
           vaultDir,
           secrets: secretRecords,
           protected: records.map((r) => ({ abs: r.abs, mode: r.mode })),
@@ -1221,6 +1423,10 @@ export function withProtectedReadOnlyLock(root, fn) {
     }
     for (const rec of records) {
       chmodSync(rec.abs, 0o444);
+    }
+    if (lockRootDir) {
+      chmodSync(wsRoot, 0o555);
+      rootLocked = true;
     }
     const result = fn();
     if (result && typeof result.then === "function") {
@@ -1588,7 +1794,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
         return { ok: false, status: 126, file: a, reason: `secret file argument "${a}" refused` };
       }
     }
-  } else if (rawBin && (rawBin.includes("/") || rawBin.includes("\\") || SCRIPT_EXT_RE.test(rawBin))) {
+  } else if (rawBin && !Object.hasOwn(INSTALL_DEP_DIRS, bin) && (rawBin.includes("/") || rawBin.includes("\\") || SCRIPT_EXT_RE.test(rawBin))) {
     scriptCandidates.push(rawBin);
   }
 
@@ -1785,24 +1991,43 @@ export function runInSandbox(cmdArgs, options = {}) {
     }
     const snap = ephemeral ? copyWorkspaceSnapshot(root, path.join(sandboxTmp, "ws")) : null;
     const effectiveRoot = snap ? snap.snapDir : root;
+    const viaNetns = netRegistryMode === "linux-netns";
+    const canMaskRun = Boolean(caps.mountProc && caps.hasPython3 && (useUnshareNet || viaNetns));
+    const emptyRunDir = canMaskRun ? prepareEmptyRunDir(sandboxTmp) : null;
 
     if (caps.mechanism === "userspace-confinement") {
       const scan = scanScriptFiles(cmdArgs, effectiveRoot);
       if (!scan.ok) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, netRegistry: netRegistryMode, ephemeral, ro };
       }
       const symHit = findSymlinkSecretRefusal(cmdArgs, effectiveRoot);
       if (symHit) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, netRegistry: netRegistryMode, ephemeral, ro };
       }
       const protectedEntries = loadProtectedEntries(effectiveRoot);
       const cmdRefusal = refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: protectedEntries, root: effectiveRoot });
       if (cmdRefusal) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
+        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, netRegistry: netRegistryMode, ephemeral, ro };
       }
       try {
+        // Fix 20: pre-create the installer's dependency directory before locking the project root 0o555.
+        if (registry && !snap && !ro) installDepDirs(cmdArgs, effectiveRoot);
         const baseArgs = resolveWin32Spawn(cmdArgs);
-        const spawnArgs = useUnshareNet ? ["unshare", ...unshareFlags(caps), "--", ...baseArgs] : baseArgs;
+        let spawnArgs = baseArgs;
+        if (viaNetns || canMaskRun) {
+          const nsPolicyFile = path.join(sandboxTmp, ".userspace-ns-policy.json");
+          writeFileSync(nsPolicyFile, JSON.stringify({
+            cwd: effectiveRoot,
+            cmd: baseArgs,
+            emptyRunDir,
+            registrySocket: registry?.sockPath ?? null,
+            dropCaps: true,
+          }), { encoding: "utf8", mode: 0o644 });
+          spawnArgs = ["unshare", ...unshareFlags(caps, { mapRoot: true }), "python3", "-c", USERSPACE_NS_LAUNCHER_PY, nsPolicyFile];
+        } else if (useUnshareNet) {
+          spawnArgs = ["unshare", ...unshareFlags(caps), "--", ...baseArgs];
+        }
+        const lockRootDir = Boolean(ro || (registry && !snap));
         const res = withProtectedReadOnlyLock(effectiveRoot, () =>
           spawnSync(spawnArgs[0], spawnArgs.slice(1), {
             cwd: effectiveRoot,
@@ -1810,7 +2035,8 @@ export function runInSandbox(cmdArgs, options = {}) {
             stdio: options.stdio ?? "pipe",
             timeout: options.timeout ?? 60_000,
             env,
-          })
+          }),
+          { lockRootDir }
         );
         const childErr = (res.stderr || "") || (res.error ? `${res.error.message}\n` : "");
         return applySandboxOutputCap({
@@ -1820,7 +2046,8 @@ export function runInSandbox(cmdArgs, options = {}) {
           sandboxed: true,
           mechanism: "userspace-confinement",
           abi: 0,
-          unshareNet: useUnshareNet,
+          unshareNet: Boolean(useUnshareNet || viaNetns),
+          netRegistry: netRegistryMode,
           ephemeral,
           ro,
         }, options, root);
@@ -1833,6 +2060,7 @@ export function runInSandbox(cmdArgs, options = {}) {
           mechanism: "userspace-confinement",
           abi: 0,
           unshareNet: false,
+          netRegistry: netRegistryMode,
           ephemeral,
           ro,
         };
@@ -1857,6 +2085,7 @@ export function runInSandbox(cmdArgs, options = {}) {
       if (registry?.sockPath) policy.registrySocket = registry.sockPath;
       if (registry?.port) policy.registryPort = registry.port;
       if (registry) policy.roPaths = [...(policy.roPaths || []), ...caBundlesFromEnv(options.env ?? process.env)];
+      if (emptyRunDir) policy.emptyRunDir = emptyRunDir;
     } catch (err) {
       return {
         status: 126,
@@ -1896,15 +2125,13 @@ export function runInSandbox(cmdArgs, options = {}) {
       }, options, root);
     }
 
+    const mapRoot = Boolean(viaNetns || canMaskRun);
     const policyFile = path.join(sandboxTmp, ".policy.json");
-    writeFileSync(policyFile, JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
-    const viaNetns = netRegistryMode === "linux-netns";
+    writeFileSync(policyFile, JSON.stringify({ ...policy, dropCaps: mapRoot, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
     const runnerBin = useUnshareNet || viaNetns ? "unshare" : "python3";
-    const runnerArgs = viaNetns
-      ? ["-Unpf", "-r", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
-      : useUnshareNet
-        ? [...unshareFlags(caps), "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
-        : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
+    const runnerArgs = useUnshareNet || viaNetns
+      ? [...unshareFlags(caps, { mapRoot }), "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
+      : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
     const res = spawnSync(runnerBin, runnerArgs, {
       cwd: policy.cwd,
       encoding: "utf8",
@@ -1942,7 +2169,7 @@ export function runInSandbox(cmdArgs, options = {}) {
 /** Fix 18: how `--net-registry` can be held on this machine: `linux-netns`, `darwin-seatbelt` or `off`. */
 export function registryModeFor(caps = sandboxCapabilities()) {
   if (caps.mechanism === "darwin-seatbelt") return "darwin-seatbelt";
-  if (caps.mechanism === "linux-landlock" && caps.unshareNet) {
+  if ((caps.mechanism === "linux-landlock" || (caps.mechanism === "userspace-confinement" && caps.hasPython3)) && caps.unshareNet) {
     const probe = spawnSync("unshare", ["-Unpf", "-r", "true"], { encoding: "utf8", timeout: 3000 });
     if (probe.status === 0) return "linux-netns";
   }
@@ -1970,10 +2197,21 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
   let strictKernel = false;
   let checkOnly = false;
   let maxOutputChars = null;
+  let timeoutMs = null;
   let noTruncate = false;
   const extraRo = [];
   const extraRw = [];
   const cmd = [];
+
+  const parseTimeoutArg = (raw) => {
+    const s = String(raw).trim();
+    const n = s ? Number(s) : Number.NaN;
+    if (!Number.isInteger(n) || n < MIN_SANDBOX_TIMEOUT_MS || n > MAX_SANDBOX_TIMEOUT_MS) {
+      console.error(`sandbox-run: invalid --timeout value '${raw}' (must be integer ${MIN_SANDBOX_TIMEOUT_MS}..${MAX_SANDBOX_TIMEOUT_MS})`);
+      process.exit(2);
+    }
+    return n;
+  };
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -1988,11 +2226,12 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
     if (a === "--strict-kernel") { strictKernel = true; continue; }
     if (a === "--allow-unsandboxed") { allowUnsandboxed = true; continue; }
     if (a === "--no-truncate") { noTruncate = true; continue; }
-    const eq = /^--(root|ro|rw|max-output)=(.*)$/.exec(a);
+    const eq = /^--(root|ro|rw|max-output|timeout)=(.*)$/.exec(a);
     if (eq) {
       if (eq[1] === "root") root = path.resolve(eq[2]);
       else if (eq[1] === "ro") extraRo.push(eq[2]);
       else if (eq[1] === "rw") extraRw.push(eq[2]);
+      else if (eq[1] === "timeout") timeoutMs = parseTimeoutArg(eq[2]);
       else {
         const s = String(eq[2]).trim();
         const n = s ? Number(s) : Number.NaN;
@@ -2013,7 +2252,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
       }
       continue;
     }
-    if (a === "--root" || a === "--rw" || a === "--max-output") {
+    if (a === "--root" || a === "--rw" || a === "--max-output" || a === "--timeout") {
       if (i + 1 >= args.length) {
         console.error(`sandbox-run: missing value for ${a}`);
         process.exit(2);
@@ -2021,6 +2260,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
       const val = args[++i];
       if (a === "--root") root = path.resolve(val);
       else if (a === "--rw") extraRw.push(val);
+      else if (a === "--timeout") timeoutMs = parseTimeoutArg(val);
       else {
         const s = String(val).trim();
         const n = s ? Number(s) : Number.NaN;
@@ -2037,12 +2277,12 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
   }
 
   if (checkOnly) {
-    const caps = sandboxCapabilities({ strictKernel });
+    const caps = sandboxCapabilities({ strictKernel, noCache: true });
     console.log(JSON.stringify(caps, null, 2));
     process.exit(caps.supported ? 0 : 126);
   }
   if (cmd.length === 0) {
-    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
+    console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--timeout <ms>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
     process.exit(2);
   }
   const usePipe = !noTruncate && maxOutputChars !== null;
@@ -2058,6 +2298,7 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
     extraRw,
     allowUnsandboxed,
     strictKernel,
+    ...(timeoutMs !== null ? { timeout: timeoutMs } : {}),
     ...(usePipe ? { maxOutputChars, stdio: "pipe" } : { noTruncate, stdio: "inherit" }),
   });
   if (usePipe) {

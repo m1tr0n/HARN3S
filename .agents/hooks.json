@@ -39,6 +39,26 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .claude/hooks/agy-adapter.mjs guard-agent || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .claude/hooks/agy-adapter.mjs guard-mcp || { echo '{\"decision\":\"deny\",\"reason\":\"Refused: harness guard failed to start (fail-closed)\"}'; exit 2; }",
+            "timeout": 15
+          }
+        ]
       }
     ]
   },
@@ -69,8 +89,8 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node .claude/hooks/agy-adapter.mjs stop-checks",
-        "timeout": 45
+        "command": "node .claude/hooks/agy-adapter.mjs stop-checks --verify-timeout=165",
+        "timeout": 180
       }
     ]
   },

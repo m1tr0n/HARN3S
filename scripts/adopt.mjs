@@ -543,11 +543,11 @@ export async function adoptProject({
     ].join("\n");
   }
 
-  // 6. Link skills + Codex metadata + .githooks/pre-commit
+  // 6. Link skills + refresh skills-lock digests + Codex metadata + .githooks/pre-commit
   let linkOk = true;
   const linkScript = path.join(target, "scripts", "link-agent-skills.mjs");
   if (existsSync(linkScript)) {
-    const linkRes = spawnSync(process.execPath, [linkScript], { cwd: target, encoding: "utf8", timeout: 15_000 });
+    const linkRes = spawnSync(process.execPath, [linkScript, "--update-lock"], { cwd: target, encoding: "utf8", timeout: 15_000 });
     linkOk = linkRes.status === 0;
   }
 

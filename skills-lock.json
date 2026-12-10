@@ -11,5 +11,17 @@
     "rcc-compaction",
     "rlm-deep-read",
     "autopilot-build"
-  ]
+  ],
+  "digests": {
+    "port-harness": "d13bd7a6dd253063245893b9d8ffc8e28ceea1d08bd3e4a8208f52d530951f3d",
+    "protected-doc-change": "e86990319eae214582ae2b09580b0efff47e1798cb02992e0e826c9357eef79d",
+    "agentic-tdd": "3dd97c77af4765115b044cc7bf2a97749322d34e7f0ff041ed35b21f543664b9",
+    "maker-checker": "c1972ed5562bcbeb08736f50c244e40bda856373cef9e665b1c383be3ba2a6ed",
+    "domain-grill": "8f92ab3ad71a697663c9be773f121857be2d1958443f871f724a17e77fd1c73a",
+    "drift-report": "251977fac471dae2c67981f4df31d6d762c6e9154fd63369cea6265835c3b4ef",
+    "harness-optimizer": "ebbea2dd58985fcd16d3ca75979091b24c79b7861fc0e8bb05246b1ffaddf764",
+    "rcc-compaction": "ef164f7ce86a8b562e9afd7ff35e5dff1aefd60be205a32e12c58fc8aeb7861b",
+    "rlm-deep-read": "c1ca75aa125fe11355c6d54f6e47d477d21e9955281c076849607ebe6f45dba6",
+    "autopilot-build": "87af285add548a0d80fd4cc48687a7ee9cb1cf7ac926c9ee677c4b5210772bbe"
+  }
 }

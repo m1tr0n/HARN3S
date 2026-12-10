@@ -28,23 +28,35 @@ export function maxSubagents(env = process.env) {
 
 export const counterFile = (root, sessionId) => path.join(resolveStateDir(root), `subagents-${safeSessionKey(sessionId)}.json`);
 
+/** Number of sub-agents requested by one call (`Subagents` array on Antigravity, else 1). */
+export function requestedSubagents(payload = {}) {
+  const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
+  return Array.isArray(input?.Subagents) && input.Subagents.length > 0 ? input.Subagents.length : 1;
+}
+
 /** Pure verdict for a session that has already started `started` sub-agents. */
 export function decide(payload = {}, started = 0, max = maxSubagents()) {
-  const sessionId = payload?.session_id || "default";
-  const agent = String(payload?.tool_input?.subagent_type ?? payload?.tool_input?.description ?? "").slice(0, 60);
-  if (started < max) return { decision: "allow", sessionId, agent, started };
+  const sessionId = payload?.session_id || payload?.conversationId || "default";
+  const input = payload?.tool_input ?? payload?.toolCall?.args ?? {};
+  const batch = requestedSubagents(payload);
+  const firstSub = Array.isArray(input?.Subagents) ? input.Subagents[0] : null;
+  const agent = String(input?.subagent_type ?? input?.description ?? firstSub?.TypeName ?? firstSub?.Role ?? "").slice(0, 60);
+  if (started + batch <= max) return { decision: "allow", sessionId, agent, started };
+  const detail = batch > 1
+    ? `this session has started ${started} sub-agents and requested ${batch} more, exceeding the limit of ${max} (HARNESS_MAX_SUBAGENTS); finish the work in this context`
+    : `this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS); finish the work in this context`;
   return {
     decision: "deny",
     ruleId: REFUSAL_RULES.SUBAGENT_LIMIT,
     sessionId,
     agent,
     started,
-    reason: reasonFor(`this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS); finish the work in this context`),
+    reason: reasonFor(detail),
   };
 }
 
 /** Tools that start a sub-agent; anything else the matcher sends is let through uncounted. */
-export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task"]);
+export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task", "invoke_subagent", "spawn_agent", "subagent"]);
 
 /** Reads the count: 0 when the file is absent, otherwise a whole number ≥ 0 or a thrown error. */
 function readStarted(file) {
@@ -62,10 +74,11 @@ function countUnderLock(file, payload, max, lockTimeoutMs) {
   if (!token) return null;
   try {
     const { prev, started } = readStarted(file);
+    const batch = requestedSubagents(payload);
     const verdict = decide(payload, started, max);
     if (verdict.decision !== "allow") return verdict;
-    writeAtomicJson(file, { ...prev, started: started + 1 });
-    return readStarted(file).started === started + 1 ? verdict : null;
+    writeAtomicJson(file, { ...prev, started: started + batch });
+    return readStarted(file).started === started + batch ? verdict : null;
   } catch {
     return null;
   } finally {
@@ -76,18 +89,20 @@ function countUnderLock(file, payload, max, lockTimeoutMs) {
 export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const t0 = performance.now();
   const max = opts?.max ?? maxSubagents();
-  const tool = payload?.tool_name;
+  const tool = payload?.tool_name ?? payload?.toolCall?.name;
+  const shell = payload?.shell || "claude-code";
+  const sessionId = payload?.session_id || payload?.conversationId || "default";
   if (tool !== undefined && !SUBAGENT_TOOLS.includes(tool)) return { status: 0, output: {} };
   let verdict;
   try {
-    verdict = countUnderLock(counterFile(root, payload?.session_id || "default"), payload, max, opts?.lockTimeoutMs ?? 2000);
+    verdict = countUnderLock(counterFile(root, sessionId), payload, max, opts?.lockTimeoutMs ?? 2000);
   } catch {
     verdict = null;
   }
   // The count could not be read or kept: refuse rather than delegate without a limit.
-  if (!verdict) verdict = { decision: "deny", ruleId: REFUSAL_RULES.SUBAGENT_LIMIT, sessionId: payload?.session_id || "default", reason: reasonFor("the harness could not keep the sub-agent count for this session; finish the work in this context") };
+  if (!verdict) verdict = { decision: "deny", ruleId: REFUSAL_RULES.SUBAGENT_LIMIT, sessionId, reason: reasonFor("the harness could not keep the sub-agent count for this session; finish the work in this context") };
   if (opts?.audit !== false) {
-    safeAudit({ session: verdict.sessionId, shell: "claude-code", hook: "guard-agent", tool: payload?.tool_name || "Agent", decision: verdict.decision, ruleId: verdict.ruleId, reason: verdict.agent, durationMs: performance.now() - t0 }, root);
+    safeAudit({ session: verdict.sessionId, shell, hook: "guard-agent", tool: tool || "Agent", decision: verdict.decision, ruleId: verdict.ruleId, reason: verdict.agent, durationMs: performance.now() - t0 }, root);
   }
   return verdict.decision === "allow"
     ? { status: 0, output: {} }

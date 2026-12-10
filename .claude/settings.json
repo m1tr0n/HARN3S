@@ -91,6 +91,17 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/guard-mcp.mjs\" || exit 2",
+            "onFailure": "block",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "PostToolUse": [
