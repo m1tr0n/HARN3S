@@ -528,7 +528,98 @@ function homeHookFileHit(token) {
   const state = path.resolve(process.env.AGENT_HARNESS_HOME || path.join(home, ".agent-harness")).replace(/\\/g, "/").toLowerCase();
   if (abs === state || abs.startsWith(`${state}/`)) return "~/.agent-harness/";
   const f = HOME_HOOK_FILES.find((p) => abs === path.join(home, p).replace(/\\/g, "/").toLowerCase());
-  return f ? `~/${f}` : null;
+  return f ? `~/${f}` : claudeUserFolderHit(abs, home);
+}
+
+/**
+ * Claude Code's user folder: the home directory's `.claude`, and `CLAUDE_CONFIG_DIR` when set. What Claude Code loads
+ * from it in every project (its docs, read 2026-12-11) is not written from the shell: these files, these folders with
+ * everything in them, and the folder itself, which a copy or an unpacked archive can fill with any of them.
+ */
+const CLAUDE_USER_FILES = ["settings.json", "settings.local.json", ".claude.json", "CLAUDE.md"];
+const CLAUDE_USER_TREES = ["rules", "agents", "skills", "commands", "output-styles", "plugins", "workflows", "agent-memory"];
+
+/** The protected part of Claude Code's user folder that `abs` (absolute, `/`-separated, lower case) names, or null. */
+function claudeUserFolderHit(abs, home, env = process.env) {
+  const norm = (p) => path.resolve(expandHomePath(String(p).replace(/\\/g, "/"))).replace(/\\/g, "/").toLowerCase();
+  const dirs = [[norm(path.join(home, ".claude")), "~/.claude"]];
+  if (env.CLAUDE_CONFIG_DIR) dirs.push([norm(env.CLAUDE_CONFIG_DIR), "$CLAUDE_CONFIG_DIR"]);
+  for (const [dir, label] of dirs) {
+    if (abs === dir) return `${label}/`;
+    if (!abs.startsWith(`${dir}/`)) continue;
+    const rest = abs.slice(dir.length + 1), top = rest.split("/")[0];
+    const file = CLAUDE_USER_FILES.find((name) => name.toLowerCase() === rest);
+    if (file) return `${label}/${file}`;
+    if (CLAUDE_USER_TREES.includes(top)) return `${label}/${top}/`;
+  }
+  const cache = env.CLAUDE_CODE_PLUGIN_CACHE_DIR ? norm(env.CLAUDE_CODE_PLUGIN_CACHE_DIR) : null;
+  return cache && (abs === cache || abs.startsWith(`${cache}/`)) ? "$CLAUDE_CODE_PLUGIN_CACHE_DIR/" : null;
+}
+
+/** `token` read from the working directory `cwd` when it is a relative path; other tokens, or no `cwd`, unchanged. */
+function atCwd(token, cwd) {
+  const t = String(token ?? "");
+  if (!cwd || !t || t.startsWith("-") || /^(?:~|\$\{?HOME\}?)(?=[\\/]|$)/.test(t)) return t;
+  const slashed = t.replace(/\\/g, "/");
+  if (path.isAbsolute(t) || path.posix.isAbsolute(slashed) || /^[a-zA-Z]:\//.test(slashed)) return t;
+  return path.resolve(cwd, t);
+}
+
+/**
+ * A protected path that a download, clone, unpack or sync tool writes, judged by `hitAt(token, dir)`. When the tool
+ * writes into its working directory, that directory is judged by the home rules.
+ */
+function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
+  const valuesOf = (shorts, longs) => {
+    const out = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "--") break;
+      const long = longs.find((l) => a === l || a.startsWith(`${l}=`));
+      if (long) { out.push(a === long ? args[++i] : a.slice(long.length + 1)); continue; }
+      if (a.length < 2 || a[0] !== "-" || a[1] === "-") continue;
+      for (let j = 1; j < a.length; j++) {
+        if (shorts.includes(a[j])) { out.push(j + 1 < a.length ? a.slice(j + 1) : args[++i]); break; }
+        if (!/[a-zA-Z0-9]/.test(a[j])) break;
+      }
+    }
+    return out.filter((v) => typeof v === "string" && v !== "");
+  };
+  const firstHit = (vals, at = cwd) => {
+    for (const v of new Set(vals)) { const hit = hitAt(v, at); if (hit) return hit; }
+    return null;
+  };
+  const dirHit = (dir) => (dir ? homeHookFileHit(dir) : null);
+  if (bin === "curl") {
+    const remoteName = args.some((a) => a === "--remote-name" || a === "--remote-name-all" || /^-[a-zA-Z]*O/.test(a));
+    return firstHit(valuesOf(["o"], ["--output", "--output-dir"])) || (remoteName ? dirHit(cwd) : null);
+  }
+  if (bin === "wget") return firstHit(valuesOf(["O", "P"], ["--output-document", "--directory-prefix"])) || dirHit(cwd);
+  if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
+    const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
+    return extracting ? firstHit(valuesOf(["C"], ["--directory"])) || dirHit(cwd) : null;
+  }
+  if (bin === "unzip") return firstHit(valuesOf(["d"], [])) || dirHit(cwd);
+  if (bin === "rsync" || bin === "scp") {
+    const pos = args.filter((a) => !a.startsWith("-"));
+    const dst = pos.length >= 2 ? pos[pos.length - 1] : null;
+    if (!dst || (/^[^/\\]*:/.test(dst) && !/^[a-zA-Z]:[\\/]/.test(dst))) return null; // host:path writes elsewhere
+    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1));
+  }
+  if (bin === "git") {
+    let at = cwd, i = 0;
+    const home = os.homedir().replace(/\\/g, "/");
+    for (; i < args.length && args[i].startsWith("-"); i++) {
+      const a = args[i];
+      if (a === "-C" && args[i + 1] !== undefined) {
+        const dir = expandHomePath(args[++i].replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
+        at = at ? path.resolve(at, dir) : path.resolve(dir);
+      } else if (!a.includes("=") && GIT_FLAGS.global.has(a)) i++;
+    }
+    if (args[i] !== "clone") return null;
+    return firstHit(args.slice(i + 1).filter((a) => !a.startsWith("-")), at) || dirHit(at);
+  }
+  return null;
 }
 
 function parseCopyTargets(args) {
@@ -588,11 +679,13 @@ function parsePowerShellPathArgs(args) {
   return { sources, destinations, newNames, names, positional };
 }
 
-function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
-  const hitOf = (tok) => {
-    const norm = deobfuscatePsToken(tok);
+function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = null) {
+  // A relative path is judged where it lands: from the working directory, not the repository root.
+  const hitAt = (tok, at) => {
+    const norm = atCwd(deobfuscatePsToken(tok), at);
     return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root) || homeHookFileHit(norm);
   };
+  const hitOf = (tok) => hitAt(tok, cwd);
   const firstPosHit = (arr, skip = null) => {
     for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
     return null;
@@ -610,6 +703,8 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root) {
       return hitOf(d === "." ? sb : `${d}/${sb}`);
     }).find(Boolean) ?? null;
   };
+  const toolHit = toolWriteHit(bin, args, hitAt, joinedHit, cwd);
+  if (toolHit) return toolHit;
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
     // `mv` removes the source name; `ln` gives a protected file a second, unprotected name (audit F28).
@@ -1104,11 +1199,13 @@ const tooComplexReason = (kind) => {
 /**
  * Unified command security analyzer. Returns `{ ruleId, reason }` or null.
  * @param {string} command
- * @param {{ protectedPaths?: string[], root?: string | null }} [options]
+ * @param {{ protectedPaths?: string[], root?: string | null, cwd?: string }} [options] `cwd`: the host's working directory
  */
 export function classifyCommandRefusal(command, options = {}) {
   const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
   const envMap = new Map(), envUnresolved = new Map();
+  // Where relative write targets land: the host's working directory, then each `cd` in the command (null: unknown).
+  let cwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : null);
   return visitCommand(command, {
     envMap, envUnresolved,
     onLimit: (kind) => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason(kind) }),
@@ -1123,23 +1220,24 @@ export function classifyCommandRefusal(command, options = {}) {
       }
       return null;
     },
-    onPart: ({ part, tokens, unwrapped }) => {
+    onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
       if (tokens.length === 0) return null;
       const envRefusal = checkDangerousEnv(tokens, unwrapped);
       if (envRefusal) return { result: envRefusal };
       const { bin, args } = unwrapped;
+      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") cwd = nextCwd(cwd, bin, args, unwrapped.argOffset, unresolvedList);
       const psEncRefusal = checkPsEncodedCommandRefusal(bin, args);
       if (psEncRefusal) return { result: psEncRefusal };
       const winTokens = part.includes("\\") ? rawWinTokens(part) : null;
       const winUnwrapped = winTokens ? unwrapCommandTokens(winTokens) : null;
-      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root) ||
-        (winTokens ? checkProtectedMutation(winTokens, winUnwrapped, protectedList, root) : null);
+      const protHit = checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd) ||
+        (winTokens ? checkProtectedMutation(winTokens, winUnwrapped, protectedList, root, cwd) : null);
       if (protHit) {
         return {
           result: {
             ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION,
-            reason: protHit.startsWith("~/")
-              ? `${protHit} decides what runs in later sessions or shells (agent settings, shell start-up, SSH or git config); only the owner changes it, by hand`
+            reason: protHit.startsWith("~/") || protHit.startsWith("$")
+              ? `${protHit} decides what runs in later sessions or shells (Claude Code settings, memory, agents, skills, commands or plugins; shell start-up; SSH or git config); only the owner changes it, by hand`
               : `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
           },
         };

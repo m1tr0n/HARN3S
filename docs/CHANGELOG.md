@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Claude Code's user folder (2026-12-11)
+### Changed
+- The shell may no longer write what Claude Code loads in every project from the user's Claude folder (`~/.claude`, and `CLAUDE_CONFIG_DIR` when set): the settings and account files, the user memory file, the `rules`, `agents`, `skills`, `commands`, `output-styles`, `plugins`, `workflows` and `agent-memory` folders, and the folder itself. `CLAUDE_CODE_PLUGIN_CACHE_DIR` counts as a plugins folder. Reads and the folder's other files stay allowed (DECISIONS "Shell writes to Claude Code's user folder are refused", owner approval 2026-12-11).
+### Fixed
+- A relative write target is judged from the working directory: the host's, which guard-bash now passes, and after `cd`, `pushd` or `popd` in the command. `cd ~/.claude && printf x > settings.json` and `cd harness && printf x > global/core.mjs` were allowed; a file of a protected name outside the repository is no longer refused.
+- Download, clone, unpack and sync tools count as writes: `curl -o`, `--output` and `--output-dir`, `wget -O` and `-P`, `git clone` (with `git -C`), `tar -C` when extracting, `unzip -d`, and the destination of `rsync` and `scp`. A tool that writes into the working directory has that directory checked. `curl -o ~/.bashrc …` and `git clone … ~/.claude/skills/x` were allowed.
+
 ## [Unreleased] - harness optimizer round (2026-12-11)
 ### Changed
 - `guard-agent` gives the `reviewer` agent its own budget of 2 per session and `web-fetch` its own budget of 8; other types share `HARNESS_MAX_SUBAGENTS` as before, and `0` still turns every sub-agent off. The counter file keeps `started` and adds `byType`; a file it cannot read is still a refusal. Before, `web-fetch` calls used up the shared limit and the reviewer was refused on the riskiest changes.

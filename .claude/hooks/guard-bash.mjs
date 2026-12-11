@@ -112,8 +112,10 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   // Audit F33: PowerShell drops a backtick before an ordinary character (``g`it`` runs `git`), so judge that form too.
   const isPowerShell = /^PowerShell$/i.test(tool);
   const psPlain = isPowerShell ? deobfuscatePsToken(command) : command;
-  const refusal = classifyCommandRefusal(command, { protectedPaths, root }) ||
-    (psPlain !== command ? classifyCommandRefusal(psPlain, { protectedPaths, root }) : null);
+  // The host's working directory decides where relative write targets and script paths resolve (audit F20).
+  const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
+  const refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd }) ||
+    (psPlain !== command ? classifyCommandRefusal(psPlain, { protectedPaths, root, cwd }) : null);
   if (refusal) {
     return {
       decision: "deny",
@@ -128,8 +130,6 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
     };
   }
 
-  // The host's working directory decides where relative script paths resolve (audit F20).
-  const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
   // Fix 19: a PowerShell cmdlet or call operator that runs a command the checks cannot see needs the sandbox too.
   const psOpaque = isPowerShell ? powerShellOpaqueExec(command) : null;
   const req = sandboxRequirementFor(command, { root, protectedPaths, cwd }) ||

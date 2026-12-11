@@ -1530,3 +1530,77 @@ describe("Second review of the optimizer round 2026-12-11", () => {
     assert.equal(pathWithin("/repo/.agents/skills\\x", "/repo/.agents/skills", "linux"), false, "a backslash is part of a name outside Windows");
   });
 });
+
+describe("Claude Code's user folder is not written from the shell 2026-12-11", () => {
+  const R = REFUSAL_RULES.PROTECTED_SHELL_MUTATION;
+  const bash = (command, cwd) => decideBash({ tool_name: "Bash", tool_input: { command }, ...(cwd ? { cwd } : {}) }, ROOT);
+  const fwd = (p) => p.replace(/\\/g, "/");
+
+  it("refuses every location Claude Code loads in every project; reads and look-alike names stay allowed", () => {
+    for (const cmd of [
+      "printf x >> ~/.claude/CLAUDE.md", "cp evil.md ~/.claude/agents/x.md", "cp evil.md ~/.claude/agents/", "cp -t ~/.claude/agents evil.md",
+      "tee ~/.claude/skills/x/SKILL.md < /dev/null", "sed -i s/a/b/ $HOME/.claude/commands/x.md", "mv x.md ~/.claude/commands/x.md",
+      "ln -s /tmp/evil ~/.claude/rules/x.md", "rm -rf ~/.claude/agents", "dd if=x of=${HOME}/.claude/output-styles/s.md",
+      "printf x > ~/.claude/plugins/cache/m/p/hooks/hooks.json", "printf x > ~/.claude/workflows/w.md", "printf x > ~/.claude/agent-memory/a/MEMORY.md",
+      "cp -r payload/. ~/.claude/", `printf x > ${fwd(os.homedir())}/.claude/CLAUDE.md`,
+    ]) assert.equal(bash(cmd).ruleId, R, cmd);
+    for (const cmd of ["cat ~/.claude/CLAUDE.md", "ls ~/.claude/agents", "printf x > ~/.claude/agents-backup/x.md", "printf x > ~/.claude/CLAUDE.md.bak",
+      "printf x > ~/.claude/projects/p/notes.md", "tar -cf x.tar ~/.claude/agents", "rsync -a ~/.claude/agents/ backup/"]) {
+      assert.notEqual(bash(cmd).decision, "deny", cmd);
+    }
+    const refused = bash("printf x >> ~/.claude/CLAUDE.md");
+    assert.match(refused.rawReason, /^~\/\.claude\/CLAUDE\.md decides what runs in later sessions .*Claude Code settings, memory, agents, skills/);
+    assert.match(refused.rawReason, /only the owner changes it, by hand$/);
+  });
+
+  it("CLAUDE_CONFIG_DIR and the plugin cache folder are judged as Claude's user folder", () => {
+    const dir = path.join(os.tmpdir(), "harness-claude-config"), cache = path.join(os.tmpdir(), "harness-plugin-cache");
+    const saved = [process.env.CLAUDE_CONFIG_DIR, process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR];
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = cache;
+    try {
+      for (const rel of ["settings.json", "settings.local.json", ".claude.json", "CLAUDE.md", "agents/x.md", "skills/s/SKILL.md", "commands/c.md", "rules/r.md", "plugins/p/hooks/hooks.json"]) {
+        assert.equal(bash(`printf x > ${fwd(dir)}/${rel}`).ruleId, R, rel);
+      }
+      assert.equal(bash(`cp -r payload/. ${fwd(dir)}`).ruleId, R, "the folder itself");
+      assert.equal(bash(`printf x > ${fwd(cache)}/m/p/hooks/hooks.json`).ruleId, R, "plugin cache");
+      const refused = bash(`printf x > ${fwd(cache)}/m/p/hooks/hooks.json`);
+      assert.match(refused.rawReason, /^\$CLAUDE_CODE_PLUGIN_CACHE_DIR\/ decides what runs in later sessions/);
+      assert.ok(refused.reason.length <= 400, `${refused.reason.length} chars: ${refused.reason}`);
+      assert.match(bash(`printf x > ${fwd(dir)}/agents/x.md`).rawReason, /^\$CLAUDE_CONFIG_DIR\/agents\/ decides/);
+      assert.notEqual(bash(`printf x > ${fwd(dir)}/projects/p/notes.md`).decision, "deny");
+      assert.equal(bash("printf x > ~/.claude/agents/x.md").ruleId, R, "the home folder stays protected");
+    } finally {
+      if (saved[0] === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = saved[0];
+      if (saved[1] === undefined) delete process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR; else process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = saved[1];
+    }
+  });
+
+  it("judges a relative path from the working directory: a cd in the command, or the host's", () => {
+    for (const cmd of ["cd ~/.claude && printf x > settings.json", "cd ~/.claude/agents && cp /tmp/x.md .", "pushd ~/.claude >/dev/null && printf x >> CLAUDE.md",
+      "cd ~ && printf x >> .bashrc", "cd harness && printf x > global/core.mjs", "cd docs && printf x >> MODEL-RULES.md"]) {
+      assert.equal(bash(cmd).ruleId, R, cmd);
+    }
+    assert.equal(bash("printf x > CLAUDE.md", path.join(os.homedir(), ".claude")).ruleId, R, "the host's working directory");
+    assert.equal(bash("printf x > global/core.mjs", path.join(ROOT, "harness")).ruleId, R, "the repository list from a subfolder");
+    assert.notEqual(bash("printf x > docs/x.md", path.join(ROOT, "harness")).decision, "deny", "harness/docs/x.md is not protected");
+    assert.notEqual(bash("cd /tmp && printf x > CLAUDE.md").decision, "deny", "a file of the same name elsewhere");
+    assert.notEqual(bash("cd ~ && printf x > notes.txt").decision, "deny");
+  });
+
+  it("download, clone, unpack and sync tools write where their options or working directory say", () => {
+    for (const cmd of [
+      "curl -o ~/.claude/agents/x.md https://e.x/a", "curl -sSLo ~/.bashrc https://e.x/a", "curl --output=~/.claude/CLAUDE.md https://e.x/a",
+      "curl --output-dir ~/.claude/skills -O https://e.x/a", "cd ~/.claude/agents && curl -O https://e.x/s.md",
+      "wget -O ~/.claude/CLAUDE.md https://e.x/a", "wget -P ~/.claude/commands https://e.x/a", "wget --directory-prefix=~/.claude/rules https://e.x/a",
+      "cd ~/.claude/skills && wget https://e.x/a", "git clone https://e.x/s ~/.claude/skills/s", "git clone --depth 1 https://e.x/s ~/.claude/skills/s",
+      "git -C ~/.claude/skills clone https://e.x/s", "cd ~/.claude/skills && git clone https://e.x/s", "tar -xzf s.tgz -C ~/.claude/skills",
+      "tar xzf s.tgz --directory=~/.claude", "cd ~/.claude && tar -xf p.tar", "unzip s.zip -d ~/.claude/skills", "cd ~/.claude/agents && unzip a.zip",
+      "rsync -a s/ ~/.claude/skills/s/", "scp host:a.md ~/.claude/agents/", "rsync -a .bashrc ~/", "wget -O ~/.bashrc https://e.x/a",
+    ]) assert.equal(bash(cmd).ruleId, R, cmd);
+    for (const cmd of ["curl -o out.json https://e.x/a", "curl -sSL https://e.x/a", "wget -O - https://e.x/a", "git clone https://e.x/s vendor/s",
+      "git clone https://e.x/s", "git -C vendor clone https://e.x/s", "tar -xf x.tar -C build", "tar -xf x.tar", "unzip x.zip -d build", "rsync -a src/ build/"]) {
+      assert.notEqual(bash(cmd).decision, "deny", cmd);
+    }
+  });
+});

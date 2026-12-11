@@ -8,13 +8,14 @@ Updated: 2026-12-11
 - External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
 - Second wave (step A, DECISIONS "Second wave from the external audit"): Codex patches rebuilt and syntax-checked, StartLine window, private `/proc`, Floor Guard approval by dated entry, zcode parity, global Grep guard, start note 5,000, v5.5 + version rule, pinned adopt actions, `compat` CI job, verify process-group kill, lazy agy-adapter (ad2242c).
 - Step B (DECISIONS "Fallback write guard for a self-locked guard-docs"): the Write/Edit hook runs `guard-docs-entry.mjs`; a last-known-good `lkg-write-guard.mjs` outside the repository repairs only a named, parseable hook module when guard-docs cannot answer.
-- Optimizer round 2026-12-11 (DECISIONS of that date): own budgets for `reviewer` (2) and `web-fetch` (8), churn only in the diff since the last commit, a precise sandbox note, rules-check edit phase, tests and bench off the live audit, latency per hook, held-out scan of `evals/hidden`, SIM records (4f7e547); two reviews' findings fixed after it (da7f4ad, 46ec137; DECISIONS "Review findings…" and "Second review…"); a third review was refused by the reviewer budget (BACKLOG). CI 48761917889 green on 3 OSes, `main` fast-forwarded to 5978327.
+- Optimizer round 2026-12-11 (DECISIONS of that date and its two review entries): own budgets for `reviewer` (2) and `web-fetch` (8), churn since the last commit, precise sandbox note, rules-check edit phase, tests off the live audit, latency per hook, held-out scan of `evals/hidden` (4f7e547, da7f4ad, 46ec137); no third review (budget, BACKLOG). CI 48761917889 green, `main` at 5978327.
+- Claude Code's user folder (DECISIONS of that title, owner approval 2026-12-11): the shell may not write what Claude Code loads in every project (settings, memory, rules, agents, skills, commands, output styles, plugins); relative paths follow `cd` and the host's directory; download, clone and unpack tools count as writes. No reviewer run (budget).
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays: the harness refuses remote deletes; it holds only f5eb2f8, already reverted.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
-- Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals; refusing shell writes to `~/.claude` agents, skills, commands and memory (BACKLOG).
+- Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals; refusing `claude mcp add --scope user` and `claude plugin install` (BACKLOG).
 - Optional owner step: delete `~/.agent-harness/audit/` for clean metrics; logs from before 2026-12-11 hold test events.
 
 ## ⏸ Blocker
