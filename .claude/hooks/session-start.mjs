@@ -13,6 +13,11 @@ let recoverOrphanedVaults = null;
 try {
   ({ recoverOrphanedVaults } = await import("../../scripts/sandbox-run.mjs"));
 } catch {}
+// Learned facts (DECISIONS "Learned facts from repeated refusals"): a project without the module starts without them.
+let learnedFactsNote = null;
+try {
+  ({ learnedFactsNote } = await import("../../harness/global/learned.mjs"));
+} catch {}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -180,12 +185,13 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     ? `PRE-COMMIT HOOK NOT ACTIVE: ${opts.hooksPathWarning}. Commits skip the rule and Floor Guard checks until the owner runs \`git config core.hooksPath .githooks\`.`
     : "";
   const warning = [guardWarning, disableWarning, hooksWarning].filter(Boolean).join("\n");
+  const learned = opts?.learned === false || typeof learnedFactsNote !== "function" ? null : learnedFactsNote(root, sessionId);
   return {
     status: 0,
     output: {
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.${warning ? `\n${warning}` : ""}`,
+        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.${warning ? `\n${warning}` : ""}${learned ? `\n${learned}` : ""}`,
       },
       ...(warning ? { systemMessage: warning } : {}),
     },

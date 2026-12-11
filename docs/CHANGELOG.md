@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - learned facts (2026-12-11)
+### Added
+- `harness/global/learned.mjs` (protected): at session start, a refusal rule the hooks used in at least 3 of the last 10 sessions becomes a one-line fact in the start note; a fact retires when none of the last 5 sessions hit it. The evidence is the hooks' own audit log outside the repository; the words are fixed hints per rule, so no command text or model output reaches the note. At most 4 facts and 700 characters; the current session does not count. A project without the module starts without facts.
+
 ## [Unreleased] - growth budget (2026-12-11)
 ### Added
 - Project rule check 22: a harness source file under `harness/`, `scripts/` or `.claude/hooks/` has at most 1,500 lines; `core.mjs` (2,235), `sandbox-run.mjs` (2,070) and `harness-sync.mjs` (1,767) are frozen at their size, and raising a number is a protected edit with a DECISIONS entry.

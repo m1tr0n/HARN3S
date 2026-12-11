@@ -17,7 +17,7 @@ Updated: 2026-12-11
 - Branch `claude/smoke-check-hosts-179650177012007` stays: the harness refuses remote deletes; it holds only f5eb2f8, already reverted.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
 - Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals.
-- Owner chose (2026-12-11): auto memory off (done); external ideas in order: known gaps as tests (done, `tests/known-gaps.test.mjs`), growth budget (done: `core.mjs` frozen at 2,235 lines), learned facts.
+- Owner's choices of 2026-12-11 done: auto memory off, known gaps as tests, growth budget (`core.mjs` frozen at 2,235 lines), learned facts (start note). Not yet on `main`.
 - Optional owner step: delete `~/.agent-harness/audit/` for clean metrics; logs from before 2026-12-11 hold test events.
 
 ## ⏸ Blocker

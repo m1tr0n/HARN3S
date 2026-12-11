@@ -19,6 +19,7 @@
 /harness/global/critic-gate.mjs @m1tr0n
 /harness/global/agy-global.mjs @m1tr0n
 /harness/global/claude-global.mjs @m1tr0n
+/harness/global/learned.mjs @m1tr0n
 /.claude/settings.json @m1tr0n
 /.claude/hooks/guard-bash.mjs @m1tr0n
 /.claude/hooks/guard-docs.mjs @m1tr0n
