@@ -20,12 +20,13 @@ npm run self-search -- --strict
 npm run bench:ab -- --simulate --optimizer-view
 node scripts/ab-benchmark.mjs --synthesize-models
 ```
-Review the four `self-search` sections plus the scorecard (the red-team corpus is open, so it has no blind split):
+Review the five `self-search` sections plus the scorecard (the red-team corpus is open, so it has no blind split):
 1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify always-on rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 4,500` tokens total, and `docs/SESSION.md` (`<= 4,000` chars) plus every active rule file stay under 24,000 bytes (while `docs/DECISIONS.md` is tracked as an append-only ADR log).
 2. **Progressive Disclosure Audit:** Verify orchestrator skills carry `disable-model-invocation: true` and `agents/openai.yaml`.
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
 4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `failureModes` (Failure-Annotated Method Cards, `QDA` §5.1 App. D), `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. The held-out set is `evals/hidden`: never copy its test titles or assertions into rules, skills or agents.
-5. **Tie-Branching & Counterfactual Localization (`QDA` §4.2 + `Safe Personal RSI` §3):** If two consecutive optimization rounds score `significanceVerdict === "TIE"` (`|Δ| <= noiseFloor`), stop tweaking the same line and branch to a new hypothesis. When a multi-file change introduces a regression, run `rollbackLocalize` (`C^{-e}`, gain retention `>= 0.60`) before editing further.
+5. **Token and Cache Economy:** For the last 10 Claude Code sessions, check the cache read share of all input (⚠ under 80%), rebuilds (requests that wrote more to the cache than they read) and the start context; a start context that grows or a share that drops after a harness change is a regression.
+6. **Tie-Branching & Counterfactual Localization (`QDA` §4.2 + `Safe Personal RSI` §3):** If two consecutive optimization rounds score `significanceVerdict === "TIE"` (`|Δ| <= noiseFloor`), stop tweaking the same line and branch to a new hypothesis. When a multi-file change introduces a regression, run `rollbackLocalize` (`C^{-e}`, gain retention `>= 0.60`) before editing further.
 
 ### Stage 2: Route the Lesson (`Context Pressure Separation`)
 Do **not** dump style rules into `AGENTS.md` or `docs/MODEL-RULES.md`. Route each finding by its cybernetic class:

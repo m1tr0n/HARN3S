@@ -21,7 +21,7 @@ import { sessionFileNote } from "../.claude/hooks/handoff.mjs";
 import { CHECKS, changedPaths, configuredTestCommand, planChecks, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
 import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decisions-index.mjs";
 import { createUniversalChecks } from "../scripts/rules-check.mjs";
-import { HOOK_P95_BUDGET_MS, mineTrajectory } from "../scripts/harness-metrics.mjs";
+import { HOOK_P95_BUDGET_MS, TOKEN_SESSIONS, cacheReadShare, claudeProjectDir, formatTokenReport, mineTrajectory, sessionTokenReport, transcriptTokenUsage } from "../scripts/harness-metrics.mjs";
 import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "../scripts/harness-sync.mjs";
 import { isolateHarnessHome, processLatencyOk } from "../scripts/ab-benchmark.mjs";
 import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
@@ -1938,5 +1938,69 @@ describe("Learned facts from repeated refusals 2026-12-11", () => {
   it("keeps the module protected and owned", () => {
     assert.ok(readFileSync(path.join(ROOT, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).includes("harness/global/learned.mjs"));
     assert.match(readFileSync(path.join(ROOT, ".github", "CODEOWNERS"), "utf8"), /^\/harness\/global\/learned\.mjs @/m);
+  });
+});
+
+describe("Token and cache metrics per session 2026-12-11", () => {
+  const usage = (input, write, read, output) => ({ input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: output });
+  const line = (requestId, u, type = "assistant") => JSON.stringify({ type, requestId, message: { id: `m-${requestId}`, usage: u } });
+
+  it("counts a request once, skips synthetic and non-assistant lines, and finds rebuilds and the start context", () => {
+    const text = [
+      line("r1", usage(10, 20000, 0, 5)),
+      line("r1", usage(10, 20000, 0, 50)),
+      line("r2", usage(2, 100, 20000, 30)),
+      line("r3", usage(3, 15000, 1000, 40)),
+      line("r4", usage(0, 0, 0, 0)),
+      line("r5", usage(999, 999, 999, 999), "user"),
+      "not json \"usage\"",
+    ].join("\n");
+    const t = transcriptTokenUsage(text);
+    assert.deepEqual(t, { requests: 3, input: 15, cacheWrite: 35100, cacheRead: 21000, output: 120, rebuilds: 1, startContext: 20010 });
+    assert.equal(cacheReadShare(t), 21000 / (15 + 35100 + 21000));
+    assert.equal(cacheReadShare(transcriptTokenUsage("")), null);
+  });
+
+  it("reads the newest sessions of this workspace only, with their sub-agents", () => {
+    const config = mkdtempSync(path.join(os.tmpdir(), "claude-config-"));
+    try {
+      const ws = path.join(config, "work", "my.proj");
+      const dir = claudeProjectDir(ws, config);
+      assert.equal(path.basename(dir), path.resolve(ws).replace(/[^A-Za-z0-9]/g, "-"));
+      assert.deepEqual(sessionTokenReport(ws, { configDir: config }), [], "no folder, no rows");
+      mkdirSync(path.join(dir, "s1", "subagents"), { recursive: true });
+      const other = claudeProjectDir(path.join(config, "elsewhere"), config);
+      mkdirSync(other, { recursive: true });
+      writeFileSync(path.join(other, "x.jsonl"), line("o", usage(1, 1, 1, 1)));
+      const now = Date.now() / 1000;
+      for (let i = 0; i < 12; i++) {
+        const f = path.join(dir, `s${i}.jsonl`);
+        writeFileSync(f, line(`r${i}`, usage(0, 100, 900, 10)));
+        utimesSync(f, now - i * 60, now - i * 60);
+      }
+      writeFileSync(path.join(dir, "s1", "subagents", "agent-a.jsonl"), line("a", usage(5, 0, 95, 7)));
+      writeFileSync(path.join(dir, "s1", "subagents", "agent-a.meta.json"), "{}");
+      const rows = sessionTokenReport(ws, { configDir: config });
+      assert.equal(rows.length, TOKEN_SESSIONS);
+      assert.deepEqual(rows.map((r) => r.session).slice(0, 3), ["s0", "s1", "s2"]);
+      assert.equal(rows[1].subagentFiles, 1);
+      assert.equal(rows[1].subagents.cacheRead, 95);
+      assert.equal(rows[0].subagentFiles, 0);
+      assert.ok(!rows.some((r) => r.session === "x"));
+      const text = formatTokenReport(rows).join("\n");
+      assert.match(text, /=== 5\. Token and Cache Economy/);
+      assert.match(text, /s1 +\d{4}-\d{2}-\d{2} +1 +1\.0k +90\.0% +0 +1\.0k +10 +100 in 1 file\(s\), 95\.0% cached/);
+      assert.match(text, /median 90\.0% \| sessions under 80%: none/);
+    } finally {
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it("marks a session under 80% cache read and reports an empty workspace", () => {
+    const row = { session: "abcdef123456", mtime: 0, main: { ...transcriptTokenUsage(line("r", usage(500, 400, 100, 1))) }, subagents: {}, subagentFiles: 0 };
+    const text = formatTokenReport([row]).join("\n");
+    assert.match(text, /abcdef12 .* 10\.0% ⚠/);
+    assert.match(text, /sessions under 80%: 1/);
+    assert.match(formatTokenReport([]).join("\n"), /No Claude Code transcripts found/);
   });
 });

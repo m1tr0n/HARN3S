@@ -71,3 +71,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-11 — Known security gaps are tests · active · `package.json`
 - 2026-12-11 — A growth budget for the harness · active · `.cjs`, `.claude/hooks`, `.claude/hooks/stop-checks.mjs`, `.js`, `.mjs`, `.ts`, `docs/CODING-STANDARDS.md`, `harness/global/core.mjs`, `scripts/harness-sync.mjs`, `scripts/project-rules.mjs`, `scripts/sandbox-run.mjs`, `scripts/verify.mjs`
 - 2026-12-11 — Learned facts from repeated refusals · active · `.claude/hooks/session-start.mjs`, `.github/CODEOWNERS`, `docs/PROTECTED.txt`, `harness/global/learned.mjs`
+- 2026-12-11 — Token and cache metrics per session · active · `scripts/harness-metrics.mjs`

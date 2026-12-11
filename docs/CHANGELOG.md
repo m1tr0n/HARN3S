@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - token and cache metrics (2026-12-11)
+### Added
+- `npm run self-search` section 5: for the last 10 Claude Code sessions of the workspace, API requests, all input tokens, the share read from the prompt cache, cache rebuilds, the start context, output tokens and sub-agent totals, read from Claude Code's own transcripts. Requests count once by request id. A session under 80 % cache read is marked; the section never fails `--strict`.
+
 ## [Unreleased] - learned facts (2026-12-11)
 ### Added
 - `harness/global/learned.mjs` (protected): at session start, a refusal rule the hooks used in at least 3 of the last 10 sessions becomes a one-line fact in the start note; a fact retires when none of the last 5 sessions hit it. The evidence is the hooks' own audit log outside the repository; the words are fixed hints per rule, so no command text or model output reaches the note. At most 4 facts and 700 characters; the current session does not count. A project without the module starts without facts.

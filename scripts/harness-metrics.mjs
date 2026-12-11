@@ -809,9 +809,139 @@ function auditSimMemory(root = ROOT) {
   return 0;
 }
 
+// Token and cache economy (DECISIONS "Token and cache metrics per session").
+export const TOKEN_SESSIONS = 10;
+export const LOW_CACHE_SHARE = 0.8;
+
+/** Claude Code's transcript folder for a workspace: the absolute path with every other character as "-". */
+export function claudeProjectDir(root = ROOT, configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) {
+  return path.join(configDir, "projects", path.resolve(root).replace(/[^A-Za-z0-9]/g, "-"));
+}
+
+const tokenCount = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+
+/**
+ * Token totals of one transcript's text. Claude Code repeats a request's usage on each content-block line,
+ * so a request counts once, by request id (the line with the most output wins).
+ */
+export function transcriptTokenUsage(text) {
+  const byRequest = new Map();
+  for (const line of String(text).split(/\r?\n/)) {
+    if (!line.includes('"usage"')) continue;
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const u = e?.message?.usage;
+    if (e?.type !== "assistant" || !u || typeof u !== "object") continue;
+    const key = e.requestId || e.message.id || `line-${byRequest.size}`;
+    const prev = byRequest.get(key);
+    if (!prev || tokenCount(u.output_tokens) >= tokenCount(prev.output_tokens)) byRequest.set(key, u);
+  }
+  const t = { requests: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, rebuilds: 0, startContext: 0 };
+  for (const u of byRequest.values()) {
+    const input = tokenCount(u.input_tokens);
+    const write = tokenCount(u.cache_creation_input_tokens);
+    const read = tokenCount(u.cache_read_input_tokens);
+    if (input + write + read === 0) continue; // a synthetic message, not an API request
+    if (t.requests === 0) t.startContext = input + write + read;
+    else if (write > read) t.rebuilds++;
+    t.requests++;
+    t.input += input;
+    t.cacheWrite += write;
+    t.cacheRead += read;
+    t.output += tokenCount(u.output_tokens);
+  }
+  return t;
+}
+
+/** Cache reads over all input tokens (uncached + cache writes + cache reads), or null without input. */
+export function cacheReadShare(t) {
+  const all = t.input + t.cacheWrite + t.cacheRead;
+  return all > 0 ? t.cacheRead / all : null;
+}
+
+function addTokens(a, b) {
+  for (const k of ["requests", "input", "cacheWrite", "cacheRead", "output", "rebuilds"]) a[k] += b[k];
+  return a;
+}
+
+/** The newest `limit` sessions of the workspace, newest first: `{ session, mtime, main, subagents, subagentFiles }`. */
+export function sessionTokenReport(root = ROOT, { limit = TOKEN_SESSIONS, configDir } = {}) {
+  const dir = claudeProjectDir(root, configDir);
+  let files = [];
+  try {
+    files = readdirSync(dir)
+      .filter((f) => f.endsWith(".jsonl"))
+      .map((f) => ({ f, mtime: statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, limit);
+  } catch {
+    return []; // no transcripts for this workspace, or a sandbox that may not read them
+  }
+  const rows = [];
+  for (const { f, mtime } of files) {
+    const session = f.slice(0, -".jsonl".length);
+    let main;
+    try {
+      main = transcriptTokenUsage(readFileSync(path.join(dir, f), "utf8"));
+    } catch {
+      continue;
+    }
+    const subagents = { requests: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, rebuilds: 0 };
+    let subagentFiles = 0;
+    const subDir = path.join(dir, session, "subagents");
+    try {
+      for (const s of readdirSync(subDir)) {
+        if (!s.endsWith(".jsonl")) continue;
+        try {
+          addTokens(subagents, transcriptTokenUsage(readFileSync(path.join(subDir, s), "utf8")));
+          subagentFiles++;
+        } catch {}
+      }
+    } catch {}
+    rows.push({ session, mtime, main, subagents, subagentFiles });
+  }
+  return rows;
+}
+
+const humanTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+const percent = (s) => (s === null ? "—" : `${(s * 100).toFixed(1)}%`);
+
+/** The printed lines of section 5 for `rows` from sessionTokenReport. */
+export function formatTokenReport(rows) {
+  const out = [`\n=== 5. Token and Cache Economy (last ${TOKEN_SESSIONS} Claude Code sessions of this workspace) ===`];
+  if (rows.length === 0) {
+    out.push("  No Claude Code transcripts found for this workspace.");
+    return out;
+  }
+  out.push("  session   date        requests  all input  cache read  rebuilds  start ctx  output   sub-agents");
+  const shares = [];
+  for (const r of rows) {
+    const m = r.main;
+    const share = cacheReadShare(m);
+    if (share !== null) shares.push(share);
+    const mark = share !== null && share < LOW_CACHE_SHARE ? " ⚠" : "";
+    const sub = r.subagentFiles > 0 ? `${humanTokens(r.subagents.input + r.subagents.cacheWrite + r.subagents.cacheRead)} in ${r.subagentFiles} file(s), ${percent(cacheReadShare(r.subagents))} cached` : "none";
+    out.push(
+      `  ${r.session.slice(0, 8).padEnd(8)}  ${new Date(r.mtime).toISOString().slice(0, 10)}  ${String(m.requests).padStart(8)}  ${humanTokens(m.input + m.cacheWrite + m.cacheRead).padStart(9)}  ${(percent(share) + mark).padStart(10)}  ${String(m.rebuilds).padStart(8)}  ${humanTokens(m.startContext).padStart(9)}  ${humanTokens(m.output).padStart(6)}   ${sub}`
+    );
+  }
+  const sorted = [...shares].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length === 0 ? null : sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const low = shares.filter((s) => s < LOW_CACHE_SHARE).length;
+  out.push(`  Cache read over all input: median ${percent(median)} | sessions under ${LOW_CACHE_SHARE * 100}%: ${low || "none"}`);
+  out.push("  A rebuild is a request after the first that wrote more to the cache than it read (a changed prefix or an expired cache).");
+  return out;
+}
+
 if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   const violations = auditStaticBudget();
   mineTrajectory();
   const simViolations = auditSimMemory();
+  console.log(formatTokenReport(sessionTokenReport()).join("\n"));
   if (strict && violations + simViolations > 0) process.exit(1);
 }
