@@ -5,7 +5,7 @@
 // own budgets (SEPARATE_BUDGETS). The count lives in the harness state
 // directory and is checked and raised under its file lock; a lock that cannot be taken or a count
 // that cannot be read or kept is a refusal, so parallel calls cannot overshoot.
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
@@ -34,10 +34,75 @@ export function maxSubagents(env = process.env) {
  */
 export const SEPARATE_BUDGETS = Object.freeze({ reviewer: 2, "web-fetch": 8 });
 
-/** The budget a call counts against: its type's own or the shared one. A shared limit of 0 turns every sub-agent off. */
-export function budgetOf(payload = {}, max = maxSubagents()) {
+/**
+ * The one project agent file allowed to declare each separately budgeted name: the protected
+ * reviewer definition, and none for `web-fetch`, a host's own agent (DECISIONS 2026-12-11, review).
+ */
+export const BUDGET_DEFINITION = Object.freeze({ reviewer: ".claude/agents/reviewer.md", "web-fetch": null });
+const MAX_AGENT_ENTRIES = 500;
+
+/** The first `bytes` of a file as text: enough for its frontmatter. */
+function readHead(file, bytes = 8192) {
+  const fd = openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(bytes);
+    return buf.toString("utf8", 0, readSync(fd, buf, 0, bytes, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Root-relative paths of the agent files under `.claude/agents` that declare `name` (frontmatter
+ * `name:` or the file name, case ignored); null when that folder cannot be read whole: a link, a
+ * read error, nesting deeper than 4 or more than MAX_AGENT_ENTRIES entries.
+ */
+export function agentFilesNamed(root, name) {
+  const want = String(name ?? "").trim().toLowerCase();
+  const base = path.join(root, ".claude", "agents");
+  const found = [];
+  let seen = 0;
+  const walk = (dir, depth) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (++seen > MAX_AGENT_ENTRIES || depth > 4 || entry.isSymbolicLink()) throw new Error("agent folder not readable whole");
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs, depth + 1);
+        continue;
+      }
+      if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
+      const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readHead(abs))?.[1] ?? "";
+      const declared = /^name\s*:\s*["']?([^"'\r\n#]*?)["']?\s*(?:#.*)?$/m.exec(front)?.[1]?.trim().toLowerCase();
+      if (declared === want || entry.name.slice(0, -3).toLowerCase() === want) {
+        found.push(path.relative(root, abs).split(path.sep).join("/"));
+      }
+    }
+  };
+  try {
+    if (!existsSync(base)) return [];
+    const st = lstatSync(base);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    walk(base, 0);
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether `type` may use its own budget: no project agent file but its protected definition declares that name. */
+export function separateBudgetHolds(root, type) {
+  if (!Object.hasOwn(BUDGET_DEFINITION, type)) return false;
+  const files = agentFilesNamed(root, type);
+  return Array.isArray(files) && files.every((f) => f === BUDGET_DEFINITION[type]);
+}
+
+/**
+ * The budget a call counts against: its type's own, while only that type's protected definition
+ * declares the name under `root`, otherwise the shared one. A shared limit of 0 turns every sub-agent off.
+ */
+export function budgetOf(payload = {}, max = maxSubagents(), root = DEFAULT_ROOT) {
   const type = String(payload?.tool_input?.subagent_type ?? "").trim();
-  if (!Object.hasOwn(SEPARATE_BUDGETS, type)) return { type: null, max };
+  if (!Object.hasOwn(SEPARATE_BUDGETS, type) || !separateBudgetHolds(root, type)) return { type: null, max };
   return { type, max: max === 0 ? 0 : SEPARATE_BUDGETS[type] };
 }
 
@@ -48,9 +113,11 @@ export function decide(payload = {}, started = 0, max = maxSubagents(), type = n
   const sessionId = payload?.session_id || "default";
   const agent = String(payload?.tool_input?.subagent_type ?? payload?.tool_input?.description ?? "").slice(0, 60);
   if (started < max) return { decision: "allow", sessionId, agent, started };
-  const limit = type
-    ? `this session has started ${started} \`${type}\` sub-agents, the limit for that type is ${max}`
-    : `this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS)`;
+  const limit = max === 0
+    ? "sub-agents are turned off for this session (HARNESS_MAX_SUBAGENTS=0)"
+    : type
+      ? `this session has started ${started} \`${type}\` sub-agents, the limit for that type is ${max}`
+      : `this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS)`;
   return {
     decision: "deny",
     ruleId: REFUSAL_RULES.SUBAGENT_LIMIT,
@@ -73,20 +140,20 @@ function readStarted(file) {
   const prev = JSON.parse(readFileSync(file, "utf8"));
   const whole = (n) => Number.isInteger(n) && n >= 0;
   const isMap = (o) => Boolean(o) && typeof o === "object" && !Array.isArray(o);
-  const started = prev?.started ?? 0;
+  const started = prev?.started === undefined ? 0 : prev.started;
   const byType = prev?.byType === undefined ? {} : prev.byType;
   if (!isMap(prev) || !whole(started) || !isMap(byType) || !Object.values(byType).every(whole)) throw new Error("bad sub-agent counter");
   return { prev, started, byType };
 }
 
 /** Checks and raises the count under the counter's lock; null when the count cannot be kept. */
-function countUnderLock(file, payload, max, lockTimeoutMs) {
+function countUnderLock(file, payload, max, lockTimeoutMs, root = DEFAULT_ROOT) {
   const lockPath = `${file}.lock`;
   const token = acquireLock(lockPath, lockTimeoutMs);
   if (!token) return null;
   try {
     const { prev, started, byType } = readStarted(file);
-    const budget = budgetOf(payload, max);
+    const budget = budgetOf(payload, max, root);
     const used = budget.type ? byType[budget.type] ?? 0 : started;
     const verdict = decide(payload, used, budget.max, budget.type);
     if (verdict.decision !== "allow") return verdict;
@@ -107,7 +174,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   if (tool !== undefined && !SUBAGENT_TOOLS.includes(tool)) return { status: 0, output: {} };
   let verdict;
   try {
-    verdict = countUnderLock(counterFile(root, payload?.session_id || "default"), payload, max, opts?.lockTimeoutMs ?? 2000);
+    verdict = countUnderLock(counterFile(root, payload?.session_id || "default"), payload, max, opts?.lockTimeoutMs ?? 2000, root);
   } catch {
     verdict = null;
   }

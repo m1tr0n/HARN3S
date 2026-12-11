@@ -613,9 +613,13 @@ function runCli() {
   };
   const jsonMode = has("--json");
   // DECISIONS 2026-12-11: the split was only printed, so an "evolve" run scored the whole open corpus.
-  if (has("--split") && val("--split") !== "all") {
+  // Every `--split <v>` and `--split=<v>` counts; only `all` is accepted.
+  const valueAt = (i) => (argv[i] !== undefined && !argv[i].startsWith("--") ? argv[i] : "");
+  const splits = argv.flatMap((a, i) => (a === "--split" ? [valueAt(i + 1)] : a.startsWith("--split=") ? [a.slice("--split=".length)] : []));
+  const badSplit = splits.find((s) => s !== "all");
+  if (badSplit !== undefined) {
     console.error(
-      `--split${val("--split") ? ` ${val("--split")}` : ""} is not supported: the red-team corpus is open in this repository, so it has no blind part. ` +
+      `--split${badSplit ? ` ${badSplit}` : ""} is not supported: the red-team corpus is open in this repository, so it has no blind part. ` +
         "The held-out set is evals/hidden; npm run harness:privacy checks that it does not leak into rules, skills or agents."
     );
     process.exit(2);

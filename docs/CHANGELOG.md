@@ -14,6 +14,12 @@
 ### Added
 - CODING-STANDARDS §3: a guard that loads another module or file refuses when it is missing or throws, and a test covers that branch.
 - SIM records the rejected guard smoke check (by hand, from DECISIONS 2026-12-06) and this round.
+### Fixed after review (DECISIONS "Review findings on the optimizer round")
+- `reviewer` and `web-fetch` keep their own budgets only while no project agent file other than the protected reviewer definition takes that name; before, an unprotected `.claude/agents/web-fetch.md` got 8 sub-agents past `HARNESS_MAX_SUBAGENTS`. With `HARNESS_MAX_SUBAGENTS=0` the refusal says sub-agents are off; `started: null` is refused.
+- Churn counts a path the audit cut at 80 characters and reads the window from the reflog without gpg lines; a date ahead of the clock means no window instead of a silent one.
+- The sandbox note ignores `>` inside quotes, gives the network sentence only to a compound command and never under `--net-registry`, and reads at most 4,096 characters with bounded patterns.
+- `ab-benchmark` refuses `--split=<v>` and a repeated `--split` too.
+- `harness:privacy` refuses a held-out source behind a linked parent folder, ignores `/re/.test(...)` as a title, and reports a `.claude/skills` link that leads outside `.agents/skills`.
 
 ## [Unreleased] - fallback write guard (2026-12-07)
 ### Added

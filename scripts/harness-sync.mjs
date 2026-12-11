@@ -353,9 +353,24 @@ function isWithinRepoRoot(repo, absPath) {
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel) && !path.posix.isAbsolute(rel);
 }
 
+/** Whether a folder between the repository root and `rel` is a link: lstat sees only the last part. */
+function hasLinkedParent(repo, rel) {
+  let cur = path.resolve(repo);
+  for (const part of String(rel).split(/[\\/]+/).filter(Boolean).slice(0, -1)) {
+    cur = path.join(cur, part);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return false; // a missing folder: the caller finds the path missing
+    }
+  }
+  return false;
+}
+
 function readSafeRepoText(repo, rel, { isDir = false } = {}) {
   const abs = path.resolve(repo, rel);
   if (!isWithinRepoRoot(repo, abs)) return { ok: false, reason: "path-escape" };
+  if (hasLinkedParent(repo, rel)) return { ok: false, reason: "symlink-blocked" };
   try {
     const st = lstatSync(abs);
     if (st.isSymbolicLink()) return { ok: false, reason: "symlink-blocked" };
@@ -369,12 +384,26 @@ function readSafeRepoText(repo, rel, { isDir = false } = {}) {
 }
 
 /**
- * Adds `<skillsRel>/<name>/SKILL.md` for every skill folder. With `skipSymlinks`, a linked folder is
- * left out: `.claude/skills/*` link to `.agents/skills/*`, which are scanned themselves.
+ * Adds `<skillsRel>/<name>/SKILL.md` for every skill folder. With `skipLinksIntoAgentSkills`, a link
+ * that resolves into `.agents/skills` (scanned itself) is left out; any other link is a finding.
  */
-function addSkillTargets(repo, skillsRel, targetRels, securityFindings, { skipSymlinks = false } = {}) {
+function addSkillTargets(repo, skillsRel, targetRels, securityFindings, { skipLinksIntoAgentSkills = false } = {}) {
+  let agentSkills = null;
+  try {
+    agentSkills = realpathSync(path.join(repo, ".agents", "skills"));
+  } catch {}
+  const linksIntoAgentSkills = (rel) => {
+    if (!skipLinksIntoAgentSkills || !agentSkills) return false;
+    try {
+      const real = realpathSync(path.join(repo, rel));
+      return real === agentSkills || real.startsWith(`${agentSkills}${path.sep}`);
+    } catch {
+      return false;
+    }
+  };
   const dirCheck = readSafeRepoText(repo, skillsRel, { isDir: true });
   if (!dirCheck.ok) {
+    if (dirCheck.reason === "symlink-blocked" && linksIntoAgentSkills(skillsRel)) return;
     securityFindings.push({ file: skillsRel, heldoutFile: skillsRel, kind: dirCheck.reason, sample: `Unsafe directory: ${skillsRel}` });
     return;
   }
@@ -383,7 +412,7 @@ function addSkillTargets(repo, skillsRel, targetRels, securityFindings, { skipSy
     const skillRel = `${skillsRel}/${d}`;
     const sdCheck = readSafeRepoText(repo, skillRel, { isDir: true });
     if (!sdCheck.ok) {
-      if (sdCheck.reason === "not-directory" || (skipSymlinks && sdCheck.reason === "symlink-blocked")) continue;
+      if (sdCheck.reason === "not-directory" || (sdCheck.reason === "symlink-blocked" && linksIntoAgentSkills(skillRel))) continue;
       securityFindings.push({ file: skillRel, heldoutFile: skillRel, kind: sdCheck.reason, sample: `Unsafe skill dir: ${skillRel}` });
       continue;
     }
@@ -441,7 +470,8 @@ export function extractHeldoutSignatures(repo) {
       if (!fileRes.ok) return { sigs: [], heldoutFileCount, error: `${fileRes.reason}:${rel}`, errorRel: rel };
       if (fileRes.missing) continue;
       const text = fileRes.text;
-      for (const m of text.matchAll(/\b(?:it|test)\(\s*(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)/g)) {
+      // Not after a dot or a name character: `/re/.test("x")` is not a test title.
+      for (const m of text.matchAll(/(?<![\w$.])(?:it|test)\(\s*(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)/g)) {
         const title = m[1] ?? m[2] ?? m[3] ?? "";
         if (/^heldout T\d+:.{8,}/.test(title) || title.trim().length >= MIN_TITLE_SIGNATURE) pushSig(rel, "test-title", title);
       }
@@ -655,7 +685,7 @@ export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTarg
     targetRels.add(rel);
   }
   addSkillTargets(repo, ".agents/skills", targetRels, securityFindings);
-  addSkillTargets(repo, ".claude/skills", targetRels, securityFindings, { skipSymlinks: true });
+  addSkillTargets(repo, ".claude/skills", targetRels, securityFindings, { skipLinksIntoAgentSkills: true });
 
   const targets = [];
   for (const rel of targetRels) {

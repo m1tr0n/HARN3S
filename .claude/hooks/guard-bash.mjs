@@ -34,13 +34,20 @@ const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
 // For the sandbox note (DECISIONS 2026-12-11): a command that writes a file, and one that needs the
-// network. A false match only adds a sentence; a miss leaves the first sentence, which is always true.
+// network. A false match only adds a sentence; a miss leaves the first sentence. The patterns read
+// at most NOTE_SCAN_CHARS characters and look a bounded distance ahead, so a long command stays cheap.
+const NOTE_SCAN_CHARS = 4096;
 const WRITES_FILE_RES = [
-  /\bsed\b[^;&|\n]*\s-(?:[a-zA-Z]*i|-in-place)/,
-  /\bperl\b[^;&|\n]*\s-[a-zA-Z]*i/,
+  /\bsed\b[^;&|\n]{0,200}\s-(?:[a-zA-Z]*i|-in-place)/,
+  /\bperl\b[^;&|\n]{0,200}\s-[a-zA-Z]*i/,
   /(?:^|[\s;&|(])(?:tee|cp|mv|touch|mkdir|install|ln)\s/,
-  /(?:^|[^<>&|0-9-])>>?(?![&>])\s*(?!\/dev\/)[^\s;&|<>]/,
 ];
+// A redirect of the outer shell, read with quoted text removed: at the start or after a space or
+// `( ; & |`, with an optional descriptor digit, to anything but /dev/.
+const REDIRECT_RE = /(?:^|[\s;&|(])\d?>>?(?![&>])\s*(?!\/dev\/)[^\s;&|<>]/;
+const QUOTED_RE = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
+// Advice to run the network part on its own fits only a command with more than one part.
+const COMPOUND_RE = /[;&|\n`]|\$\(|<\(/;
 const NETWORK_RES = [
   /(?:^|[\s;&|(`$])(?:gh|curl|wget|ssh|scp|rsync|npx)\s/,
   /\bgit\s+(?:-C\s+\S+\s+)?(?:push|pull|fetch|clone|ls-remote)\b/,
@@ -51,19 +58,24 @@ const NETWORK_RES = [
 /**
  * What the model reads when the whole command runs in the OS sandbox (audit F06): one sentence of
  * at most 160 characters, plus one when the command writes files (Landlock lists the repository
- * root and folders holding protected or secret files without letting new files in) and one when it
- * needs the network. sandbox-run itself warns when it cannot cut the network.
+ * root and folders holding protected or secret files without letting new files in) and one when a
+ * command with several parts needs the network. The network words are the wrapper's request:
+ * sandbox-run itself warns where the network stays on (proxy and env stripping only) or where
+ * `--net-registry` turns it off.
  */
 export function sandboxNote(rawReason = "", command = "", wrappedCommand = "") {
   // Only the wrapper's own flags, before its ` -- `: the command text itself may mention the flag.
   const wrapperFlags = String(wrappedCommand ?? "").split(" -- ")[0];
-  const net = /\s--net-registry(?:\s|$)/.test(` ${wrapperFlags}`) ? "registry-only network" : "no network";
+  const registry = /\s--net-registry(?:\s|$)/.test(` ${wrapperFlags}`);
+  const net = registry ? "registry-only network" : "no network";
   const parts = [`Whole command ran in the harness sandbox (${String(rawReason ?? "").slice(0, 40)}): writes outside the workspace or to home are denied; ${net}.`];
-  const cmd = String(command ?? "");
-  if (WRITES_FILE_RES.some((re) => re.test(cmd))) {
+  const cmd = String(command ?? "").slice(0, NOTE_SCAN_CHARS);
+  if (WRITES_FILE_RES.some((re) => re.test(cmd)) || REDIRECT_RE.test(cmd.replace(QUOTED_RE, "''"))) {
     parts.push("New files may fail in the repository root and in folders holding protected or secret files: edit with the Edit tool or write to .scratch/.");
   }
-  if (NETWORK_RES.some((re) => re.test(cmd))) parts.push("It uses the network: run that part as its own command.");
+  if (!registry && COMPOUND_RE.test(cmd) && NETWORK_RES.some((re) => re.test(cmd))) {
+    parts.push("It uses the network: run that part as its own command.");
+  }
   return parts.join(" ");
 }
 

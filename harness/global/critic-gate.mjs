@@ -50,6 +50,8 @@ export const JEV_DECISIONS = Object.freeze({
 
 const LARGE_DIFF_LINES = 150;
 const CHURN_THRESHOLD = 4;
+/** The audit log keeps the first 80 characters of a target path (`targetRel` in the audit module). */
+const AUDIT_TARGET_CHARS = 80;
 const EDIT_TOOL_RE =
   /^(Write|Edit|MultiEdit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$/i;
 const SHELL_EXT_RE = /\.(?:sh|bash|ksh|zsh)$/i;
@@ -372,11 +374,23 @@ export function checkShellSyntax({ root = process.cwd(), diffText = "", changedF
 }
 
 /** Time of the last commit in `root` in ms, or null without git or a commit. */
-function lastCommitMs(root) {
+/**
+ * When HEAD last moved here: the reflog time (local, also for a fetched commit), else the committer
+ * date. null (no window: all edits count) when neither can be read or the time is ahead of the
+ * clock, so a date set in the future cannot silence churn. `log.showSignature=false` keeps gpg
+ * lines out of the output.
+ */
+export function lastCommitMs(root) {
+  const git = (args) =>
+    execFileSync("git", ["-c", "log.showSignature=false", ...args], { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000 }).trim();
+  const usable = (ms) => Number.isFinite(ms) && ms <= Date.now() + 60_000;
   try {
-    const out = execFileSync("git", ["log", "-1", "--format=%cI"], { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000 }).trim();
-    const ms = Date.parse(out);
-    return Number.isFinite(ms) ? ms : null;
+    const m = /@\{(\d+)\}$/.exec(git(["reflog", "-1", "--date=unix", "--format=%gd", "HEAD"]));
+    if (m) return usable(Number(m[1]) * 1000) ? Number(m[1]) * 1000 : null;
+  } catch {}
+  try {
+    const ms = Date.parse(git(["log", "-1", "--format=%cI"]));
+    return usable(ms) ? ms : null;
   } catch {
     return null;
   }
@@ -407,8 +421,14 @@ function computeChurnHotspots(events, root, { files = null, sinceMs = null } = {
       if (!Number.isFinite(at) || at < sinceMs) continue;
     }
     const abs = path.resolve(wsRoot, String(rawTarget).replace(/\\/g, "/"));
-    const rel = isWithinRoot(wsRoot, abs) ? path.relative(wsRoot, abs).split(path.sep).join("/") : normRel(rawTarget);
-    if (inDiff && !inDiff.has(rel.toLowerCase())) continue;
+    let rel = isWithinRoot(wsRoot, abs) ? path.relative(wsRoot, abs).split(path.sep).join("/") : normRel(rawTarget);
+    if (inDiff && !inDiff.has(rel.toLowerCase())) {
+      // The audit keeps the first AUDIT_TARGET_CHARS characters of a path: match the diff path it begins.
+      const low = rel.toLowerCase();
+      const full = rel.length >= AUDIT_TARGET_CHARS ? [...inDiff].find((f) => f.startsWith(low)) : undefined;
+      if (!full) continue;
+      rel = files.find((f) => normRel(f).toLowerCase() === full) ?? full;
+    }
     const key = `${ev.session || "default"}::${rel}`;
     counts.set(key, { rel, count: (counts.get(key)?.count || 0) + 1 });
   }

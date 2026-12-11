@@ -12,7 +12,8 @@
 - [ ] Hook latency per hook in this container's live audit: `guard-docs` p95 46 ms and `after-docs` p95 95 ms are over the 25 ms budget (`stop-checks` runs verify and is not held to it). Check first whether the hook-module parse check (a child process) accounts for `guard-docs`.
 - [ ] `--record-sim` writes `benchmarks/sim-memory.json` on one line (`writeAtomicJson` in `core.mjs`) and takes acceptance only from the red-team run, so a rejection from review is recorded by hand.
 - [ ] A harness home (`.agent-harness`), a link or a secret-named file anywhere inside `.scratch/` makes `.scratch/` list-only in the sandbox, and the note's advice to write there fails. Keep probe homes in the OS temp folder.
-- [ ] Owner step, optional: audit logs written before this round on the owner's machines still hold test events (here 1,077 synthetic Antigravity denials); delete `~/.agent-harness/audit/` by hand for clean metrics. The agent may not read that folder.
+- [ ] Owner step, optional: audit logs written before this round on the owner's machines still hold test events (here over 1,000 synthetic Antigravity denials); delete `~/.agent-harness/audit/` by hand for clean metrics. The agent may not read that folder.
+- [ ] Separate sub-agent budgets read only the project's `.claude/agents`: an agent file in the user's own folder or a plugin that takes the name `reviewer` or `web-fetch` still gets that budget (the owner's configuration, outside the repository).
 - Not done: a V8 compile cache (it cannot live in `/tmp`, where its bytecode could be swapped); rules-check inside the `after-docs` process (it would lose the 15 s timeout); dropping "touches protected path" from critic-gate (the main risk in a harness repository).
 
 ## External audit 2026-12-07 (pasted by the owner; fixes in DECISIONS of that date)

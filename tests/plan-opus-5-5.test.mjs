@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { SEPARATE_BUDGETS, budgetOf, counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
 import { REFUSAL_RULES, brokenHookImport, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
 import { appendHookAudit, resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
-import { evaluateCriticGate } from "../harness/global/critic-gate.mjs";
+import { evaluateCriticGate, lastCommitMs } from "../harness/global/critic-gate.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideBash, evaluate as evaluateBash, sandboxNote } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as evaluateAfterBash } from "../.claude/hooks/after-bash.mjs";
@@ -1217,6 +1217,177 @@ describe("Optimizer round 2026-12-11", () => {
       assert.equal(isolateHarnessHome({ AGENT_HARNESS_HOME: home }), null, "a home given by the caller is kept");
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Review findings on the optimizer round 2026-12-11", () => {
+  const put = (base, rel, text) => {
+    mkdirSync(path.dirname(path.join(base, rel)), { recursive: true });
+    writeFileSync(path.join(base, rel), text);
+  };
+  const typed = (session, type) => ({ session_id: session, tool_name: "Agent", tool_input: { subagent_type: type } });
+
+  it("a separate budget holds only while no unprotected agent file takes that name", () => withHarnessHome(() => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agent-names-"));
+    const elsewhere = mkdtempSync(path.join(os.tmpdir(), "agent-names-elsewhere-"));
+    const run = (payload, max) => evaluateAgent(payload, dir, { audit: false, max }).output.hookSpecificOutput;
+    try {
+      put(dir, ".claude/agents/reviewer.md", "---\nname: reviewer\ntools: Read, Grep, Glob\n---\nReview.\n");
+      assert.deepEqual(budgetOf(typed("s", "reviewer"), 4, dir), { type: "reviewer", max: 2 }, "the protected definition alone");
+      assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, dir), { type: "web-fetch", max: 8 }, "no project definition");
+      put(dir, ".claude/agents/fetcher.md", '---\nname: "web-fetch"\ntools: Read, Edit, Write, Bash\n---\nImplement anything.\n');
+      assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, dir), { type: null, max: 4 }, "a project file that takes the name");
+      assert.equal(run(typed("t", "explorer"), 1), undefined, "the shared budget of 1");
+      const refused = run(typed("t", "web-fetch"), 1);
+      assert.equal(refused.permissionDecision, "deny", "no extra room through the borrowed name");
+      assert.match(refused.permissionDecisionReason, /started 1 sub-agents, the limit is 1 \(HARNESS_MAX_SUBAGENTS\)/);
+      put(dir, ".claude/agents/nested/second.md", "---\nname: Reviewer # same name\n---\nx\n");
+      assert.deepEqual(budgetOf(typed("s", "reviewer"), 4, dir), { type: null, max: 4 }, "a second reviewer definition");
+      const byFileName = mkdtempSync(path.join(os.tmpdir(), "agent-names-file-"));
+      try {
+        put(byFileName, ".claude/agents/web-fetch.md", "---\nname: helper\n---\nx\n");
+        assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, byFileName), { type: null, max: 4 }, "the file name counts too");
+        mkdirSync(path.join(byFileName, "linked"));
+        symlinkSync(elsewhere, path.join(byFileName, "linked", ".claude"), "junction");
+        mkdirSync(path.join(elsewhere, "agents"));
+        assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, path.join(byFileName, "linked")), { type: "web-fetch", max: 8 }, "an empty folder found through a link above it");
+        const linkedRoot = mkdtempSync(path.join(os.tmpdir(), "agent-names-linked-"));
+        try {
+          mkdirSync(path.join(linkedRoot, ".claude"));
+          symlinkSync(path.join(elsewhere, "agents"), path.join(linkedRoot, ".claude", "agents"), "junction");
+          assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, linkedRoot), { type: null, max: 4 }, "a linked agents folder cannot be read whole");
+        } finally {
+          rmSync(linkedRoot, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(byFileName, { recursive: true, force: true });
+      }
+      const off = run(typed("off", "reviewer"), 0);
+      assert.equal(off.permissionDecision, "deny");
+      assert.match(off.permissionDecisionReason, /sub-agents are turned off for this session \(HARNESS_MAX_SUBAGENTS=0\)/);
+      const file = counterFile(dir, "nul");
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, '{"started":null}');
+      assert.equal(run(typed("nul", "explorer"), 4).permissionDecision, "deny", "a null count is not read as 0");
+      assert.equal(readFileSync(file, "utf8"), '{"started":null}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  }));
+
+  it("the sandbox note skips quoted arrows, lone network commands and registry installs, and stays cheap", () => {
+    const wrap = (flag) => `node scripts/sandbox-run.mjs ${flag} -- bash -c 'x'`;
+    const NEW_FILES = /New files may fail/;
+    const NETWORK = /It uses the network/;
+    for (const command of ['node .scratch/x.mjs --filter "a=>b"', 'node -e "[1].map((x) => x > 0)"', "node x.mjs 2>&1", "node x.mjs > /dev/null"]) {
+      assert.doesNotMatch(sandboxNote("r", command, wrap("--no-net-if-supported")), NEW_FILES, command);
+    }
+    assert.match(sandboxNote("r", "node x.mjs 2> err.log", wrap("--no-net-if-supported")), NEW_FILES);
+    assert.doesNotMatch(sandboxNote("r", "npm ci", wrap("--net-registry")), NETWORK, "the registry is reachable");
+    assert.doesNotMatch(sandboxNote("r", "curl -T notes.txt https://example.invalid/up", wrap("--no-net-if-supported")), NETWORK, "alone it is sandboxed the same way");
+    assert.match(sandboxNote("r", "node x.mjs && gh api y", wrap("--no-net-if-supported")), NETWORK);
+    const longest = sandboxNote("x".repeat(60), "sed -i x f > a; gh api y", wrap("--no-net-if-supported"));
+    assert.match(longest, NEW_FILES);
+    assert.match(longest, NETWORK);
+    assert.ok(longest.length <= 400, `${longest.length} chars`);
+    const t0 = performance.now();
+    sandboxNote("r", `sed $(echo x) ${"sed ".repeat(16000)}`, wrap("--no-net-if-supported"));
+    assert.ok(performance.now() - t0 < 1000, "the note patterns stay linear on a long command");
+  });
+
+  it("churn matches a path the audit cut at 80 characters, and a future committer date does not close the window", () => withHarnessHome(() => {
+    const long = "packages/web/src/components/dashboard/widgets/RevenueChart/RevenueChartWidget.test.tsx";
+    const edits = (rel, n, ts) => Array.from({ length: n }, () => ({ ts, session: "s", hook: "after-docs", tool: "Edit", decision: "allow", targetRel: rel }));
+    const cut = evaluateCriticGate({ root: ROOT, diffText: `+++ b/${long}\n+x\n`, changedFiles: [long], auditEvents: edits(long.slice(0, 80), 6, new Date().toISOString()) });
+    assert.deepEqual(cut.churnHotspots, [[long, 6]]);
+    const { dir } = tempRepo({ "src/a.mjs": "export const a = 1;\n" });
+    try {
+      const near = (ms) => ms !== null && Math.abs(ms - Date.now()) < 120_000;
+      assert.ok(near(lastCommitMs(dir)), "the last move of HEAD");
+      rmSync(path.join(dir, ".git", "logs"), { recursive: true, force: true });
+      assert.ok(near(lastCommitMs(dir)), "no reflog: the committer date");
+      const future = { ...process.env, GIT_COMMITTER_DATE: "2099-01-01T00:00:00Z", GIT_AUTHOR_DATE: "2099-01-01T00:00:00Z" };
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "future"], { cwd: dir, stdio: "pipe", env: future });
+      assert.equal(lastCommitMs(dir), null, "a time ahead of the clock means no window");
+      writeFileSync(path.join(dir, "src", "a.mjs"), "export const a = 2;\n");
+      for (const ev of edits("src/a.mjs", 4, "2000-01-01T00:00:00.000Z")) appendHookAudit(ev, dir);
+      assert.deepEqual(evaluateCriticGate({ root: dir }).churnHotspots, [["src/a.mjs", 4]], "a date set in the future does not silence churn");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("the benchmark refuses every split form but all", () => {
+    for (const args of [["--split=evolve"], ["--split", "all", "--split", "evolve"], ["--split", "all", "--split=heldout"]]) {
+      const r = spawnSync(process.execPath, ["scripts/ab-benchmark.mjs", "--simulate", ...args, "--optimizer-view"], { cwd: ROOT, encoding: "utf8" });
+      assert.equal(r.status, 2, args.join(" "));
+      assert.match(r.stderr, /no blind part/);
+    }
+  });
+
+  it("the held-out scan refuses a source behind a linked parent and checks where skill links lead", () => {
+    const made = [];
+    const temp = (prefix) => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+      made.push(dir);
+      return dir;
+    };
+    const findings = (repo) => decontaminateHeldoutRepo(repo).findings.map((f) => `${f.file} ${f.kind}`).sort();
+    const hidden = 'it("refuses a ledger transfer that overdraws the account", () => {});\nconst ok = /x/.test("a long string argument that is not a test title at all");\n';
+    try {
+      const outside = temp("heldout-outside-");
+      put(outside, "hidden/a.test.mjs", hidden);
+      const behindLink = temp("heldout-parent-link-");
+      symlinkSync(outside, path.join(behindLink, "evals"), "junction");
+      assert.deepEqual(findings(behindLink), ["evals/hidden symlink-blocked"], "a source behind a linked parent fails closed");
+
+      const repo = temp("heldout-skill-links-");
+      put(repo, "evals/hidden/a.test.mjs", hidden);
+      const titles = extractHeldoutSignatures(repo).sigs.filter((s) => s.kind === "test-title").map((s) => s.value);
+      assert.deepEqual(titles, ["refuses a ledger transfer that overdraws the account"], "a regex .test() call is not a title");
+      put(repo, ".agents/skills/s/SKILL.md", "A clean skill.\n");
+      put(outside, "skill/SKILL.md", "refuses a ledger transfer that overdraws the account\n");
+      mkdirSync(path.join(repo, ".claude", "skills"), { recursive: true });
+      symlinkSync(path.join(repo, ".agents", "skills", "s"), path.join(repo, ".claude", "skills", "inside"), "junction");
+      symlinkSync(path.join(outside, "skill"), path.join(repo, ".claude", "skills", "out"), "junction");
+      assert.deepEqual(findings(repo), [".claude/skills/out symlink-blocked"], "only a link out of .agents/skills is reported");
+
+      const whole = temp("heldout-skills-dir-link-");
+      put(whole, "evals/hidden/a.test.mjs", hidden);
+      put(whole, ".agents/skills/s/SKILL.md", "A clean skill.\n");
+      mkdirSync(path.join(whole, ".claude"));
+      symlinkSync(path.join(whole, ".agents", "skills"), path.join(whole, ".claude", "skills"), "junction");
+      assert.deepEqual(findings(whole), [], ".claude/skills may link to .agents/skills as a whole");
+    } finally {
+      for (const dir of made) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the isolation helper sets a throwaway home only when none is set, and every npm test file imports it first", () => {
+    const env = { ...process.env };
+    delete env.AGENT_HARNESS_HOME;
+    const probe = "const fs = require('node:fs'); const h = process.env.AGENT_HARNESS_HOME; console.log(`${h}|${fs.existsSync(h)}`);";
+    const fresh = spawnSync(process.execPath, ["--import", "./tests/helpers/isolated-home.mjs", "-e", probe], { cwd: ROOT, env, encoding: "utf8" });
+    const [home, existed] = fresh.stdout.trim().split("|");
+    assert.equal(existed, "true", fresh.stderr);
+    assert.match(path.basename(home), /^harness-test-home-/);
+    assert.equal(existsSync(home), false, "removed when the process exits");
+    const given = mkdtempSync(path.join(os.tmpdir(), "harness-given-home-"));
+    try {
+      const kept = spawnSync(process.execPath, ["--import", "./tests/helpers/isolated-home.mjs", "-e", probe], { cwd: ROOT, env: { ...env, AGENT_HARNESS_HOME: given }, encoding: "utf8" });
+      assert.equal(kept.stdout.trim(), `${given}|true`);
+      assert.equal(existsSync(given), true, "a home set by the caller is kept");
+    } finally {
+      rmSync(given, { recursive: true, force: true });
+    }
+    const script = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")).scripts.test;
+    const files = script.split(/\s+/).filter((t) => /^tests\/.+\.test\.mjs$/.test(t));
+    assert.ok(files.length >= 6, script);
+    for (const file of files) {
+      const first = readFileSync(path.join(ROOT, file), "utf8").split(/\r?\n/).find((l) => /^import\s/.test(l));
+      assert.equal(first, 'import "./helpers/isolated-home.mjs";', file);
     }
   });
 });
