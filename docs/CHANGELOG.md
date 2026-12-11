@@ -20,6 +20,11 @@
 - The sandbox note ignores `>` inside quotes, gives the network sentence only to a compound command and never under `--net-registry`, and reads at most 4,096 characters with bounded patterns.
 - `ab-benchmark` refuses `--split=<v>` and a repeated `--split` too.
 - `harness:privacy` refuses a held-out source behind a linked parent folder, ignores `/re/.test(...)` as a title, and reports a `.claude/skills` link that leads outside `.agents/skills`.
+### Fixed after the second review (DECISIONS "Second review of the optimizer round")
+- A set `HARNESS_MAX_SUBAGENTS` now caps every sub-agent, `reviewer` and `web-fetch` included. Unset, these types keep their own budgets only while every file in the project's `.claude/agents` is on the protected list, the reviewer's protected definition exists, and the user's agent folders hold no file. No frontmatter is read, so a long frontmatter or another YAML spelling cannot hide a name. A refusal under the shared limit says why the type has no budget of its own. A definition loaded at session start and removed before the call is a known gap (BACKLOG).
+- The churn window starts at the last commit made here (the newest `commit` or `clone` entry of the HEAD reflog, or the committer date of HEAD when that is earlier), so a branch switch, a soft reset, a stash or a pull no longer silences edits that are still uncommitted. The audit cuts a path at 80 characters and may then drop characters from its front, so a stored path of 40 or more characters matches every diff path whose first 80 characters end with it; the bullet above described only the first cut.
+- The sandbox note decides whether a command has several parts without its quoted text and descriptor copies such as `2>&1`, and gives no network advice to an upload, which runs without network on its own too.
+- `harness:privacy` takes subtest titles (`t.test("…")`) again and skips only a regex literal's `.test(`; skill links compare real paths without case on Windows and macOS.
 
 ## [Unreleased] - fallback write guard (2026-12-07)
 ### Added

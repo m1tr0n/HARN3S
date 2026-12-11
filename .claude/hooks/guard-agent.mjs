@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // PreToolUse guard for Claude Code `Agent|Task` (docs/PLAN-OPUS-5-5.md, C8). Each sub-agent re-reads
 // context and its report comes back into this one, so delegation multiplies cost; the harness caps
-// sub-agents per session at HARNESS_MAX_SUBAGENTS (default 4); `reviewer` and `web-fetch` have their
-// own budgets (SEPARATE_BUDGETS). The count lives in the harness state
+// sub-agents per session at HARNESS_MAX_SUBAGENTS (default 4); unless that is set, `reviewer` and
+// `web-fetch` have their own budgets (SEPARATE_BUDGETS, ownBudgetHolds). The count lives in the harness state
 // directory and is checked and raised under its file lock; a lock that cannot be taken or a count
 // that cannot be read or kept is a refusal, so parallel calls cannot overshoot.
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, acquireLock, reasonFor, writeAtomicJson } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, REFUSAL_RULES, acquireLock, loadProtectedPaths, reasonFor, writeAtomicJson } from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -35,74 +36,84 @@ export function maxSubagents(env = process.env) {
 export const SEPARATE_BUDGETS = Object.freeze({ reviewer: 2, "web-fetch": 8 });
 
 /**
- * The one project agent file allowed to declare each separately budgeted name: the protected
- * reviewer definition, and none for `web-fetch`, a host's own agent (DECISIONS 2026-12-11, review).
+ * The protected project definition each separately budgeted type needs: the reviewer's own file,
+ * and none for `web-fetch`, a host's own agent (DECISIONS 2026-12-11, second review).
  */
 export const BUDGET_DEFINITION = Object.freeze({ reviewer: ".claude/agents/reviewer.md", "web-fetch": null });
 const MAX_AGENT_ENTRIES = 500;
 
-/** The first `bytes` of a file as text: enough for its frontmatter. */
-function readHead(file, bytes = 8192) {
-  const fd = openSync(file, "r");
-  try {
-    const buf = Buffer.alloc(bytes);
-    return buf.toString("utf8", 0, readSync(fd, buf, 0, bytes, 0));
-  } finally {
-    closeSync(fd);
-  }
+/** Whether the owner set `HARNESS_MAX_SUBAGENTS`: then that one limit covers every sub-agent type. */
+export function maxIsSet(env = process.env) {
+  return String(env?.HARNESS_MAX_SUBAGENTS ?? "").trim() !== "";
+}
+
+/** The user's own agent folders, which Claude Code also loads: under `CLAUDE_CONFIG_DIR` when set, and under the home `.claude`. */
+export function userAgentDirs(env = process.env) {
+  const dirs = [path.join(os.homedir(), ".claude", "agents")];
+  const config = String(env?.CLAUDE_CONFIG_DIR ?? "").trim();
+  if (config) dirs.unshift(path.join(path.resolve(config), "agents"));
+  return [...new Set(dirs)];
 }
 
 /**
- * Root-relative paths of the agent files under `.claude/agents` that declare `name` (frontmatter
- * `name:` or the file name, case ignored); null when that folder cannot be read whole: a link, a
- * read error, nesting deeper than 4 or more than MAX_AGENT_ENTRIES entries.
+ * Paths, relative to `dir` with forward slashes, of every entry under `dir` that is not a folder;
+ * [] when `dir` is missing; null when it cannot be read whole: a link (the folder itself or anything
+ * in it), a read error, nesting deeper than 4 or more than MAX_AGENT_ENTRIES entries.
  */
-export function agentFilesNamed(root, name) {
-  const want = String(name ?? "").trim().toLowerCase();
-  const base = path.join(root, ".claude", "agents");
+export function filesUnder(dir) {
   const found = [];
   let seen = 0;
-  const walk = (dir, depth) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  const walk = (d, depth) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
       if (++seen > MAX_AGENT_ENTRIES || depth > 4 || entry.isSymbolicLink()) throw new Error("agent folder not readable whole");
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(abs, depth + 1);
-        continue;
-      }
-      if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
-      const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readHead(abs))?.[1] ?? "";
-      const declared = /^name\s*:\s*["']?([^"'\r\n#]*?)["']?\s*(?:#.*)?$/m.exec(front)?.[1]?.trim().toLowerCase();
-      if (declared === want || entry.name.slice(0, -3).toLowerCase() === want) {
-        found.push(path.relative(root, abs).split(path.sep).join("/"));
-      }
+      const abs = path.join(d, entry.name);
+      if (entry.isDirectory()) walk(abs, depth + 1);
+      else found.push(path.relative(dir, abs).split(path.sep).join("/"));
     }
   };
+  let st;
   try {
-    if (!existsSync(base)) return [];
-    const st = lstatSync(base);
-    if (st.isSymbolicLink() || !st.isDirectory()) return null;
-    walk(base, 0);
+    st = lstatSync(dir);
+  } catch (err) {
+    return err?.code === "ENOENT" || err?.code === "ENOTDIR" ? [] : null;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return null;
+  try {
+    walk(dir, 0);
     return found;
   } catch {
     return null;
   }
 }
 
-/** Whether `type` may use its own budget: no project agent file but its protected definition declares that name. */
-export function separateBudgetHolds(root, type) {
+/**
+ * Whether `type` may use its own budget (DECISIONS 2026-12-11, second review): every file in the
+ * project's agent folder is on the protected list, the type's protected definition is one of them,
+ * and no folder in `userDirs` holds a file. No file is read, so no definition can hide a name.
+ */
+export function ownBudgetHolds(root, type, { userDirs = [] } = {}) {
   if (!Object.hasOwn(BUDGET_DEFINITION, type)) return false;
-  const files = agentFilesNamed(root, type);
-  return Array.isArray(files) && files.every((f) => f === BUDGET_DEFINITION[type]);
+  const project = filesUnder(path.join(root, ".claude", "agents"));
+  if (!Array.isArray(project)) return false;
+  const listed = new Set(loadProtectedPaths(root).map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase()));
+  const rels = project.map((f) => `.claude/agents/${f}`.toLowerCase());
+  if (!rels.every((r) => listed.has(r))) return false;
+  const own = BUDGET_DEFINITION[type];
+  if (own && !rels.includes(own)) return false;
+  return userDirs.every((d) => {
+    const files = filesUnder(d);
+    return Array.isArray(files) && files.length === 0;
+  });
 }
 
 /**
- * The budget a call counts against: its type's own, while only that type's protected definition
- * declares the name under `root`, otherwise the shared one. A shared limit of 0 turns every sub-agent off.
+ * The budget a call counts against: its type's own while `ownBudgetHolds` under `root` and the
+ * owner has not set the limit (`limitSet`), otherwise the shared one. `userDirs` are the user agent
+ * folders to check (none by default; `evaluate` passes the real ones). A limit of 0 turns every sub-agent off.
  */
-export function budgetOf(payload = {}, max = maxSubagents(), root = DEFAULT_ROOT) {
+export function budgetOf(payload = {}, max = maxSubagents(), root = DEFAULT_ROOT, { limitSet = false, userDirs = [] } = {}) {
   const type = String(payload?.tool_input?.subagent_type ?? "").trim();
-  if (!Object.hasOwn(SEPARATE_BUDGETS, type) || !separateBudgetHolds(root, type)) return { type: null, max };
+  if (limitSet || !Object.hasOwn(SEPARATE_BUDGETS, type) || !ownBudgetHolds(root, type, { userDirs })) return { type: null, max };
   return { type, max: max === 0 ? 0 : SEPARATE_BUDGETS[type] };
 }
 
@@ -113,11 +124,16 @@ export function decide(payload = {}, started = 0, max = maxSubagents(), type = n
   const sessionId = payload?.session_id || "default";
   const agent = String(payload?.tool_input?.subagent_type ?? payload?.tool_input?.description ?? "").slice(0, 60);
   if (started < max) return { decision: "allow", sessionId, agent, started };
+  // A type that could have its own budget says why it counts against the shared one here.
+  const asked = String(payload?.tool_input?.subagent_type ?? "").trim();
+  const why = !type && Object.hasOwn(SEPARATE_BUDGETS, asked)
+    ? `; \`${asked}\` counts here: its own budget needs HARNESS_MAX_SUBAGENTS unset, only protected project agent files and no user agent files`
+    : "";
   const limit = max === 0
     ? "sub-agents are turned off for this session (HARNESS_MAX_SUBAGENTS=0)"
     : type
       ? `this session has started ${started} \`${type}\` sub-agents, the limit for that type is ${max}`
-      : `this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS)`;
+      : `this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS)${why}`;
   return {
     decision: "deny",
     ruleId: REFUSAL_RULES.SUBAGENT_LIMIT,
@@ -147,13 +163,13 @@ function readStarted(file) {
 }
 
 /** Checks and raises the count under the counter's lock; null when the count cannot be kept. */
-function countUnderLock(file, payload, max, lockTimeoutMs, root = DEFAULT_ROOT) {
+function countUnderLock(file, payload, max, lockTimeoutMs, root = DEFAULT_ROOT, budgetOpts = {}) {
   const lockPath = `${file}.lock`;
   const token = acquireLock(lockPath, lockTimeoutMs);
   if (!token) return null;
   try {
     const { prev, started, byType } = readStarted(file);
-    const budget = budgetOf(payload, max, root);
+    const budget = budgetOf(payload, max, root, budgetOpts);
     const used = budget.type ? byType[budget.type] ?? 0 : started;
     const verdict = decide(payload, used, budget.max, budget.type);
     if (verdict.decision !== "allow") return verdict;
@@ -174,7 +190,9 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   if (tool !== undefined && !SUBAGENT_TOOLS.includes(tool)) return { status: 0, output: {} };
   let verdict;
   try {
-    verdict = countUnderLock(counterFile(root, payload?.session_id || "default"), payload, max, opts?.lockTimeoutMs ?? 2000, root);
+    // A limit the owner set covers every type; callers that pass `max` say `limitSet` themselves.
+    const budgetOpts = { limitSet: opts?.limitSet ?? (opts?.max === undefined && maxIsSet()), userDirs: opts?.userDirs ?? userAgentDirs() };
+    verdict = countUnderLock(counterFile(root, payload?.session_id || "default"), payload, max, opts?.lockTimeoutMs ?? 2000, root, budgetOpts);
   } catch {
     verdict = null;
   }

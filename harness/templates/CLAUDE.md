@@ -26,7 +26,7 @@ Each sub-agent re-reads context and you re-read its report, so delegation multip
 that is genuinely independent of what you are doing. Don't delegate work you can finish in a few
 tool calls, and never delegate checking your own work: `node scripts/verify.mjs` does that. Brief a
 sub-agent fully once and don't redo its work. A hook limits sub-agents per session
-(`HARNESS_MAX_SUBAGENTS`, default 4; `reviewer` and `web-fetch` have their own budgets).
+(`HARNESS_MAX_SUBAGENTS`, default 4; unless it is set, `reviewer` and `web-fetch` have their own budgets).
 
 When `node scripts/verify.mjs` prints `review: ESCALATE`, run the `reviewer` agent once on the
 finished diff, giving it the task statement, the changed file list and the diff only — not your

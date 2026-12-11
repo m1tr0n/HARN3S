@@ -384,6 +384,20 @@ function readSafeRepoText(repo, rel, { isDir = false } = {}) {
 }
 
 /**
+ * Whether the real path `child` is `parent` or inside it. Windows and macOS file names ignore case,
+ * and a real path there keeps the case it was reached by, so case is ignored on those platforms.
+ */
+export function pathWithin(child, parent, platform = process.platform) {
+  const fold = platform === "win32" || platform === "darwin" ? (p) => String(p).toLowerCase() : (p) => String(p);
+  // Only Windows takes a backslash as a separator; elsewhere it is part of a name.
+  const seps = platform === "win32" ? ["\\", "/"] : ["/"];
+  const c = fold(child);
+  let p = fold(parent);
+  while (p.length > 1 && seps.includes(p.at(-1))) p = p.slice(0, -1);
+  return c === p || seps.some((s) => c.startsWith(`${p}${s}`));
+}
+
+/**
  * Adds `<skillsRel>/<name>/SKILL.md` for every skill folder. With `skipLinksIntoAgentSkills`, a link
  * that resolves into `.agents/skills` (scanned itself) is left out; any other link is a finding.
  */
@@ -395,8 +409,7 @@ function addSkillTargets(repo, skillsRel, targetRels, securityFindings, { skipLi
   const linksIntoAgentSkills = (rel) => {
     if (!skipLinksIntoAgentSkills || !agentSkills) return false;
     try {
-      const real = realpathSync(path.join(repo, rel));
-      return real === agentSkills || real.startsWith(`${agentSkills}${path.sep}`);
+      return pathWithin(realpathSync(path.join(repo, rel)), agentSkills);
     } catch {
       return false;
     }
@@ -470,8 +483,9 @@ export function extractHeldoutSignatures(repo) {
       if (!fileRes.ok) return { sigs: [], heldoutFileCount, error: `${fileRes.reason}:${rel}`, errorRel: rel };
       if (fileRes.missing) continue;
       const text = fileRes.text;
-      // Not after a dot or a name character: `/re/.test("x")` is not a test title.
-      for (const m of text.matchAll(/(?<![\w$.])(?:it|test)\(\s*(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)/g)) {
+      // Not after a name character or a regex literal: `/re/.test("x")` is not a test title, while
+      // a subtest `t.test("…")` is.
+      for (const m of text.matchAll(/(?<![\w$])(?<!\/[dgimsuvy]*\.)(?:it|test)\(\s*(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)/g)) {
         const title = m[1] ?? m[2] ?? m[3] ?? "";
         if (/^heldout T\d+:.{8,}/.test(title) || title.trim().length >= MIN_TITLE_SIGNATURE) pushSig(rel, "test-title", title);
       }

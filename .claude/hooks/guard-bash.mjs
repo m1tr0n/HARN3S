@@ -43,11 +43,16 @@ const WRITES_FILE_RES = [
   /(?:^|[\s;&|(])(?:tee|cp|mv|touch|mkdir|install|ln)\s/,
 ];
 // A redirect of the outer shell, read with quoted text removed: at the start or after a space or
-// `( ; & |`, with an optional descriptor digit, to anything but /dev/.
+// `( ; & |`, with an optional descriptor digit, to anything but /dev/. The boundary keeps an arrow in
+// a heredoc body (`x => y`) out; `cmd>file` without a space is missed (DECISIONS 2026-12-11).
 const REDIRECT_RE = /(?:^|[\s;&|(])\d?>>?(?![&>])\s*(?!\/dev\/)[^\s;&|<>]/;
 const QUOTED_RE = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
-// Advice to run the network part on its own fits only a command with more than one part.
+// Descriptor copies (`2>&1`, `>&2`, `&>file`) do not separate commands.
+const FD_COPY_RE = /\d*[<>]&\d*-?|&>>?/g;
+// Advice to run the network part on its own fits only a command with more than one part, read
+// without quoted text and descriptor copies, and never an upload: alone it runs without network too.
 const COMPOUND_RE = /[;&|\n`]|\$\(|<\(/;
+const UPLOAD_RE = /\bcurl\b[^;&|\n]{0,200}?(?:\s-T|\s--upload-file|[\s=]@|\s-[a-zA-Z]*[dF]@)|\bwget\b[^;&|\n]{0,200}?\s--(?:post|body)-file/;
 const NETWORK_RES = [
   /(?:^|[\s;&|(`$])(?:gh|curl|wget|ssh|scp|rsync|npx)\s/,
   /\bgit\s+(?:-C\s+\S+\s+)?(?:push|pull|fetch|clone|ls-remote)\b/,
@@ -70,10 +75,11 @@ export function sandboxNote(rawReason = "", command = "", wrappedCommand = "") {
   const net = registry ? "registry-only network" : "no network";
   const parts = [`Whole command ran in the harness sandbox (${String(rawReason ?? "").slice(0, 40)}): writes outside the workspace or to home are denied; ${net}.`];
   const cmd = String(command ?? "").slice(0, NOTE_SCAN_CHARS);
-  if (WRITES_FILE_RES.some((re) => re.test(cmd)) || REDIRECT_RE.test(cmd.replace(QUOTED_RE, "''"))) {
+  const bare = cmd.replace(QUOTED_RE, "''");
+  if (WRITES_FILE_RES.some((re) => re.test(cmd)) || REDIRECT_RE.test(bare)) {
     parts.push("New files may fail in the repository root and in folders holding protected or secret files: edit with the Edit tool or write to .scratch/.");
   }
-  if (!registry && COMPOUND_RE.test(cmd) && NETWORK_RES.some((re) => re.test(cmd))) {
+  if (!registry && COMPOUND_RE.test(bare.replace(FD_COPY_RE, " ")) && NETWORK_RES.some((re) => re.test(cmd)) && !UPLOAD_RE.test(cmd)) {
     parts.push("It uses the network: run that part as its own command.");
   }
   return parts.join(" ");

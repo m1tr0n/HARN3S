@@ -6,9 +6,9 @@ import { existsSync, linkSync, mkdirSync, readdirSync, mkdtempSync, readFileSync
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { SEPARATE_BUDGETS, budgetOf, counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
+import { SEPARATE_BUDGETS, budgetOf, counterFile, evaluate as evaluateAgent, filesUnder, maxIsSet, maxSubagents, ownBudgetHolds, userAgentDirs } from "../.claude/hooks/guard-agent.mjs";
 import { REFUSAL_RULES, brokenHookImport, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
-import { appendHookAudit, resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
+import { appendHookAudit, readHookAudit, resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
 import { evaluateCriticGate, lastCommitMs } from "../harness/global/critic-gate.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decide as decideBash, evaluate as evaluateBash, sandboxNote } from "../.claude/hooks/guard-bash.mjs";
@@ -21,7 +21,7 @@ import { CHECKS, changedPaths, configuredTestCommand, planChecks, failureExcerpt
 import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decisions-index.mjs";
 import { createUniversalChecks } from "../scripts/rules-check.mjs";
 import { HOOK_P95_BUDGET_MS, mineTrajectory } from "../scripts/harness-metrics.mjs";
-import { decontaminateHeldoutRepo, extractHeldoutSignatures } from "../scripts/harness-sync.mjs";
+import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "../scripts/harness-sync.mjs";
 import { isolateHarnessHome } from "../scripts/ab-benchmark.mjs";
 
 const ROOT = process.cwd();
@@ -1021,11 +1021,19 @@ describe("External audit 2026-12-07, second wave: patches, StartLine, /proc, Flo
 describe("Optimizer round 2026-12-11", () => {
   const typed = (session, type, n) => ({ session_id: session, tool_name: "Agent", tool_input: { subagent_type: type, description: `job ${n}` } });
   const decisionOf = (out) => out.hookSpecificOutput?.permissionDecision ?? "allow";
+  // The reviewer's own budget needs its protected definition in the project (DECISIONS 2026-12-11, second review).
+  const protectReviewer = (dir) => {
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    mkdirSync(path.join(dir, ".claude", "agents"), { recursive: true });
+    writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), ".claude/agents/reviewer.md\n");
+    writeFileSync(path.join(dir, ".claude", "agents", "reviewer.md"), "---\nname: reviewer\n---\nReview.\n");
+  };
 
   it("gives reviewer and web-fetch their own budgets outside the shared limit", () => withHarnessHome(() => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "agent-budget-"));
     try {
-      const run = (payload, max = 1) => evaluateAgent(payload, dir, { audit: false, max }).output;
+      protectReviewer(dir);
+      const run = (payload, max = 1) => evaluateAgent(payload, dir, { audit: false, max, userDirs: [] }).output;
       assert.equal(decisionOf(run(typed("s", "explorer", 1))), "allow", "the shared budget of 1");
       assert.equal(decisionOf(run(typed("s", "explorer", 2))), "deny", "the shared budget is used up");
       for (let n = 1; n <= SEPARATE_BUDGETS.reviewer; n++) assert.equal(decisionOf(run(typed("s", "reviewer", n))), "allow", `review ${n}`);
@@ -1045,7 +1053,8 @@ describe("Optimizer round 2026-12-11", () => {
   it("reads an older counter file and refuses a separate count it cannot read", () => withHarnessHome(() => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "agent-budget-"));
     try {
-      const run = (payload) => evaluateAgent(payload, dir, { audit: false, max: 4 }).output;
+      protectReviewer(dir);
+      const run = (payload) => evaluateAgent(payload, dir, { audit: false, max: 4, userDirs: [] }).output;
       const file = counterFile(dir, "old");
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, '{"started":4}');
@@ -1231,8 +1240,9 @@ describe("Review findings on the optimizer round 2026-12-11", () => {
   it("a separate budget holds only while no unprotected agent file takes that name", () => withHarnessHome(() => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "agent-names-"));
     const elsewhere = mkdtempSync(path.join(os.tmpdir(), "agent-names-elsewhere-"));
-    const run = (payload, max) => evaluateAgent(payload, dir, { audit: false, max }).output.hookSpecificOutput;
+    const run = (payload, max) => evaluateAgent(payload, dir, { audit: false, max, userDirs: [] }).output.hookSpecificOutput;
     try {
+      put(dir, "docs/PROTECTED.txt", ".claude/agents/reviewer.md\n");
       put(dir, ".claude/agents/reviewer.md", "---\nname: reviewer\ntools: Read, Grep, Glob\n---\nReview.\n");
       assert.deepEqual(budgetOf(typed("s", "reviewer"), 4, dir), { type: "reviewer", max: 2 }, "the protected definition alone");
       assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, dir), { type: "web-fetch", max: 8 }, "no project definition");
@@ -1389,5 +1399,134 @@ describe("Review findings on the optimizer round 2026-12-11", () => {
       const first = readFileSync(path.join(ROOT, file), "utf8").split(/\r?\n/).find((l) => /^import\s/.test(l));
       assert.equal(first, 'import "./helpers/isolated-home.mjs";', file);
     }
+  });
+});
+
+describe("Second review of the optimizer round 2026-12-11", () => {
+  const put = (base, rel, text) => {
+    mkdirSync(path.dirname(path.join(base, rel)), { recursive: true });
+    writeFileSync(path.join(base, rel), text);
+  };
+  const typed = (session, type) => ({ session_id: session, tool_name: "Agent", tool_input: { subagent_type: type } });
+
+  it("an own budget needs only protected project agent files, the type's definition and empty user agent folders", () => {
+    const made = [];
+    const temp = (prefix) => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+      made.push(dir);
+      return dir;
+    };
+    try {
+      const repo = temp("own-budget-");
+      put(repo, "docs/PROTECTED.txt", ".claude/agents/reviewer.md\n.claude/agents/explorer.md\n");
+      put(repo, ".claude/agents/explorer.md", "---\nname: explorer\n---\nSearch.\n");
+      assert.equal(ownBudgetHolds(repo, "reviewer"), false, "no reviewer definition");
+      assert.equal(ownBudgetHolds(repo, "web-fetch"), true, "only protected files");
+      put(repo, ".claude/agents/reviewer.md", "---\nname: reviewer\n---\nReview.\n");
+      assert.equal(ownBudgetHolds(repo, "reviewer"), true, "the protected definition");
+      const users = temp("own-budget-user-");
+      assert.equal(ownBudgetHolds(repo, "web-fetch", { userDirs: [users, path.join(users, "missing")] }), true, "empty and missing user folders");
+      put(users, "nested/web-fetch.md", "---\nname: helper\n---\nx\n");
+      for (const type of ["reviewer", "web-fetch"]) assert.equal(ownBudgetHolds(repo, type, { userDirs: [users] }), false, `${type}: a user agent file`);
+      put(repo, ".claude/agents/helper.md", `---\nname: web-fetch\ndescription: ${"x".repeat(9000)}\ntools: Read, Edit, Write, Bash\n---\nDo the task.\n`);
+      for (const type of ["reviewer", "web-fetch"]) assert.equal(ownBudgetHolds(repo, type), false, `${type}: an unprotected file with a long frontmatter`);
+      assert.deepEqual(budgetOf(typed("s", "web-fetch"), 4, repo), { type: null, max: 4 });
+      assert.deepEqual(filesUnder(path.join(repo, ".claude", "agents")).sort(), ["explorer.md", "helper.md", "reviewer.md"]);
+      assert.deepEqual(filesUnder(path.join(repo, "missing")), []);
+      assert.deepEqual(budgetOf(typed("s", "reviewer"), 4, ROOT, { limitSet: true }), { type: null, max: 4 }, "a set limit covers every type");
+      assert.equal(maxIsSet({ HARNESS_MAX_SUBAGENTS: "4" }), true);
+      for (const env of [{}, { HARNESS_MAX_SUBAGENTS: " " }]) assert.equal(maxIsSet(env), false, JSON.stringify(env));
+      const dirs = userAgentDirs({ CLAUDE_CONFIG_DIR: users });
+      assert.equal(dirs[0], path.join(path.resolve(users), "agents"));
+      assert.equal(dirs.at(-1), path.join(os.homedir(), ".claude", "agents"));
+    } finally {
+      for (const dir of made) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a limit set in the environment counts the reviewer against it, and the refusal says why", () => withHarnessHome((home) => {
+    const hook = path.join(ROOT, ".claude", "hooks", "guard-agent.mjs");
+    const env = { ...process.env, HARNESS_MAX_SUBAGENTS: "1", AGENT_HARNESS_HOME: home, CLAUDE_PROJECT_DIR: ROOT };
+    const call = (type) => {
+      const r = spawnSync(process.execPath, [hook], { input: JSON.stringify(typed("set-limit", type)), env, encoding: "utf8" });
+      return JSON.parse(r.stdout || "{}").hookSpecificOutput;
+    };
+    assert.equal(call("explorer"), undefined, "the first sub-agent fits a limit of 1");
+    const refused = call("reviewer");
+    assert.equal(refused.permissionDecision, "deny");
+    assert.match(refused.permissionDecisionReason, /started 1 sub-agents, the limit is 1 \(HARNESS_MAX_SUBAGENTS\); `reviewer` counts here: its own budget needs HARNESS_MAX_SUBAGENTS unset/);
+    assert.ok(refused.permissionDecisionReason.length <= 400, `${refused.permissionDecisionReason.length} chars`);
+  }));
+
+  it("churn counts a long path through the real audit, and a branch switch or soft reset does not close the window", () => withHarnessHome(() => {
+    const long = "packages/web/src/components/dashboard/widgets/RevenueChart/RevenueChartWidget.test.tsx";
+    const later = new Date(Date.now() + 1000).toISOString();
+    const { dir } = tempRepo({ [long]: "export {};\n" });
+    try {
+      writeFileSync(path.join(dir, long), "export const x = 1;\n");
+      for (let i = 0; i < 6; i++) appendHookAudit({ ts: later, session: "eb5b0174-0555-4601-804e-672d68069c89", shell: "claude-code", hook: "after-docs", tool: "Edit", decision: "allow", reason: "", targetRel: long }, dir);
+      const stored = readHookAudit(dir).map((e) => e.targetRel);
+      assert.ok(stored.length === 6 && stored.every((t) => t.length < 80 && long.slice(0, 80).endsWith(t)), `the audit keeps a tail of the cut path: ${stored[0]}`);
+      assert.deepEqual(evaluateCriticGate({ root: dir }).churnHotspots, [[long, 6]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const short = Array.from({ length: 5 }, () => ({ ts: later, session: "s", hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "a.mjs" }));
+    assert.deepEqual(evaluateCriticGate({ root: ROOT, diffText: "+++ b/lib/a.mjs\n+x\n", changedFiles: ["lib/a.mjs"], auditEvents: short }).churnHotspots, [], "a short path is not taken for a longer one");
+
+    const { dir: repo } = tempRepo({ "src/a.mjs": "export const a = 1;\n" });
+    try {
+      const git = (args, date) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: repo, stdio: "pipe", env: date ? { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } : process.env });
+      const edit = (n) => writeFileSync(path.join(repo, "src", "a.mjs"), `export const a = ${n};\n`);
+      edit(2);
+      git(["commit", "-q", "-am", "first"], "2001-01-01T00:00:00Z");
+      edit(3);
+      git(["commit", "-q", "-am", "second"], "2002-01-01T00:00:00Z");
+      edit(4);
+      for (let i = 0; i < 5; i++) appendHookAudit({ ts: "2001-06-01T00:00:00.000Z", session: "s", hook: "after-docs", tool: "Edit", decision: "allow", targetRel: "src/a.mjs" }, repo);
+      assert.equal(lastCommitMs(repo), Date.parse("2002-01-01T00:00:00Z"));
+      assert.deepEqual(evaluateCriticGate({ root: repo }).churnHotspots, [], "edits before the last commit do not count");
+      git(["switch", "-q", "-c", "fix/a"]);
+      assert.equal(lastCommitMs(repo), Date.parse("2002-01-01T00:00:00Z"), "a branch switch does not move the window");
+      git(["reset", "-q", "--soft", "HEAD~1"]);
+      assert.equal(lastCommitMs(repo), Date.parse("2001-01-01T00:00:00Z"), "a soft reset opens it back to the commit now at HEAD");
+      assert.deepEqual(evaluateCriticGate({ root: repo }).churnHotspots, [["src/a.mjs", 5]]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }));
+
+  it("the network advice skips descriptor copies, quoted ampersands and uploads, and a heredoc arrow is no redirect", () => {
+    const wrap = "node scripts/sandbox-run.mjs --no-net-if-supported -- bash -c 'x'";
+    const NETWORK = /It uses the network/;
+    for (const command of [
+      "curl -T notes.txt https://example.invalid/up 2>&1",
+      'curl -T notes.txt "https://example.invalid/up?a=1&b=2"',
+      "cd out && curl -T notes.txt https://example.invalid/up",
+      "cd out && curl --data-binary @notes.txt https://example.invalid/up",
+      "gh api repos/x 2>&1",
+    ]) {
+      assert.doesNotMatch(sandboxNote("r", command, wrap), NETWORK, command);
+    }
+    assert.match(sandboxNote("r", "node x.mjs 2>&1 && gh api y", wrap), NETWORK, "a real second part still gets the advice");
+    assert.doesNotMatch(sandboxNote("r", "node <<'EOF'\nconst f = (x) => x;\nEOF", wrap), /New files may fail/);
+  });
+
+  it("the held-out scan takes subtest titles but not regex literals, and skill links compare paths without case on Windows and macOS", () => {
+    const repo = mkdtempSync(path.join(os.tmpdir(), "heldout-subtests-"));
+    try {
+      put(repo, "evals/hidden/a.test.mjs", 'test("ledger", async (t) => {\n  await t.test("refuses a transfer that overdraws the account", () => {});\n  const ok = /x/gi.test("a long string argument that is not a test title at all");\n});\n');
+      const titles = extractHeldoutSignatures(repo).sigs.filter((s) => s.kind === "test-title").map((s) => s.value);
+      assert.deepEqual(titles, ["refuses a transfer that overdraws the account"]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+    assert.equal(pathWithin("C:\\Repo\\.agents\\skills\\s", "c:\\repo\\.agents\\skills", "win32"), true);
+    assert.equal(pathWithin("C:\\repo\\.agents\\skills/x", "C:\\repo\\.agents\\skills", "win32"), true);
+    assert.equal(pathWithin("/Users/o/Repo/.agents/skills/s", "/users/o/repo/.agents/skills", "darwin"), true);
+    assert.equal(pathWithin("/Users/o/Repo/.agents/skills/s", "/users/o/repo/.agents/skills", "linux"), false);
+    assert.equal(pathWithin("/repo/.agents/skills", "/repo/.agents/skills/", "linux"), true);
+    assert.equal(pathWithin("/repo/.agents/skills2", "/repo/.agents/skills", "linux"), false, "a sibling with the same start");
+    assert.equal(pathWithin("/repo/.agents/skills\\x", "/repo/.agents/skills", "linux"), false, "a backslash is part of a name outside Windows");
   });
 });
