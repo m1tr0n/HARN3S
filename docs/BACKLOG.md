@@ -37,7 +37,7 @@
 ## Opus 5.5 plan (`docs/PLAN-OPUS-5-5.md`)
 - [x] Phase 1A: `npm run verify`, Stop gate on verify, quiet sensors, plan-mode plan file, `WRITE_BREAKS_HOOK`, SESSION.md at session start (DECISIONS 2026-12-04).
 - [x] Phase 1B (entry B): Claude-first `AGENTS.md`/`CLAUDE.md`/`docs/MODEL-RULES.md`; Gemini routing to `.agents/rules/model-routing.md`; DECISIONS index; CI runs `npm run verify -- --full`.
-- [ ] Windows CI: the red-team benchmark (`bench.ok`) failed once on `main` (run 47328907456) and passed on the next run with the same guards; likely the hook-process latency budget on a slow runner. Print which part of `bench.ok` failed, then decide whether the budget needs a margin on Windows.
+- [ ] Windows CI: the hook-process latency check (F34, p95 ≤ 250 ms over 9 samples) fails on slow runners. It failed once on `main` (run 47328907456) and twice on 2e8d455 (run 48786096751: p50 235 ms and p95 438 ms in the red-team step, then `bench.ok` false in `tests/universal-harness.test.mjs`, where it runs beside other test files); each time a rerun passed. On those runners, steps the change does not touch were 2–5 times slower (setup-node, a rules-check line), and here the old and new trees showed the same hook latency, test CPU time and process count. Owner decision: a margin on Windows, or measuring only in the red-team step (`scripts/ab-benchmark.mjs` is protected).
 - [x] C14: templates follow phase 1; adopt/harness-sync install verify, decisions-index and the Claude agents and build the DECISIONS index.
 - [x] C13: model-surface test with message budgets (`tests/model-surface.test.mjs`: clean steps silent, a refusal ≤ 400 chars, fresh start note ≤ 5,000).
 - [x] Start note capped at 5,000 chars (`START_NOTE_LIMIT`, 2026-12-07).
