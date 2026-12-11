@@ -553,6 +553,9 @@ function claudeUserFolderHit(abs, home, env = process.env) {
     const file = CLAUDE_USER_FILES.find((name) => name.toLowerCase() === rest);
     if (file) return `${label}/${file}`;
     if (CLAUDE_USER_TREES.includes(top)) return `${label}/${top}/`;
+    // A project's auto memory, loaded at that project's session start (owner decision 2026-12-11: auto memory off).
+    // The project folder itself too: a copy or unpack into it can create `memory/`.
+    if (/^projects\/[^/]+(?:\/memory(?:\/.*)?)?$/.test(rest)) return `${label}/projects/*/memory/`;
   }
   const cache = env.CLAUDE_CODE_PLUGIN_CACHE_DIR ? norm(env.CLAUDE_CODE_PLUGIN_CACHE_DIR) : null;
   return cache && (abs === cache || abs.startsWith(`${cache}/`)) ? "$CLAUDE_CODE_PLUGIN_CACHE_DIR/" : null;

@@ -8,7 +8,7 @@ Updated: 2026-12-11
 - External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
 - Second wave (step A, DECISIONS "Second wave from the external audit", ad2242c): Codex patches, private `/proc`, Floor Guard approval by dated entry, zcode parity, v5.5, pinned adopt actions, `compat` CI job, lazy agy-adapter.
 - Step B (DECISIONS "Fallback write guard for a self-locked guard-docs"): the Write/Edit hook runs `guard-docs-entry.mjs`; a last-known-good `lkg-write-guard.mjs` outside the repository repairs only a named, parseable hook module when guard-docs cannot answer.
-- Optimizer round 2026-12-11 (DECISIONS of that date and its two review entries): own budgets for `reviewer` (2) and `web-fetch` (8), churn since the last commit, precise sandbox note, rules-check edit phase, tests off the live audit, latency per hook, held-out scan of `evals/hidden` (4f7e547, da7f4ad, 46ec137); no third review (budget, BACKLOG).
+- Optimizer round 2026-12-11 (DECISIONS of that date and two review entries; 4f7e547, da7f4ad, 46ec137): own budgets for `reviewer` (2) and `web-fetch` (8), precise sandbox note, tests off the live audit, held-out scan of `evals/hidden`.
 - Claude Code's user folder (DECISIONS of that title): the shell may not write what Claude Code loads in every project; relative paths follow `cd`; download, clone and unpack tools count as writes.
 - 2026-12-11 (DECISIONS "Sandbox path, foreign instructions, …", owner's /goal): sandbox wrapper works from any directory; note on third-party code inside the project; `claude mcp add`/`plugin install` refused; managed policy and bulk home writes refused; rule check 21 "agent setup"; F34 paired with a bare node start. No reviewer run (budget). CI 48809069608 green on 3 OSes; `main` at dd58e5a. Ideas from 12 external repositories in BACKLOG.
 
@@ -16,7 +16,8 @@ Updated: 2026-12-11
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays: the harness refuses remote deletes; it holds only f5eb2f8, already reverted.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
-- Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals; auto memory (keep, or refuse shell writes and switch it off); which external-repository ideas to take (BACKLOG).
+- Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals.
+- Owner chose (2026-12-11): auto memory off (done, DECISIONS of that title); then external ideas 1–3 in order: known gaps as tests, growth budget, learned facts.
 - Optional owner step: delete `~/.agent-harness/audit/` for clean metrics; logs from before 2026-12-11 hold test events.
 
 ## ⏸ Blocker

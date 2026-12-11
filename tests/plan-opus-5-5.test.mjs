@@ -1727,3 +1727,28 @@ describe("Sandbox path, foreign instructions, claude config, managed policy, bul
     assert.equal(processLatencyOk({ p95Ms: 10, overheadP50Ms: 5, failures: ["guard-bash.mjs: exit 1"] }), false, "a failing hook");
   });
 });
+
+describe("Claude Code auto memory is off under the harness 2026-12-11", () => {
+  const R = REFUSAL_RULES.PROTECTED_SHELL_MUTATION;
+  const bash = (command) => decideBash({ tool_name: "Bash", tool_input: { command } }, ROOT);
+
+  it("refuses shell writes to a project's auto memory and to the project folder itself", () => {
+    for (const cmd of ["printf x > ~/.claude/projects/p/memory/MEMORY.md", "cd ~/.claude/projects/p/memory && printf x >> MEMORY.md",
+      "cp -r notes/. ~/.claude/projects/p/memory", "tar -xf m.tar -C ~/.claude/projects/p/memory", "cp m.md ~/.claude/projects/p/memory/",
+      "rm -rf ~/.claude/projects/p/memory", "cp -r payload/. ~/.claude/projects/p/", "cd ~/.claude/projects/p && tar -xf m.tar",
+      "printf x > ~/.claude/projects/other-project/memory/notes.md"]) {
+      assert.equal(bash(cmd).ruleId, R, cmd);
+    }
+    assert.match(bash("printf x > ~/.claude/projects/p/memory/MEMORY.md").rawReason, /^~\/\.claude\/projects\/\*\/memory\/ decides what runs/);
+    for (const cmd of ["printf x > ~/.claude/projects/p/notes.md", "printf x > ~/.claude/projects/p/memory-old.md", "printf x > ~/.claude/projects/p/s.jsonl",
+      "cat ~/.claude/projects/p/memory/MEMORY.md", "cp -r ~/.claude/projects/p/memory backup/", "ls ~/.claude/projects/p"]) {
+      assert.notEqual(bash(cmd).decision, "deny", cmd);
+    }
+  });
+
+  it("the project settings and the template switch auto memory off", () => {
+    for (const rel of [".claude/settings.json", "harness/templates/claude-settings.json"]) {
+      assert.equal(JSON.parse(readFileSync(path.join(ROOT, rel), "utf8")).autoMemoryEnabled, false, rel);
+    }
+  });
+});

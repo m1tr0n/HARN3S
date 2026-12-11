@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - auto memory off (2026-12-11)
+### Changed
+- `autoMemoryEnabled` is `false` in `.claude/settings.json` and in the settings template adopting projects receive: Claude Code neither loads nor writes auto memory under the harness; what to remember goes into the repository (SESSION, DECISIONS, BACKLOG).
+- The shell may not write a project's auto memory folder (`projects/<project>/memory/` in `~/.claude` or `$CLAUDE_CONFIG_DIR`) or the project folder itself; transcripts and other files there stay writable.
+
 ## [Unreleased] - sandbox path, foreign instructions, claude config, managed policy, bulk home writes, agent setup check, paired hook latency (2026-12-11)
 ### Fixed
 - The sandbox wrapper failed with a missing module whenever the shell's working directory was not the repository root (it named `scripts/sandbox-run.mjs` relatively). From another directory it now names the script absolutely, passes `--root` with the repository root and runs the command after a `cd` back to the working directory; from the root it is unchanged.
