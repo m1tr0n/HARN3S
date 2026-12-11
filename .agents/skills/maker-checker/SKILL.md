@@ -1,6 +1,6 @@
 ---
 name: maker-checker
-description: Zero-context Goldfish Critic & Disprove-First verification rubric for specs and code diffs.
+description: Review a spec, design or finished diff in a fresh context before merging high-impact work, when no host reviewer agent covers it.
 ---
 
 # Maker-Checker (Goldfish Critic & Disprove-First Verifier)

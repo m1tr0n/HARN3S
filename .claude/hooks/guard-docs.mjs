@@ -100,11 +100,11 @@ export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     reason = [
       refusal.reason,
       "",
-      "MODEL-RULES §14 — a protected file changes only with an explicit diff, the",
+      "AGENTS.md, protected files: a protected file changes only with an explicit diff, the",
       "owner's yes, and a dated DECISIONS entry in the same change. Do these first:",
       "",
       "  1. Read the target file and check docs/DECISIONS.md to ensure no closed decision is violated.",
-      `  2. Append a dated entry (\`## YYYY-MM-DD — ...\`) to ${DECISIONS}: Decision / Why / Rejected alternatives / Status.`,
+      `  2. Append a dated entry (\`## YYYY-MM-DD — ...\`) to ${DECISIONS}: Decision / Why / Rejected alternatives / Verified by / Status (MODEL-RULES §4).`,
       "  3. Confirm the owner approved the change.",
       "",
       "The write is allowed as soon as the dated entry exists in docs/DECISIONS.md.",

@@ -75,3 +75,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-11 — An A/A noise band for ab-benchmark latency · active · `.scratch/latency-aa.json`, `scripts/ab-benchmark.mjs`
 - 2026-12-11 — One hook event schema for other agents · active · `.claude/hooks/host-adapter.mjs`, `.github/CODEOWNERS`, `docs/HOOK-EVENTS.md`, `docs/PROTECTED.txt`, `harness/global/host-events.mjs`, `host-adapter.mjs`
 - 2026-12-11 — Hook messages said once per session · active · `.claude/hooks/after-docs.mjs`, `.claude/hooks/guard-bash.mjs`, `.claude/hooks/handoff.mjs`, `.claude/hooks/session-start.mjs`, `audit.mjs`, `docs/SESSION.md`, `harness/global/audit.mjs`, `scripts/verify.mjs`
+- 2026-12-11 — Prompt audit of the instruction files · active · `.claude/hooks/guard-docs.mjs`, `AGENTS.md`, `CLAUDE.md`, `docs/MODEL-RULES.md`, `docs/PROMPT-AUDIT-2026-12-11.md`, `docs/PROTECTED.txt`, `harness/templates/CLAUDE.md`, `harness/templates/docs/PROTECTED.txt`

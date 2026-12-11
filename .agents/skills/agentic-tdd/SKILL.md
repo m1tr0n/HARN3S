@@ -1,6 +1,6 @@
 ---
 name: agentic-tdd
-description: Agentic Test-Driven Development (Vertical Slice Red-Green-Refactor + Floor Guard).
+description: Test-first loop for a feature, bug fix or guard: a failing test, the least code that passes it, then Floor Guard and the rule checks.
 ---
 
 # Agentic TDD (Vertical Slice Protocol)

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - prompt audit of the instruction files (2026-12-11)
+### Changed
+- `docs/PROMPT-AUDIT-2026-12-11.md`: audit of `CLAUDE.md`, `AGENTS.md`, `MODEL-RULES`, the agents and the skills with the prompt-audit guide; 12 findings, 8 applied, 3 left to the owner, 1 kept.
+- `CLAUDE.md` (and its template) asks for a line when a new part of the task starts.
+- The guard-docs refusal, `docs/PROTECTED.txt` and the protected-doc-change skill cite `AGENTS.md` and MODEL-RULES §4 instead of a missing §14; the refusal lists Verified by; the skill says the pending entry must name the path.
+- The harness-optimizer skill drops paper citations, version labels and LaTeX and names an existing `AGENTS.md` section; `agentic-tdd` and `maker-checker` say when to use them; version pins left the skill descriptions.
+
 ## [Unreleased] - hook messages said once (2026-12-11)
 ### Changed
 - The sandbox note is whole on the first sandboxed command of a session; later commands get one short line with the reason and the network mode. The advice about new files comes once; the advice to split off a network part comes every time it applies.

@@ -1,5 +1,5 @@
 interface:
   display_name: "maker-checker"
-  short_description: "Zero-context Goldfish Critic & Disprove-First verification rubric for specs and code diffs."
+  short_description: "Review a spec, design or finished diff in a fresh context before merging high-impact work, when no host reviewer agent c"
 policy:
   allow_implicit_invocation: true

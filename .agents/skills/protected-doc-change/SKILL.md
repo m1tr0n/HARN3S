@@ -1,14 +1,14 @@
 ---
 name: protected-doc-change
 disable-model-invocation: true
-description: Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md (Universal OO-Harness v5.2+ / https://github.com/m1tr0n/HARN3S.git).
+description: Procedure for editing any file listed in docs/PROTECTED.txt and recording owner decisions in docs/DECISIONS.md.
 ---
 
 # Changing a Protected Document
 
-Specifications, rule checks, and the harness itself are protected in `docs/PROTECTED.txt` (synced with Universal OO-Harness v5.2+ from `https://github.com/m1tr0n/HARN3S.git`). `docs/PROTECTED.txt` includes itself and `scripts/rules-check.mjs` so an agent cannot pass a failing check by editing the check or removing a path from the protected list.
+Specifications, rule checks, and the harness itself are protected in `docs/PROTECTED.txt`. `docs/PROTECTED.txt` includes itself and `scripts/rules-check.mjs` so an agent cannot pass a failing check by editing the check or removing a path from the protected list.
 
-## The Rule (`MODEL-RULES §14`)
+## The Rule (`AGENTS.md`, protected files; entry format in `MODEL-RULES` §4)
 
 A file listed in `docs/PROTECTED.txt` changes only with:
 1. **An explicit diff or proposal shown to the owner**,
@@ -16,7 +16,7 @@ A file listed in `docs/PROTECTED.txt` changes only with:
 3. **A dated entry in `docs/DECISIONS.md` in the same change.**
 
 Mechanical guards enforce step 3:
-- **PreToolUse (`guard-docs.mjs`):** Blocks `Edit` / `Write` to any path in `docs/PROTECTED.txt` unless `git diff HEAD -- docs/DECISIONS.md` already contains a new dated heading (`+## YYYY-MM-DD — ...`) with `- **Decision:**`, `- **Why:**`, and `- **Status:**`.
+- **PreToolUse (`guard-docs.mjs`):** Blocks `Edit` / `Write` to any path in `docs/PROTECTED.txt` unless `git diff HEAD -- docs/DECISIONS.md` already contains a new dated heading (`+## YYYY-MM-DD — ...`) with `- **Decision:**`, `- **Why:**`, and `- **Status:**`, and that pending entry names the path (or its directory as `dir/*`). A path named anywhere in the pending entry counts as approved, so name only the paths the change edits.
 - **PostToolUse / Pre-Commit (`scripts/rules-check.mjs` + `.githooks/pre-commit`):** Fails if any protected file is modified without `docs/DECISIONS.md` also being modified.
 
 ## Required Entry Shape in `docs/DECISIONS.md`

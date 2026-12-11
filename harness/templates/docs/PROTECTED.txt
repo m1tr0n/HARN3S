@@ -1,4 +1,4 @@
-# Protected files (MODEL-RULES §14).
+# Protected files (AGENTS.md, "Protected files"; entry format in MODEL-RULES §4).
 #
 # Changing any of these requires an explicit diff, the owner's yes, and an
 # entry in docs/DECISIONS.md in the same change. `rules:check` enforces the last part.

@@ -1,7 +1,7 @@
 ---
 name: port-harness
 disable-model-invocation: true
-description: Port or verify the universal OO-Harness v5.2+ (synced from https://github.com/m1tr0n/HARN3S.git) across Claude Code, Antigravity 2.0, ZCode, Codex CLI, and Cursor.
+description: Port or verify the harness (upstream https://github.com/m1tr0n/HARN3S.git) across Claude Code, Antigravity 2.0, ZCode, Codex CLI, and Cursor.
 ---
 
 # Porting & Wiring the Universal OO-Harness
