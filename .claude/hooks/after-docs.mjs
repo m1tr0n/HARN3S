@@ -165,7 +165,8 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
   if (!args) return emit(null);
 
   try {
-    execFileSync(process.execPath, args, {
+    // `--phase edit` leaves out commit-time rules (SESSION.md freshness); an older checker ignores it.
+    execFileSync(process.execPath, [...args, "--phase", "edit"], {
       cwd: root,
       stdio: "pipe",
       timeout: 15_000,
@@ -184,7 +185,8 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
           `Run \`npm run rules:check\` by hand.${out ? `\n${out.slice(-400)}` : ""}`
       );
     }
-    return emit(`rules:check is RED after editing ${rel} — fix it now rather than at commit time:\n${failing}`);
+    // The checks cover the whole tree, so a failure may predate this edit: do not blame the edited file.
+    return emit(`rules:check has failing checks after editing ${rel}; they may predate this edit. Fix them before committing:\n${failing}`);
   }
 }
 

@@ -1,4 +1,5 @@
 // Regression tests for the fixes from docs/AUDIT-2026-12-03.md (one `it` per finding).
+import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decide as decideBash, evaluate as evaluateBash } from "../.claude/hooks/guard-bash.mjs";

@@ -371,9 +371,26 @@ export function checkShellSyntax({ root = process.cwd(), diffText = "", changedF
   return { ok: errors.length === 0, available, checked, errors };
 }
 
-function computeChurnHotspots(events, root) {
+/** Time of the last commit in `root` in ms, or null without git or a commit. */
+function lastCommitMs(root) {
+  try {
+    const out = execFileSync("git", ["log", "-1", "--format=%cI"], { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 10_000 }).trim();
+    const ms = Date.parse(out);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Files edited at least CHURN_THRESHOLD times in one session. With `files`, only those paths count
+ * (the diff under review); with `sinceMs`, only edits at or after that time (the last commit), so
+ * earlier, committed work does not escalate every later review (DECISIONS 2026-12-11).
+ */
+function computeChurnHotspots(events, root, { files = null, sinceMs = null } = {}) {
   const counts = new Map();
   const wsRoot = path.resolve(root);
+  const inDiff = Array.isArray(files) ? new Set(files.map((f) => normRel(f).toLowerCase())) : null;
   for (const ev of events || []) {
     if (!ev || typeof ev !== "object") continue;
     const hook = String(ev.hook || "").toLowerCase();
@@ -385,8 +402,13 @@ function computeChurnHotspots(events, root) {
     const isEdit =
       ev.isEdit === true || (!isGuard && decision !== "deny" && (hook === "after-docs" || EDIT_TOOL_RE.test(tool) || (!hook && !tool)));
     if (!isEdit) continue;
+    if (sinceMs !== null) {
+      const at = Date.parse(String(ev.ts ?? ""));
+      if (!Number.isFinite(at) || at < sinceMs) continue;
+    }
     const abs = path.resolve(wsRoot, String(rawTarget).replace(/\\/g, "/"));
     const rel = isWithinRoot(wsRoot, abs) ? path.relative(wsRoot, abs).split(path.sep).join("/") : normRel(rawTarget);
+    if (inDiff && !inDiff.has(rel.toLowerCase())) continue;
     const key = `${ev.session || "default"}::${rel}`;
     counts.set(key, { rel, count: (counts.get(key)?.count || 0) + 1 });
   }
@@ -664,7 +686,8 @@ export function evaluateCriticGate({
       events = [];
     }
   }
-  const churnHotspots = computeChurnHotspots(events, wsRoot);
+  // The live audit spans every session: count only this diff's files, edited since the last commit.
+  const churnHotspots = computeChurnHotspots(events, wsRoot, { files, sinceMs: Array.isArray(auditEvents) ? null : lastCommitMs(wsRoot) });
   const unwrappedBypassCount = events.filter((e) => e?.sandboxMode === "unwrapped-env").length;
   let perceptor = null;
   try {

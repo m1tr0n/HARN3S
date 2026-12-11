@@ -1,4 +1,5 @@
 // C10 of docs/PLAN-OPUS-5-5.md: the eval scaffolding works without any model call.
+import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { spawnSync } from "node:child_process";

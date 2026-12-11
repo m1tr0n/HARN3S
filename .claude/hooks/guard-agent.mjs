@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // PreToolUse guard for Claude Code `Agent|Task` (docs/PLAN-OPUS-5-5.md, C8). Each sub-agent re-reads
 // context and its report comes back into this one, so delegation multiplies cost; the harness caps
-// sub-agents per session at HARNESS_MAX_SUBAGENTS (default 4). The count lives in the harness state
+// sub-agents per session at HARNESS_MAX_SUBAGENTS (default 4); `reviewer` and `web-fetch` have their
+// own budgets (SEPARATE_BUDGETS). The count lives in the harness state
 // directory and is checked and raised under its file lock; a lock that cannot be taken or a count
 // that cannot be read or kept is a refusal, so parallel calls cannot overshoot.
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
@@ -26,33 +27,56 @@ export function maxSubagents(env = process.env) {
   return /^\d{1,4}$/.test(raw) ? Number(raw) : DEFAULT_MAX_SUBAGENTS;
 }
 
+/**
+ * Sub-agent types with their own per-session budget outside `HARNESS_MAX_SUBAGENTS` (DECISIONS
+ * 2026-12-11): the review that `npm run verify` asks for, and `web-fetch`, which stands in for a
+ * page-reading tool on some hosts and does not re-read this conversation.
+ */
+export const SEPARATE_BUDGETS = Object.freeze({ reviewer: 2, "web-fetch": 8 });
+
+/** The budget a call counts against: its type's own or the shared one. A shared limit of 0 turns every sub-agent off. */
+export function budgetOf(payload = {}, max = maxSubagents()) {
+  const type = String(payload?.tool_input?.subagent_type ?? "").trim();
+  if (!Object.hasOwn(SEPARATE_BUDGETS, type)) return { type: null, max };
+  return { type, max: max === 0 ? 0 : SEPARATE_BUDGETS[type] };
+}
+
 export const counterFile = (root, sessionId) => path.join(resolveStateDir(root), `subagents-${safeSessionKey(sessionId)}.json`);
 
-/** Pure verdict for a session that has already started `started` sub-agents. */
-export function decide(payload = {}, started = 0, max = maxSubagents()) {
+/** Pure verdict for a session that has already started `started` sub-agents of the budget `type` (null: the shared one). */
+export function decide(payload = {}, started = 0, max = maxSubagents(), type = null) {
   const sessionId = payload?.session_id || "default";
   const agent = String(payload?.tool_input?.subagent_type ?? payload?.tool_input?.description ?? "").slice(0, 60);
   if (started < max) return { decision: "allow", sessionId, agent, started };
+  const limit = type
+    ? `this session has started ${started} \`${type}\` sub-agents, the limit for that type is ${max}`
+    : `this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS)`;
   return {
     decision: "deny",
     ruleId: REFUSAL_RULES.SUBAGENT_LIMIT,
     sessionId,
     agent,
     started,
-    reason: reasonFor(`this session has started ${started} sub-agents, the limit is ${max} (HARNESS_MAX_SUBAGENTS); finish the work in this context`),
+    reason: reasonFor(`${limit}; finish the work in this context`),
   };
 }
 
 /** Tools that start a sub-agent; anything else the matcher sends is let through uncounted. */
 export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task"]);
 
-/** Reads the count: 0 when the file is absent, otherwise a whole number ≥ 0 or a thrown error. */
+/**
+ * Reads the counts: 0 when the file is absent, otherwise whole numbers ≥ 0 or a thrown error.
+ * `started` is the shared budget; `byType` holds the separate ones (absent in older files).
+ */
 function readStarted(file) {
-  if (!existsSync(file)) return { prev: {}, started: 0 };
+  if (!existsSync(file)) return { prev: {}, started: 0, byType: {} };
   const prev = JSON.parse(readFileSync(file, "utf8"));
+  const whole = (n) => Number.isInteger(n) && n >= 0;
+  const isMap = (o) => Boolean(o) && typeof o === "object" && !Array.isArray(o);
   const started = prev?.started ?? 0;
-  if (!prev || typeof prev !== "object" || Array.isArray(prev) || !Number.isInteger(started) || started < 0) throw new Error("bad sub-agent counter");
-  return { prev, started };
+  const byType = prev?.byType === undefined ? {} : prev.byType;
+  if (!isMap(prev) || !whole(started) || !isMap(byType) || !Object.values(byType).every(whole)) throw new Error("bad sub-agent counter");
+  return { prev, started, byType };
 }
 
 /** Checks and raises the count under the counter's lock; null when the count cannot be kept. */
@@ -61,11 +85,14 @@ function countUnderLock(file, payload, max, lockTimeoutMs) {
   const token = acquireLock(lockPath, lockTimeoutMs);
   if (!token) return null;
   try {
-    const { prev, started } = readStarted(file);
-    const verdict = decide(payload, started, max);
+    const { prev, started, byType } = readStarted(file);
+    const budget = budgetOf(payload, max);
+    const used = budget.type ? byType[budget.type] ?? 0 : started;
+    const verdict = decide(payload, used, budget.max, budget.type);
     if (verdict.decision !== "allow") return verdict;
-    writeAtomicJson(file, { ...prev, started: started + 1 });
-    return readStarted(file).started === started + 1 ? verdict : null;
+    writeAtomicJson(file, budget.type ? { ...prev, started, byType: { ...byType, [budget.type]: used + 1 } } : { ...prev, started: started + 1 });
+    const after = readStarted(file);
+    return (budget.type ? after.byType[budget.type] : after.started) === used + 1 ? verdict : null;
   } catch {
     return null;
   } finally {

@@ -91,6 +91,9 @@ export function createUniversalChecks(root = ROOT) {
     },
     {
       name: "SESSION.md was updated no earlier than the last commit",
+      // A commit-time rule: SESSION.md is updated at the end of the work, so `--phase edit` (the
+      // after-docs hook) skips it instead of reporting it after every edit (DECISIONS 2026-12-11).
+      phase: "commit",
       run: () => {
         const s = read("docs/SESSION.md");
         const stamp = s.match(/^Updated:\s*(\d{4}-\d{2}-\d{2})/m)?.[1];
@@ -393,11 +396,12 @@ export async function loadProjectChecks(root = ROOT) {
   });
 }
 
-export async function runAllChecks(root = ROOT, { json = false } = {}) {
+export async function runAllChecks(root = ROOT, { json = false, phase = "all" } = {}) {
   const wsRoot = path.resolve(root);
   const universal = wsRoot === path.resolve(ROOT) ? UNIVERSAL_CHECKS : createUniversalChecks(wsRoot);
   const project = await loadProjectChecks(wsRoot);
-  const checks = [...universal, ...project];
+  // `phase: "edit"` (after one file edit) leaves out the checks marked `phase: "commit"`.
+  const checks = [...universal, ...project].filter((c) => phase !== "edit" || c.phase !== "commit");
 
   let failed = 0;
   const resultsJSON = { status: "success", errors: [] };
@@ -436,6 +440,8 @@ if (isCliEntry) {
   const argv = process.argv.slice(2);
   const rootIdx = argv.indexOf("--root");
   const cliRoot = rootIdx !== -1 && rootIdx + 1 < argv.length ? path.resolve(argv[rootIdx + 1]) : ROOT;
-  const { failed } = await runAllChecks(cliRoot, { json: argv.includes("--json") });
+  const phaseIdx = argv.indexOf("--phase");
+  const phase = phaseIdx !== -1 && argv[phaseIdx + 1] === "edit" ? "edit" : "all";
+  const { failed } = await runAllChecks(cliRoot, { json: argv.includes("--json"), phase });
   if (failed > 0) process.exit(1);
 }

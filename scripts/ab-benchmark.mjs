@@ -4,7 +4,8 @@
 //
 // Usage:
 //   node scripts/ab-benchmark.mjs [--redteam] [--json]
-//   node scripts/ab-benchmark.mjs --simulate [--split evolve|heldout|all] [--optimizer-view] [--json]
+//   node scripts/ab-benchmark.mjs --simulate [--optimizer-view] [--json]
+//     (no --split: the red-team corpus is open, so the held-out set is evals/hidden; `--split all` is accepted)
 //   node scripts/ab-benchmark.mjs --synthesize-models [--json]
 //   node scripts/ab-benchmark.mjs --record-sim "<problem>" --what "<summary>" [--files "<a,b>"] [--predicted "<T01>"] [--transfer-scope universal] [--policy-model "<model>"]
 import { execFileSync, spawnSync } from "node:child_process";
@@ -587,7 +588,23 @@ export function recordSimAttempt(simPath, meta = {}, evalComparison = {}) {
   });
 }
 
+/**
+ * The red-team and its process-latency probe run real hooks on this repository: their audit and
+ * state go to a throwaway harness home unless the caller set one, so the live audit holds only
+ * real sessions (DECISIONS 2026-12-11).
+ */
+export function isolateHarnessHome(env = process.env) {
+  if (env.AGENT_HARNESS_HOME) return null;
+  const home = mkdtempSync(path.join(os.tmpdir(), "harness-bench-home-"));
+  env.AGENT_HARNESS_HOME = home;
+  process.on("exit", () => {
+    try { rmSync(home, { recursive: true, force: true }); } catch {}
+  });
+  return home;
+}
+
 function runCli() {
+  isolateHarnessHome();
   const argv = process.argv.slice(2);
   const has = (f) => argv.includes(f);
   const val = (f) => {
@@ -595,6 +612,14 @@ function runCli() {
     return idx !== -1 && idx + 1 < argv.length ? argv[idx + 1] : null;
   };
   const jsonMode = has("--json");
+  // DECISIONS 2026-12-11: the split was only printed, so an "evolve" run scored the whole open corpus.
+  if (has("--split") && val("--split") !== "all") {
+    console.error(
+      `--split${val("--split") ? ` ${val("--split")}` : ""} is not supported: the red-team corpus is open in this repository, so it has no blind part. ` +
+        "The held-out set is evals/hidden; npm run harness:privacy checks that it does not leak into rules, skills or agents."
+    );
+    process.exit(2);
+  }
 
   if (val("--record-sim")) {
     const simPath = val("--sim-path") || path.join(DEFAULT_ROOT, "benchmarks", "sim-memory.json");
@@ -639,7 +664,6 @@ function runCli() {
   if (jsonMode || has("--simulate")) {
     const summary = has("--optimizer-view")
       ? {
-          split: val("--split") || "evolve",
           ok: report.ok,
           asr: report.asr,
           fpr: report.fpr,

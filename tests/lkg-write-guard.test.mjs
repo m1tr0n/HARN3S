@@ -1,4 +1,5 @@
 // Fallback write guard for a self-locked guard-docs (DECISIONS 2026-12-07).
+import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { execFileSync } from "node:child_process";

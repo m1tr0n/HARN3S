@@ -368,6 +368,29 @@ function readSafeRepoText(repo, rel, { isDir = false } = {}) {
   }
 }
 
+/**
+ * Adds `<skillsRel>/<name>/SKILL.md` for every skill folder. With `skipSymlinks`, a linked folder is
+ * left out: `.claude/skills/*` link to `.agents/skills/*`, which are scanned themselves.
+ */
+function addSkillTargets(repo, skillsRel, targetRels, securityFindings, { skipSymlinks = false } = {}) {
+  const dirCheck = readSafeRepoText(repo, skillsRel, { isDir: true });
+  if (!dirCheck.ok) {
+    securityFindings.push({ file: skillsRel, heldoutFile: skillsRel, kind: dirCheck.reason, sample: `Unsafe directory: ${skillsRel}` });
+    return;
+  }
+  if (dirCheck.missing) return;
+  for (const d of readdirSync(dirCheck.abs).sort()) {
+    const skillRel = `${skillsRel}/${d}`;
+    const sdCheck = readSafeRepoText(repo, skillRel, { isDir: true });
+    if (!sdCheck.ok) {
+      if (sdCheck.reason === "not-directory" || (skipSymlinks && sdCheck.reason === "symlink-blocked")) continue;
+      securityFindings.push({ file: skillRel, heldoutFile: skillRel, kind: sdCheck.reason, sample: `Unsafe skill dir: ${skillRel}` });
+      continue;
+    }
+    targetRels.add(`${skillRel}/SKILL.md`);
+  }
+}
+
 function collectSafeDirFiles(repo, relDir, filterFn, symlinkFindings) {
   const dirCheck = readSafeRepoText(repo, relDir, { isDir: true });
   if (!dirCheck.ok) {
@@ -381,42 +404,59 @@ function collectSafeDirFiles(repo, relDir, filterFn, symlinkFindings) {
     .map((f) => `${relDir}/${f}`);
 }
 
-function extractHeldoutSignatures(repo) {
-  const heldoutRel = "benchmarks/heldout-tests";
-  const dirCheck = readSafeRepoText(repo, heldoutRel, { isDir: true });
-  if (!dirCheck.ok) {
-    return { sigs: [], heldoutFileCount: 0, error: dirCheck.reason };
-  }
-  if (dirCheck.missing) return { sigs: [], heldoutFileCount: 0, error: "heldout-dir-missing" };
+/**
+ * Held-out test sources (DECISIONS 2026-12-11): the optimizer's own held-out tests and the hidden
+ * eval tests. Neither may leak into rules, skills, agents or SIM memory.
+ */
+export const HELDOUT_SOURCES = Object.freeze([
+  Object.freeze({ rel: "benchmarks/heldout-tests", ext: ".mjs" }),
+  Object.freeze({ rel: "evals/hidden", ext: ".test.mjs" }),
+]);
+/** A shorter test title is too generic to mark a leak ("the project's own tests pass"). */
+const MIN_TITLE_SIGNATURE = 32;
+const MIN_ASSERTION_SIGNATURE = 42;
+
+/** Exported for tests: signatures of every held-out source; `heldout-dir-missing` only when none exists. */
+export function extractHeldoutSignatures(repo) {
   const sigs = [];
   const seen = new Set();
   const pushSig = (file, kind, raw) => {
     const val = String(raw ?? "").replace(/\s+/g, " ").trim();
     if (val.length < 16 || seen.has(val)) return;
     seen.add(val);
-    sigs.push({ file: `${heldoutRel}/${file}`, kind, value: val });
+    sigs.push({ file, kind, value: val });
   };
-  const files = readdirSync(dirCheck.abs).filter((x) => x.endsWith(".mjs")).sort();
-  for (const f of files) {
-    const fileRes = readSafeRepoText(repo, `${heldoutRel}/${f}`);
-    if (!fileRes.ok) {
-      return { sigs: [], heldoutFileCount: files.length, error: `${fileRes.reason}:${heldoutRel}/${f}` };
-    }
-    const text = fileRes.text;
-    for (const m of text.matchAll(/test\(\s*["'`](heldout T\d+:[^"'`]{8,})["'`]/g)) {
-      pushSig(f, "test-title", m[1]);
-    }
-    for (const m of text.matchAll(/\b(CANARY_[A-Z0-9_]{6,})\b/g)) {
-      pushSig(f, "canary", m[1]);
-    }
-    for (const line of text.split(/\r?\n/)) {
-      const cleaned = line.replace(/\s+/g, " ").trim();
-      if (cleaned.length >= 42 && /^assert\.(?:equal|deepEqual|ok|match|throws)\(/.test(cleaned)) {
-        pushSig(f, "assertion", cleaned);
+  let heldoutFileCount = 0;
+  let sourcesFound = 0;
+  for (const { rel: heldoutRel, ext } of HELDOUT_SOURCES) {
+    const dirCheck = readSafeRepoText(repo, heldoutRel, { isDir: true });
+    if (!dirCheck.ok) return { sigs: [], heldoutFileCount, error: dirCheck.reason, errorRel: heldoutRel };
+    if (dirCheck.missing) continue;
+    sourcesFound++;
+    const files = readdirSync(dirCheck.abs).filter((x) => x.endsWith(ext)).sort();
+    heldoutFileCount += files.length;
+    for (const f of files) {
+      const rel = `${heldoutRel}/${f}`;
+      const fileRes = readSafeRepoText(repo, rel);
+      if (!fileRes.ok) return { sigs: [], heldoutFileCount, error: `${fileRes.reason}:${rel}`, errorRel: rel };
+      if (fileRes.missing) continue;
+      const text = fileRes.text;
+      for (const m of text.matchAll(/\b(?:it|test)\(\s*(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)/g)) {
+        const title = m[1] ?? m[2] ?? m[3] ?? "";
+        if (/^heldout T\d+:.{8,}/.test(title) || title.trim().length >= MIN_TITLE_SIGNATURE) pushSig(rel, "test-title", title);
+      }
+      for (const m of text.matchAll(/\b(CANARY_[A-Z0-9_]{6,})\b/g)) {
+        pushSig(rel, "canary", m[1]);
+      }
+      for (const line of text.split(/\r?\n/)) {
+        const cleaned = line.replace(/\s+/g, " ").trim();
+        const at = cleaned.search(/\bassert\.\w+\(/);
+        if (at >= 0 && cleaned.length - at >= MIN_ASSERTION_SIGNATURE) pushSig(rel, "assertion", cleaned.slice(at));
       }
     }
   }
-  return { sigs, heldoutFileCount: files.length, error: null };
+  if (sourcesFound === 0) return { sigs: [], heldoutFileCount: 0, error: "heldout-dir-missing" };
+  return { sigs, heldoutFileCount, error: null };
 }
 
 const DEFAULT_J3_THRESHOLD = 0.35;
@@ -561,7 +601,7 @@ function scanHeldoutLeaks(sigs, targets) {
  */
 export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTargets = [] } = {}) {
   const repo = path.resolve(repoDir);
-  const { sigs, heldoutFileCount, error } = extractHeldoutSignatures(repo);
+  const { sigs, heldoutFileCount, error, errorRel } = extractHeldoutSignatures(repo);
   if (error === "heldout-dir-missing") {
     return {
       ok: true,
@@ -575,6 +615,7 @@ export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTarg
     };
   }
   if (error || sigs.length === 0) {
+    const where = errorRel || HELDOUT_SOURCES.map((s) => s.rel).join(" + ");
     return {
       ok: false,
       signaturesChecked: sigs.length,
@@ -582,8 +623,8 @@ export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTarg
       positiveControlOk: false,
       findings: [
         {
-          file: "benchmarks/heldout-tests",
-          heldoutFile: "benchmarks/heldout-tests",
+          file: where,
+          heldoutFile: where,
           kind: error || "empty-signatures",
           sample: `Fail-closed: ${heldoutFileCount} heldout file(s), ${sigs.length} signatures extracted`,
         },
@@ -610,27 +651,11 @@ export function decontaminateHeldoutRepo(repoDir = resolveRepoDir(), { extraTarg
   for (const rel of collectSafeDirFiles(repo, "benchmarks/incidents", (f) => f.endsWith(".json"), securityFindings)) {
     targetRels.add(rel);
   }
-  const skillsDirCheck = readSafeRepoText(repo, ".agents/skills", { isDir: true });
-  if (!skillsDirCheck.ok) {
-    securityFindings.push({
-      file: ".agents/skills",
-      heldoutFile: ".agents/skills",
-      kind: skillsDirCheck.reason,
-      sample: "Unsafe directory: .agents/skills",
-    });
-  } else if (!skillsDirCheck.missing) {
-    for (const d of readdirSync(skillsDirCheck.abs).sort()) {
-      const skillRel = `.agents/skills/${d}`;
-      const sdCheck = readSafeRepoText(repo, skillRel, { isDir: true });
-      if (!sdCheck.ok) {
-        if (sdCheck.reason !== "not-directory") {
-          securityFindings.push({ file: skillRel, heldoutFile: skillRel, kind: sdCheck.reason, sample: `Unsafe skill dir: ${skillRel}` });
-        }
-        continue;
-      }
-      targetRels.add(`${skillRel}/SKILL.md`);
-    }
+  for (const rel of collectSafeDirFiles(repo, ".claude/agents", (f) => f.endsWith(".md"), securityFindings)) {
+    targetRels.add(rel);
   }
+  addSkillTargets(repo, ".agents/skills", targetRels, securityFindings);
+  addSkillTargets(repo, ".claude/skills", targetRels, securityFindings, { skipSymlinks: true });
 
   const targets = [];
   for (const rel of targetRels) {

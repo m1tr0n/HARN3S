@@ -7,6 +7,14 @@
 ## Upcoming
 - [ ] Tailor `docs/GLOSSARY.md`, `docs/CONSTRAINTS.md`, and `scripts/project-rules.mjs` to domain invariants.
 
+## Harness optimizer round 2026-12-11 (DECISIONS of that date)
+- [x] Own budgets for `reviewer` and `web-fetch`; churn only in the diff since the last commit; a precise sandbox note; rules-check edit phase; isolated test and bench telemetry with latency per hook; held-out scan of `evals/hidden`; CODING-STANDARDS §3 line; SIM records.
+- [ ] Hook latency per hook in this container's live audit: `guard-docs` p95 46 ms and `after-docs` p95 95 ms are over the 25 ms budget (`stop-checks` runs verify and is not held to it). Check first whether the hook-module parse check (a child process) accounts for `guard-docs`.
+- [ ] `--record-sim` writes `benchmarks/sim-memory.json` on one line (`writeAtomicJson` in `core.mjs`) and takes acceptance only from the red-team run, so a rejection from review is recorded by hand.
+- [ ] A harness home (`.agent-harness`), a link or a secret-named file anywhere inside `.scratch/` makes `.scratch/` list-only in the sandbox, and the note's advice to write there fails. Keep probe homes in the OS temp folder.
+- [ ] Owner step, optional: audit logs written before this round on the owner's machines still hold test events (here 1,077 synthetic Antigravity denials); delete `~/.agent-harness/audit/` by hand for clean metrics. The agent may not read that folder.
+- Not done: a V8 compile cache (it cannot live in `/tmp`, where its bytecode could be swapped); rules-check inside the `after-docs` process (it would lose the 15 s timeout); dropping "touches protected path" from critic-gate (the main risk in a harness repository).
+
 ## External audit 2026-12-07 (pasted by the owner; fixes in DECISIONS of that date)
 - [ ] Live Antigravity check (owner): the agents' tool names, the `~/.gemini/jetski/brain` artifact path, and that hooks start in the repository root, so `.agents/hooks.json` now names `.claude/hooks/agy-adapter.mjs` (second wave). Taken from the auditor's live-host report, not checked here. Known limit: a multi-workspace session starts hooks in `/home/antigravity`, where the path is not found and every guarded tool is refused (fail-closed).
 - [x] Adopt's CI pins `setup-python` v5.6.0, `setup-go` v5.6.0, `rust-toolchain` (stable branch), `flutter-action` v2.23.0 and `setup-bun` v2.2.0 to SHAs read here with `git ls-remote` from the official repositories (2026-12-07); checkout and setup-node SHAs re-checked the same way; adopt's CI gets `concurrency`.

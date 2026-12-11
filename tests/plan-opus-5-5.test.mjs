@@ -1,22 +1,28 @@
 // Tests for the harness changes of docs/PLAN-OPUS-5-5.md (one `describe` per change id).
+import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { existsSync, linkSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
+import { SEPARATE_BUDGETS, budgetOf, counterFile, evaluate as evaluateAgent, maxSubagents } from "../.claude/hooks/guard-agent.mjs";
 import { REFUSAL_RULES, brokenHookImport, classifyWriteRefusal, isHostPlanFile, prospectiveWriteText, readJsonSafe } from "../harness/global/core.mjs";
-import { resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
+import { appendHookAudit, resolveStateDir, trackSessionAnomaly } from "../harness/global/audit.mjs";
+import { evaluateCriticGate } from "../harness/global/critic-gate.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
-import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
+import { decide as decideBash, evaluate as evaluateBash, sandboxNote } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as evaluateAfterBash } from "../.claude/hooks/after-bash.mjs";
+import { evaluate as evaluateAfterDocs } from "../.claude/hooks/after-docs.mjs";
 import { blockerOf, evaluate as evaluateStop } from "../.claude/hooks/stop-checks.mjs";
 import { evaluate as evaluateStart } from "../.claude/hooks/session-start.mjs";
 import { sessionFileNote } from "../.claude/hooks/handoff.mjs";
 import { CHECKS, changedPaths, configuredTestCommand, planChecks, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
 import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decisions-index.mjs";
 import { createUniversalChecks } from "../scripts/rules-check.mjs";
+import { HOOK_P95_BUDGET_MS, mineTrajectory } from "../scripts/harness-metrics.mjs";
+import { decontaminateHeldoutRepo, extractHeldoutSignatures } from "../scripts/harness-sync.mjs";
+import { isolateHarnessHome } from "../scripts/ab-benchmark.mjs";
 
 const ROOT = process.cwd();
 
@@ -1008,6 +1014,209 @@ describe("External audit 2026-12-07, second wave: patches, StartLine, /proc, Flo
       assert.equal(rule().run(), null, "an adopting project keeps its own version");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Optimizer round 2026-12-11", () => {
+  const typed = (session, type, n) => ({ session_id: session, tool_name: "Agent", tool_input: { subagent_type: type, description: `job ${n}` } });
+  const decisionOf = (out) => out.hookSpecificOutput?.permissionDecision ?? "allow";
+
+  it("gives reviewer and web-fetch their own budgets outside the shared limit", () => withHarnessHome(() => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agent-budget-"));
+    try {
+      const run = (payload, max = 1) => evaluateAgent(payload, dir, { audit: false, max }).output;
+      assert.equal(decisionOf(run(typed("s", "explorer", 1))), "allow", "the shared budget of 1");
+      assert.equal(decisionOf(run(typed("s", "explorer", 2))), "deny", "the shared budget is used up");
+      for (let n = 1; n <= SEPARATE_BUDGETS.reviewer; n++) assert.equal(decisionOf(run(typed("s", "reviewer", n))), "allow", `review ${n}`);
+      const refused = run(typed("s", "reviewer", 3)).hookSpecificOutput;
+      assert.equal(refused.permissionDecision, "deny");
+      assert.match(refused.permissionDecisionReason, /started 2 `reviewer` sub-agents, the limit for that type is 2/);
+      assert.ok(refused.permissionDecisionReason.length <= 400);
+      for (let n = 1; n <= SEPARATE_BUDGETS["web-fetch"]; n++) assert.equal(decisionOf(run(typed("s", "web-fetch", n))), "allow", `fetch ${n}`);
+      assert.equal(decisionOf(run(typed("s", "web-fetch", 9))), "deny");
+      assert.deepEqual(JSON.parse(readFileSync(counterFile(dir, "s"), "utf8")), { started: 1, byType: { reviewer: 2, "web-fetch": 8 } });
+      assert.equal(decisionOf(run(typed("off", "reviewer", 1), 0)), "deny", "HARNESS_MAX_SUBAGENTS=0 turns the reviewer off too");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("reads an older counter file and refuses a separate count it cannot read", () => withHarnessHome(() => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agent-budget-"));
+    try {
+      const run = (payload) => evaluateAgent(payload, dir, { audit: false, max: 4 }).output;
+      const file = counterFile(dir, "old");
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, '{"started":4}');
+      assert.equal(decisionOf(run(typed("old", "explorer", 5))), "deny");
+      assert.deepEqual(run(typed("old", "reviewer", 1)), {}, "an older file has no separate counts yet");
+      assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { started: 4, byType: { reviewer: 1 } });
+      for (const [session, text] of [["neg", '{"started":0,"byType":{"reviewer":-1}}'], ["list", '{"started":0,"byType":[]}'], ["null", '{"started":0,"byType":null}'], ["str", '{"started":0,"byType":{"web-fetch":"1"}}']]) {
+        writeFileSync(counterFile(dir, session), text);
+        assert.equal(decisionOf(run(typed(session, "explorer", 1))), "deny", text);
+        assert.equal(readFileSync(counterFile(dir, session), "utf8"), text, "an unreadable count is not reset");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("budgetOf gives a separate budget only to the listed types", () => {
+    assert.deepEqual(budgetOf({ tool_input: { subagent_type: "reviewer" } }, 4), { type: "reviewer", max: 2 });
+    assert.deepEqual(budgetOf({ tool_input: { subagent_type: "explorer" } }, 4), { type: null, max: 4 });
+    assert.deepEqual(budgetOf({ tool_input: { subagent_type: "__proto__" } }, 4), { type: null, max: 4 });
+    assert.deepEqual(budgetOf({ tool_input: {} }, 3), { type: null, max: 3 });
+    assert.deepEqual(budgetOf({ tool_input: { subagent_type: "web-fetch" } }, 0), { type: "web-fetch", max: 0 });
+  });
+
+  it("counts edit churn only for files in the diff and only since the last commit", () => withHarnessHome(() => {
+    const edits = (session, rel, n, ts) => Array.from({ length: n }, () => ({ ts, session, hook: "after-docs", tool: "Edit", decision: "allow", targetRel: rel }));
+    const now = new Date().toISOString();
+    const explicit = evaluateCriticGate({ root: ROOT, diffText: "+++ b/src/a.mjs\n+x\n", changedFiles: ["src/a.mjs"], auditEvents: [...edits("s1", "src/a.mjs", 5, now), ...edits("s1", "src/b.mjs", 6, now)] });
+    assert.deepEqual(explicit.churnHotspots, [["src/a.mjs", 5]], "a file outside the diff does not escalate");
+    const { dir } = tempRepo({ "src/a.mjs": "export const a = 1;\n" });
+    try {
+      writeFileSync(path.join(dir, "src", "a.mjs"), "export const a = 2;\n");
+      for (const ev of edits("old", "src/a.mjs", 5, "2000-01-01T00:00:00.000Z")) appendHookAudit(ev, dir);
+      assert.deepEqual(evaluateCriticGate({ root: dir }).churnHotspots, [], "edits before the last commit do not count");
+      for (const ev of edits("new", "src/a.mjs", 4, new Date(Date.now() + 1000).toISOString())) appendHookAudit(ev, dir);
+      assert.deepEqual(evaluateCriticGate({ root: dir }).churnHotspots, [["src/a.mjs", 4]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("the sandbox note says what this command will meet: new files, the network, registries", () => {
+    const note = (command) => evaluateBash({ tool_name: "Bash", tool_input: { command } }, ROOT, { audit: false }).output.hookSpecificOutput?.additionalContext ?? "";
+    const plain = note("node /tmp/x.mjs");
+    assert.match(plain, /: writes outside the workspace or to home are denied; no network\.$/);
+    assert.ok(plain.length <= 160, plain);
+    const NEW_FILES = /New files may fail in the repository root and in folders holding protected or secret files: edit with the Edit tool or write to \.scratch\/\./;
+    const NETWORK = /It uses the network: run that part as its own command\./;
+    for (const command of ["node .scratch/x.mjs > docs/out.txt", "sed -i s/a/b/ $(echo docs/SESSION.md)"]) {
+      assert.match(note(command), NEW_FILES, command);
+      assert.doesNotMatch(note(command), NETWORK, command);
+    }
+    const net = note("while read l; do gh api x; done < <(echo a)");
+    assert.match(net, NETWORK);
+    assert.doesNotMatch(net, NEW_FILES);
+    assert.match(sandboxNote("r", "npm ci", "node scripts/sandbox-run.mjs --net-registry -- npm ci"), /; registry-only network\./);
+    assert.match(sandboxNote("r", "echo --net-registry", "node scripts/sandbox-run.mjs --no-net-if-supported -- bash -c 'echo --net-registry'"), /; no network\./, "the command text does not set the network");
+    const longest = sandboxNote("x".repeat(60), "sed -i x f > a; gh api y", "node s --net-registry -- x");
+    assert.ok(longest.length <= 400, `${longest.length} chars`);
+  });
+
+  it("after-docs runs rules-check in the edit phase and does not blame the edited file", () => withHarnessHome(() => {
+    const freshness = "SESSION.md was updated no earlier than the last commit";
+    assert.equal(createUniversalChecks(ROOT).find((c) => c.name === freshness)?.phase, "commit");
+    const { dir } = tempRepo({
+      "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
+    });
+    try {
+      const edit = { session_id: "s", tool_name: "Edit", tool_input: { file_path: "docs/SESSION.md" }, tool_response: { filePath: path.join(dir, "docs", "SESSION.md") } };
+      const text = evaluateAfterDocs(edit, dir, { audit: false }).output.hookSpecificOutput?.additionalContext ?? "";
+      assert.match(text, /rules:check has failing checks after editing docs\/SESSION\.md; they may predate this edit/);
+      assert.ok(!text.includes(freshness), "the commit-time rule is left to the commit");
+      const full = spawnSync(process.execPath, ["scripts/rules-check.mjs"], { cwd: dir, encoding: "utf8" });
+      assert.ok(`${full.stdout}${full.stderr}`.includes(`FAIL ${freshness}`), "a full run still checks it");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("the trajectory miner reports latency for each hook against the in-process budget", () => withHarnessHome(() => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "metrics-root-"));
+    const logged = [];
+    const log = console.log;
+    try {
+      for (const durationMs of [2, 4, 6]) appendHookAudit({ session: "s", hook: "guard-bash", tool: "Bash", decision: "allow", durationMs }, dir);
+      for (const durationMs of [30, 40]) appendHookAudit({ session: "s", hook: "after-docs", tool: "Edit", decision: "allow", durationMs }, dir);
+      console.log = (msg) => logged.push(String(msg));
+      const result = mineTrajectory(dir);
+      console.log = log;
+      assert.equal(HOOK_P95_BUDGET_MS, 25);
+      assert.deepEqual(result.latencyByHook, {
+        "after-docs": { count: 2, p50Ms: 30, p95Ms: 40, maxMs: 40 },
+        "guard-bash": { count: 3, p50Ms: 4, p95Ms: 6, maxMs: 6 },
+      });
+      assert.deepEqual(Object.keys(result.latencyByHook), ["after-docs", "guard-bash"], "the slowest hook comes first");
+      assert.equal(result.latency.count, 5, "the mixed line stays");
+      assert.ok(logged.includes("    after-docs: p50=30ms | p95=40ms | max=40ms (2) over the 25 ms budget"), logged.join("\n"));
+      assert.ok(logged.includes("    guard-bash: p50=4ms | p95=6ms | max=6ms (3)"), logged.join("\n"));
+    } finally {
+      console.log = log;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("the held-out scan reads evals/hidden and checks agents and real skill folders", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "heldout-scan-"));
+    const put = (rel, text) => {
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      writeFileSync(path.join(dir, rel), text);
+    };
+    const leaks = (repo) => decontaminateHeldoutRepo(repo).findings.map((f) => `${f.file} ${f.kind}`).sort();
+    try {
+      put("evals/hidden/ledger.test.mjs", [
+        'it("keeps the ledger balanced after every transfer", () => {',
+        '  assert.equal(balanceAfter(ledger, transfers), 1250, "the ledger balances");',
+        "});",
+        'it("short generic title", () => {});',
+        "const CANARY_LEDGER_42X = 1;",
+        "",
+      ].join("\n"));
+      put("AGENTS.md", "Every task ends with a short generic title.\n");
+      put(".claude/agents/helper.md", "Check that it keeps the ledger balanced after every transfer.\n");
+      put(".claude/skills/local/SKILL.md", 'Example: assert.equal(balanceAfter(ledger, transfers), 1250, "the ledger balances");\n');
+      put(".agents/skills/linked/SKILL.md", "Look for CANARY_LEDGER_42X in the output.\n");
+      // A linked skill folder (a junction on Windows needs no privilege) is scanned at its target.
+      symlinkSync(path.join(dir, ".agents", "skills", "linked"), path.join(dir, ".claude", "skills", "linked"), "junction");
+      const sigs = extractHeldoutSignatures(dir);
+      assert.equal(sigs.error, null);
+      assert.deepEqual(sigs.sigs.map((s) => s.kind).sort(), ["assertion", "canary", "test-title"], "the short title is not a signature");
+      assert.deepEqual(leaks(dir), [
+        ".agents/skills/linked/SKILL.md canary",
+        ".claude/agents/helper.md test-title",
+        ".claude/skills/local/SKILL.md assertion",
+      ]);
+      const clean = mkdtempSync(path.join(os.tmpdir(), "heldout-none-"));
+      try {
+        assert.equal(decontaminateHeldoutRepo(clean).skipped, true, "no held-out source at all");
+        mkdirSync(path.join(clean, "benchmarks", "heldout-tests"), { recursive: true });
+        writeFileSync(path.join(clean, "benchmarks", "heldout-tests", "t.mjs"), 'test("heldout T01: short one", () => {});\n');
+        writeFileSync(path.join(clean, "AGENTS.md"), "heldout T01: short one\n");
+        assert.deepEqual(leaks(clean), ["AGENTS.md test-title"], "the older held-out folder still counts on its own");
+        mkdirSync(path.join(clean, "evals"));
+        symlinkSync(path.join(dir, "evals", "hidden"), path.join(clean, "evals", "hidden"), "junction");
+        const linked = decontaminateHeldoutRepo(clean);
+        assert.equal(linked.ok, false, "a linked hidden-test folder fails closed");
+        assert.deepEqual(linked.findings.map((f) => `${f.file} ${f.kind}`), ["evals/hidden symlink-blocked"]);
+      } finally {
+        rmSync(clean, { recursive: true, force: true });
+      }
+      const real = decontaminateHeldoutRepo(ROOT);
+      assert.ok(!real.skipped && real.signaturesChecked > 0 && real.ok, JSON.stringify(real.findings));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the benchmark refuses a split it cannot honour and keeps its telemetry out of the live home", () => {
+    for (const args of [["--split", "evolve"], ["--split", "heldout"], ["--split"]]) {
+      const r = spawnSync(process.execPath, ["scripts/ab-benchmark.mjs", "--simulate", ...args, "--optimizer-view"], { cwd: ROOT, encoding: "utf8" });
+      assert.equal(r.status, 2, args.join(" "));
+      assert.match(r.stderr, /no blind part\. The held-out set is evals\/hidden/);
+    }
+    const env = {};
+    const home = isolateHarnessHome(env);
+    try {
+      assert.ok(home && env.AGENT_HARNESS_HOME === home && existsSync(home));
+      assert.equal(isolateHarnessHome({ AGENT_HARNESS_HOME: home }), null, "a home given by the caller is kept");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

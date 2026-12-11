@@ -45,6 +45,9 @@ const EDIT_TOOL_RE =
 
 export const estimateTokens = (text) => Math.ceil(Buffer.byteLength(text, "utf8") / 4);
 
+/** In-process hook budget from docs/CONSTRAINTS.md; audit `durationMs` is measured inside the hook process. */
+export const HOOK_P95_BUDGET_MS = 25;
+
 /** Computes latency summary (`count`, `p50Ms`, `p95Ms`, `maxMs`) rounded to 2 decimals (Pattern 27). */
 export function computeLatencyStats(samples = []) {
   const valid = (Array.isArray(samples) ? samples : [])
@@ -445,6 +448,18 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
       .map((ev) => ev?.durationMs)
       .filter((d) => typeof d === "number" && Number.isFinite(d) && d >= 0);
     const latency = computeLatencyStats(durations);
+    // Per hook (DECISIONS 2026-12-11): one mixed p95 hides which hook exceeds the 25 ms budget.
+    const byHook = new Map();
+    for (const ev of parsedEvents) {
+      const d = ev?.durationMs;
+      if (typeof d !== "number" || !Number.isFinite(d) || d < 0) continue;
+      const hook = String(ev?.hook || "unknown");
+      if (!byHook.has(hook)) byHook.set(hook, []);
+      byHook.get(hook).push(d);
+    }
+    const latencyByHook = Object.fromEntries(
+      [...byHook.entries()].map(([hook, ds]) => [hook, computeLatencyStats(ds)]).sort((a, b) => b[1].p95Ms - a[1].p95Ms)
+    );
 
     log(`  Audit logs (${auditInfo.files.length} session file(s)): ${auditInfo.auditDir}`);
     log(
@@ -456,6 +471,9 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
     log(
       `  Hook latency (Pattern 27): p50=${latency.p50Ms}ms | p95=${latency.p95Ms}ms | max=${latency.maxMs}ms (${latency.count} samples)`
     );
+    for (const [hook, s] of Object.entries(latencyByHook)) {
+      log(`    ${hook}: p50=${s.p50Ms}ms | p95=${s.p95Ms}ms | max=${s.maxMs}ms (${s.count})${s.p95Ms > HOOK_P95_BUDGET_MS ? ` over the ${HOOK_P95_BUDGET_MS} ms budget` : ""}`);
+    }
     if (churnHotspots.length > 0) {
       log(`  Edit-churn hotspots (>=4 edits): ${churnHotspots.map(([f, n]) => `${f} (${n}x)`).join(", ")}`);
     } else {
@@ -475,6 +493,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
       warnings,
       actorTelemetry,
       latency,
+      latencyByHook,
       churnHotspots,
     };
   }

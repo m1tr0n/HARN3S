@@ -33,6 +33,40 @@ const denyOutput = (reason) => ({
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
+// For the sandbox note (DECISIONS 2026-12-11): a command that writes a file, and one that needs the
+// network. A false match only adds a sentence; a miss leaves the first sentence, which is always true.
+const WRITES_FILE_RES = [
+  /\bsed\b[^;&|\n]*\s-(?:[a-zA-Z]*i|-in-place)/,
+  /\bperl\b[^;&|\n]*\s-[a-zA-Z]*i/,
+  /(?:^|[\s;&|(])(?:tee|cp|mv|touch|mkdir|install|ln)\s/,
+  /(?:^|[^<>&|0-9-])>>?(?![&>])\s*(?!\/dev\/)[^\s;&|<>]/,
+];
+const NETWORK_RES = [
+  /(?:^|[\s;&|(`$])(?:gh|curl|wget|ssh|scp|rsync|npx)\s/,
+  /\bgit\s+(?:-C\s+\S+\s+)?(?:push|pull|fetch|clone|ls-remote)\b/,
+  /\b(?:npm|pnpm|yarn)\s+(?:install|i|ci|add|view|publish)\b/,
+  /\bpip3?\s+install\b/,
+];
+
+/**
+ * What the model reads when the whole command runs in the OS sandbox (audit F06): one sentence of
+ * at most 160 characters, plus one when the command writes files (Landlock lists the repository
+ * root and folders holding protected or secret files without letting new files in) and one when it
+ * needs the network. sandbox-run itself warns when it cannot cut the network.
+ */
+export function sandboxNote(rawReason = "", command = "", wrappedCommand = "") {
+  // Only the wrapper's own flags, before its ` -- `: the command text itself may mention the flag.
+  const wrapperFlags = String(wrappedCommand ?? "").split(" -- ")[0];
+  const net = /\s--net-registry(?:\s|$)/.test(` ${wrapperFlags}`) ? "registry-only network" : "no network";
+  const parts = [`Whole command ran in the harness sandbox (${String(rawReason ?? "").slice(0, 40)}): writes outside the workspace or to home are denied; ${net}.`];
+  const cmd = String(command ?? "");
+  if (WRITES_FILE_RES.some((re) => re.test(cmd))) {
+    parts.push("New files may fail in the repository root and in folders holding protected or secret files: edit with the Edit tool or write to .scratch/.");
+  }
+  if (NETWORK_RES.some((re) => re.test(cmd))) parts.push("It uses the network: run that part as its own command.");
+  return parts.join(" ");
+}
+
 /**
  * Pure synchronous Query function (Command-Query Separation).
  * Computes the guard verdict with zero disk/audit/anomaly side effects.
@@ -185,8 +219,8 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
       safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-bash", tool: verdict.tool, decision: "sandbox", ruleId: verdict.ruleId, reason: verdict.rawReason, command: verdict.command, sandboxMode: verdict.sandboxMode, durationMs: performance.now() - t0 }, root);
     }
     // Audit F06: the model must know the whole command ran confined, or it misreads the failures.
-    // One line: AGENTS.md explains the sandbox once per session.
-    const note = `Whole command ran in the harness sandbox (${String(verdict.rawReason ?? "").slice(0, 40)}): writes outside the workspace or to home are denied; maybe no network.`;
+    // AGENTS.md explains the sandbox once per session; the note adds what this command will meet.
+    const note = sandboxNote(verdict.rawReason, verdict.command, verdict.wrappedCommand);
     return {
       status: 0,
       output: {

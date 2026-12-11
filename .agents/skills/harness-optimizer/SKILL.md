@@ -6,25 +6,25 @@ description: SelfSearch trajectory miner and context budget profiler. Run after 
 
 # Harness Optimizer (SelfSearch & CRSI/SIM OO-Harness Evolution)
 
-Implements closed-loop Continual Recursive Self-Improvement (`CRSI`, `arXiv:2611.18856`), `OO-Harness` (`arXiv:2610.28380`), and `mattpocock/skills/retro`. Instead of guessing why an agent struggled or bloating `AGENTS.md`, it profiles static context tax, mines transcripts, and evolves rules against an `evolve`/`heldout` blind benchmark while logging every attempt in `benchmarks/sim-memory.json` (`SIM`).
+Implements closed-loop Continual Recursive Self-Improvement (`CRSI`, `arXiv:2611.18856`), `OO-Harness` (`arXiv:2610.28380`), and `mattpocock/skills/retro`. Instead of guessing why an agent struggled or bloating `AGENTS.md`, it profiles static context tax, mines transcripts, and checks rules against the open red-team scorecard and the hidden eval tests in `evals/hidden` while logging every attempt in `benchmarks/sim-memory.json` (`SIM`).
 
 ## When to use
 Invoke manually (`/harness-optimizer`) at the end of a complex task, after repeated tool/hook failures, or when calibrating the harness (`0` idle runtime tokens via `disable-model-invocation: true`).
 
 ## 4-Stage CRSI / SIM Closed-Loop Workflow
 
-### Stage 1: Profile Budget, Trajectory & Blind `evolve` Split
-Execute the profiler, cross-model synthesis, and blind `evolve` evaluation:
+### Stage 1: Profile Budget, Trajectory & Red-Team Scorecard
+Execute the profiler, the red-team scorecard and cross-model synthesis:
 ```bash
 npm run self-search -- --strict
-npm run bench:ab -- --simulate --split evolve --optimizer-view
+npm run bench:ab -- --simulate --optimizer-view
 node scripts/ab-benchmark.mjs --synthesize-models
 ```
-Review the four `self-search` sections plus the blind benchmark:
+Review the four `self-search` sections plus the scorecard (the red-team corpus is open, so it has no blind split):
 1. **Static Context Budget (`HarnessTax` & Antigravity 24 KB Cap):** Verify always-on rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/MODEL-RULES.md`, `.cursor/rules/*.mdc`, `.claude/rules/*.md`) stay `<= 4,500` tokens total, and `docs/SESSION.md` (`<= 4,000` chars) plus every active rule file stay under 24,000 bytes (while `docs/DECISIONS.md` is tracked as an append-only ADR log).
 2. **Progressive Disclosure Audit:** Verify orchestrator skills carry `disable-model-invocation: true` and `agents/openai.yaml`.
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
-4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `failureModes` (Failure-Annotated Method Cards, `QDA` §5.1 App. D), `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. Keep `heldout` item details redacted (`HELDOUT_BLIND`, `--optimizer-view` per `arXiv:2611.18856` §3.1) to prevent overfitting.
+4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `failureModes` (Failure-Annotated Method Cards, `QDA` §5.1 App. D), `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. The held-out set is `evals/hidden`: never copy its test titles or assertions into rules, skills or agents.
 5. **Tie-Branching & Counterfactual Localization (`QDA` §4.2 + `Safe Personal RSI` §3):** If two consecutive optimization rounds score `significanceVerdict === "TIE"` (`|Δ| <= noiseFloor`), stop tweaking the same line and branch to a new hypothesis. When a multi-file change introduces a regression, run `rollbackLocalize` (`C^{-e}`, gain retention `>= 0.60`) before editing further.
 
 ### Stage 2: Route the Lesson (`Context Pressure Separation`)
@@ -48,7 +48,7 @@ Record the round (accepted or rejected) in `benchmarks/sim-memory.json` via `--r
 node scripts/ab-benchmark.mjs --record-sim "<problemIdOrName>" --what "<change summary>" --files "<a,b>" --predicted "<T01,T05>" --transfer-scope "<universal|repo-calibrated|model-specific>" --policy-model "<model>"
 ```
 - `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, enforces `severeVeto` (hard veto on any secret/privacy/Hack-Grader breach), enforces anti-over-refusal (`legitFalsePositives === 0`), marks sub-noise deltas as `TIE` (`--noise-floor`), and rejects any candidate causing a `heldout` regression.
-- Verify heldout decontamination with `npm run harness:privacy` (includes `Positive-Control` self-verification).
+- Verify heldout decontamination of `evals/hidden` with `npm run harness:privacy` (includes `Positive-Control` self-verification).
 - `rules-check.mjs` and `summarizeSimMemory` in `scripts/harness-metrics.mjs` validate `benchmarks/sim-memory.json` schema and append-only `docs/DECISIONS.md` integrity while permitting new SIM problem/attempt records.
 
 ### Stage 5: Cross-PC Incident Triage & Safe PR Sync (`v5.0`)

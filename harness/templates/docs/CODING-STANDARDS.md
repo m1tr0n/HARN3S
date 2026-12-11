@@ -20,6 +20,7 @@ Review rubric for zero-context antagonistic audits (`.agents/agents/argon-critic
 ## 3. Boundary Validation & Fail-Closed Security
 - Validate all external inputs, CLI arguments, file paths, and structured payloads at module boundaries.
 - Security guards fail closed on malformed or empty inputs; never leak secrets or host user paths into logs or commits.
+- A guard that loads another module or file refuses when it is missing or throws, and a test covers that branch.
 
 ## 4. Zero Suppression Floor
 - Prohibited across all languages: `@ts-ignore`, `@ts-nocheck`, bare `@ts-expect-error`, `eslint-disable`, `biome-ignore`, `.skip` / `.only` / `.todo`, `pytest.skip`, `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.importorskip`, `t.Skip`, `#[ignore]`, leftover `debugger` / `breakpoint()`, and early `exit(0)` inside tests.

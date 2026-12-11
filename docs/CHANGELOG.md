@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased] - harness optimizer round (2026-12-11)
+### Changed
+- `guard-agent` gives the `reviewer` agent its own budget of 2 per session and `web-fetch` its own budget of 8; other types share `HARNESS_MAX_SUBAGENTS` as before, and `0` still turns every sub-agent off. The counter file keeps `started` and adds `byType`; a file it cannot read is still a refusal. Before, `web-fetch` calls used up the shared limit and the reviewer was refused on the riskiest changes.
+- `critic-gate` counts edit churn only for files in the diff and only for edits after the last commit, so old sessions no longer escalate every diff.
+- The sandbox note says "no network" (or "registry-only network" under `--net-registry`) and adds one sentence when the command writes files (new files fail in the repository root and in folders holding protected or secret files) and one when it uses a network client.
+- `harness-metrics` reports latency per hook against the 25 ms budget, slowest first.
+- `ab-benchmark` refuses `--split` other than `all` and no longer prints a split in its optimizer view: the red-team corpus is open, so it had no blind part. The harness-optimizer skill runs `npm run bench:ab -- --simulate --optimizer-view`.
+### Fixed
+- `after-docs` runs rules-check with `--phase edit`, which leaves the commit-time check "SESSION.md was updated no earlier than the last commit" to the commit, and no longer says a failing check came from the edited file.
+- Tests (through `tests/helpers/isolated-home.mjs`) and `ab-benchmark` write audit and state into a throwaway `AGENT_HARNESS_HOME` when none is set, so the live audit holds only real sessions.
+- `harness:privacy` reads held-out signatures also from `evals/hidden/*.test.mjs` (long assertions, canaries, titles of 32+ characters) and scans `.claude/agents/*.md` and real skill folders in `.claude/skills`. Before, it looked only for `benchmarks/heldout-tests`, which does not exist, and passed without checking anything.
+### Added
+- CODING-STANDARDS §3: a guard that loads another module or file refuses when it is missing or throws, and a test covers that branch.
+- SIM records the rejected guard smoke check (by hand, from DECISIONS 2026-12-06) and this round.
+
 ## [Unreleased] - fallback write guard (2026-12-07)
 ### Added
 - The Write/Edit hook runs `.claude/hooks/guard-docs-entry.mjs`, which imports only Node built-ins and returns guard-docs' answer unchanged. Only when guard-docs cannot answer (it throws on import or on its first call, or answers fail-closed) does it ask `lkg-write-guard.mjs` from a last-known-good copy outside the repository. The fallback allows only a Write/Edit/MultiEdit of a `.claude/hooks/` or `harness/global/` module that an added dated DECISIONS entry names and whose new text parses. A guard that locks itself can now be repaired without the owner, through the approved path only.

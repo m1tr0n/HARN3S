@@ -1,5 +1,6 @@
 // C13 of docs/PLAN-OPUS-5-5.md: what the hooks put in front of the model, with budgets.
 // A clean edit adds no message; a refusal is one short message; the start note stays bounded.
+import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

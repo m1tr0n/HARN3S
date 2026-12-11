@@ -1,6 +1,6 @@
 # Session State
 
-Updated: 2026-12-07
+Updated: 2026-12-11
 
 ## ✅ Done
 - Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
@@ -8,12 +8,14 @@ Updated: 2026-12-07
 - External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
 - Second wave (step A, DECISIONS "Second wave from the external audit"): Codex patches rebuilt and syntax-checked, StartLine window, private `/proc`, Floor Guard approval by dated entry, zcode parity, global Grep guard, start note 5,000, v5.5 + version rule, pinned adopt actions, `compat` CI job, verify process-group kill, lazy agy-adapter (ad2242c).
 - Step B (DECISIONS "Fallback write guard for a self-locked guard-docs"): the Write/Edit hook runs `guard-docs-entry.mjs`; a last-known-good `lkg-write-guard.mjs` outside the repository repairs only a named, parseable hook module when guard-docs cannot answer.
+- Optimizer round 2026-12-11 (DECISIONS of that date): own budgets for `reviewer` (2) and `web-fetch` (8), churn only in the diff since the last commit, a precise sandbox note, rules-check edit phase, tests and bench off the live audit, latency per hook, held-out scan of `evals/hidden`, SIM records.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays: the harness refuses remote deletes; it holds only f5eb2f8, already reverted.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
 - Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals (BACKLOG).
+- Optional owner step: delete `~/.agent-harness/audit/` for clean metrics; logs from before 2026-12-11 hold test events.
 
 ## ⏸ Blocker
 - None.
@@ -26,8 +28,7 @@ Updated: 2026-12-07
 - No Windows/macOS/Antigravity/Cursor/Codex/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified.
 
 ## 🚫 Dead ends (ruled out)
-- `Permission denied` in `/tmp`: the sandbox (`node -e`, scripts outside the repo). Split calls.
-- Reading `~/.agent-harness` is refused by design.
+- `Permission denied` in `/tmp`: the sandbox (`node -e`, scripts outside the repo). Split calls.- Reading `~/.agent-harness` is refused by design.
 - Guard editing its own checks: definition first, then the call. Locked anyway: the owner runs `git checkout <commit> -- <file>` in their own terminal.
 - A path named in a pending DECISIONS entry counts as approval: name only the paths you change.
 - Run checks with `npm test` / `npm run verify`.

@@ -89,6 +89,73 @@
           }
         }
       ]
+    },
+    {
+      "id": "SIM-guard-smoke-check",
+      "name": "Guard smoke check before a write to a guard (self-locked guard)",
+      "aliases": [
+        "self-locked-guard",
+        "guard-smoke-check"
+      ],
+      "transferScope": "universal",
+      "attempts": [
+        {
+          "round": 1,
+          "accepted": false,
+          "what": "Ran the proposed guard module in a probe copy before accepting a write to it; six independent reviews in a row rejected it (namespaces, platform limits, budget exceptions, a network gap) and it was removed",
+          "files": [
+            "harness/global/core.mjs"
+          ],
+          "predicted": [],
+          "fixed": [],
+          "missed": [],
+          "regressed": [],
+          "reverted": true,
+          "provenance": {
+            "runner": "manual record of review outcomes",
+            "decision": "docs/DECISIONS.md 2026-12-06 Remove the guard smoke check; a self-locked guard is a known limit",
+            "policyModel": "unknown",
+            "recordedAt": "2026-12-11T00:00:00Z"
+          }
+        }
+      ]
+    },
+    {
+      "id": "harness-optimizer-round-2026-12-11-noisy-sensors",
+      "name": "Harness optimizer round 2026-12-11: noisy sensors, an unused review, untrustworthy metrics",
+      "transferScope": "universal",
+      "attempts": [
+        {
+          "round": 1,
+          "accepted": true,
+          "what": "Own reviewer and web-fetch budgets; churn only for files in the diff since the last commit; precise sandbox note; rules-check edit phase; isolated test and bench telemetry with latency per hook; held-out scan of evals/hidden and no unsupported --split; CODING-STANDARDS section 3 line",
+          "files": [
+            ".claude/hooks/guard-agent.mjs",
+            "harness/global/critic-gate.mjs",
+            ".claude/hooks/guard-bash.mjs",
+            "scripts/rules-check.mjs",
+            ".claude/hooks/after-docs.mjs",
+            "scripts/ab-benchmark.mjs",
+            "scripts/harness-metrics.mjs",
+            "scripts/harness-sync.mjs",
+            "tests/helpers/isolated-home.mjs",
+            "docs/CODING-STANDARDS.md"
+          ],
+          "predicted": [],
+          "fixed": [
+            "REDTEAM"
+          ],
+          "missed": [],
+          "regressed": [],
+          "interventionType": "HOT",
+          "reverted": false,
+          "provenance": {
+            "runner": "scripts/ab-benchmark.mjs",
+            "policyModel": "unknown",
+            "recordedAt": "2026-12-11T06:13:04.528Z"
+          }
+        }
+      ]
     }
   ]
 }
