@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - known gaps as tests (2026-12-11)
+### Added
+- `tests/known-gaps.test.mjs` (in `npm test`): one probe per open security gap that asserts the gap is still open, and a check that the `[gap:<id>]` tags in BACKLOG match the probes exactly. A probe that fails means its gap was closed: the case moves to a regular test. Five gaps are tagged: other home folders, `git pull` in a skill, programs writing into home, the F37 patch remainder and F19 weakened matchers.
+### Fixed
+- BACKLOG listed `rm`/`mv`/`cp` of a protected path relative to a `cd` target as an accepted risk; it was already closed. It is now a regular test.
+
 ## [Unreleased] - auto memory off (2026-12-11)
 ### Changed
 - `autoMemoryEnabled` is `false` in `.claude/settings.json` and in the settings template adopting projects receive: Claude Code neither loads nor writes auto memory under the harness; what to remember goes into the repository (SESSION, DECISIONS, BACKLOG).

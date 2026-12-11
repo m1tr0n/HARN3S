@@ -68,3 +68,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-11 — Shell writes to Claude Code's user folder are refused · active · `.claude/hooks/guard-bash.mjs`, `harness/global/core.mjs`
 - 2026-12-11 — Sandbox path, foreign instructions, claude config commands, managed policy, bulk home writes, agent config ch… · active · `.claude/hooks/guard-bash.mjs`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `dir/.`, `harness/global/core.mjs`, `sandbox-run.mjs`, `scripts/ab-benchmark.mjs`, `scripts/rules-check.mjs`
 - 2026-12-11 — Claude Code auto memory is off under the harness · active · `.claude/settings.json`, `docs/BACKLOG.md`, `docs/DECISIONS.md`, `docs/SESSION.md`, `harness/global/core.mjs`, `harness/templates/claude-settings.json`
+- 2026-12-11 — Known security gaps are tests · active · `package.json`

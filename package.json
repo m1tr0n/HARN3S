@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test tests/universal-harness.test.mjs tests/audit-fixes.test.mjs tests/plan-opus-5-5.test.mjs tests/model-surface.test.mjs tests/evals.test.mjs tests/lkg-write-guard.test.mjs",
+    "test": "node --test tests/universal-harness.test.mjs tests/audit-fixes.test.mjs tests/plan-opus-5-5.test.mjs tests/model-surface.test.mjs tests/evals.test.mjs tests/lkg-write-guard.test.mjs tests/known-gaps.test.mjs",
     "rules:check": "node scripts/rules-check.mjs",
     "floor:check": "node scripts/floor-guard.mjs",
     "session:check": "node scripts/session-compact.mjs --check",
