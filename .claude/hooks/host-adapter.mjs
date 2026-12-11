@@ -11,11 +11,9 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { FAIL_CLOSED_REASON, patchAddedText } from "../../harness/global/core.mjs";
+import { toolKind } from "../../harness/global/host-events.mjs";
 import { ROOT, handle } from "./agy-adapter.mjs";
 
-const SHELL_TOOLS = /^(?:bash|shell|terminal|run_terminal_cmd|run_command|exec_command|local_shell|container\.exec)$/i;
-const READ_TOOLS = /^(?:read|read_file|view_file|grep|glob|search|grep_search|file_search|codebase_search)$/i;
-const WRITE_TOOLS = /^(?:write|edit|multiedit|delete|edit_file|write_file|delete_file|search_replace|create_file|str_replace)$/i;
 const PATCH_FILE_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm;
 
 const quote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`);
@@ -70,8 +68,10 @@ export function toChecks(host, event, payload) {
   if ((host === "cursor" && event === "preToolUse") || (host === "codex" && event === "pre-tool")) {
     const name = String(payload.tool_name ?? payload.toolName ?? "");
     const input = payload.tool_input ?? payload.toolInput ?? payload.input ?? {};
-    if (/^apply_patch$/i.test(name)) return patch(typeof input === "string" ? input : input.patch ?? input.input ?? input.content ?? "");
-    if (SHELL_TOOLS.test(name)) {
+    // Tool kinds come from the shared table (DECISIONS "One hook event schema for other agents").
+    const kind = toolKind(host, name);
+    if (kind === "patch") return patch(typeof input === "string" ? input : input.patch ?? input.input ?? input.content ?? "");
+    if (kind === "shell") {
       const raw = input.command ?? input.cmd ?? input.commandLine;
       const argv = Array.isArray(raw) ? raw.map(String) : null;
       if (argv && argv[0] === "apply_patch") return patch(argv.slice(1).join("\n"));
@@ -80,11 +80,11 @@ export function toChecks(host, event, payload) {
       if (/^\s*apply_patch\b/.test(text)) return patch(text);
       return [bash(text)];
     }
-    if (READ_TOOLS.test(name)) {
+    if (kind === "read") {
       const tool = /^(?:grep|grep_search|search|codebase_search)$/i.test(name) ? "Grep" : /^(?:glob|file_search)$/i.test(name) ? "Glob" : "Read";
       return [["guard-read", call(tool, { ...input, file_path: input.file_path ?? input.path ?? input.target_file }, conv)]];
     }
-    if (WRITE_TOOLS.test(name)) {
+    if (kind === "write") {
       const target = input.file_path ?? input.path ?? input.target_file ?? "";
       return [["guard-docs", call(/^write|create/i.test(name) ? "Write" : "Edit", { ...input, file_path: String(target) }, conv)]];
     }

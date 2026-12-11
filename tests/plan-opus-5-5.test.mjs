@@ -26,6 +26,7 @@ import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "
 import { AA_MIN_RUNS, LATENCY_METRICS, aaBand, bandMismatch, compareToBand, isolateHarnessHome, machineTag, processLatencyOk, runNoiseBand } from "../scripts/ab-benchmark.mjs";
 import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
 import { agentConfigProblems } from "../scripts/rules-check.mjs";
+import { HOSTS, coverageMatrix, hostCoverage, toolKind } from "../harness/global/host-events.mjs";
 
 const ROOT = process.cwd();
 
@@ -2060,5 +2061,87 @@ describe("An A/A noise band for ab-benchmark latency 2026-12-11", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("One hook event schema for other agents 2026-12-11", () => {
+  it("describes every event, command and tool matcher in the four host config files", () => {
+    const coverage = hostCoverage(ROOT);
+    for (const [host, { hooks, problems }] of Object.entries(coverage)) {
+      assert.deepEqual(problems, [], host);
+      assert.ok(hooks.includes("guard-bash") && hooks.includes("guard-docs") && hooks.includes("guard-read"), `${host} runs the pre-tool guards`);
+    }
+  });
+
+  it("reports an event, command or matcher the table does not describe", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "host-events-"));
+    try {
+      for (const spec of Object.values(HOSTS)) {
+        mkdirSync(path.dirname(path.join(dir, spec.file)), { recursive: true });
+        writeFileSync(path.join(dir, spec.file), readFileSync(path.join(ROOT, spec.file)));
+      }
+      const claude = JSON.parse(readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
+      claude.hooks.PreToolUse.find((g) => /guard-bash/.test(g.hooks[0].command)).matcher = "Bash|Monitor";
+      writeFileSync(path.join(dir, ".claude", "settings.json"), JSON.stringify(claude));
+      const cursor = JSON.parse(readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8"));
+      cursor.hooks.afterFileEdit = [{ command: "node .claude/hooks/host-adapter.mjs cursor afterFileEdit" }];
+      writeFileSync(path.join(dir, ".cursor", "hooks.json"), JSON.stringify(cursor));
+      rmSync(path.join(dir, ".codex", "hooks.json"));
+      const c = hostCoverage(dir);
+      assert.match(c.claude.problems.join("\n"), /matcher for guard-bash is Bash\|Monitor, the table lists Bash\|Monitor\|PowerShell/);
+      assert.match(c.cursor.problems.join("\n"), /event afterFileEdit is not in the table/);
+      assert.match(c.cursor.problems.join("\n"), /afterFileEdit runs no harness hook/);
+      assert.deepEqual(c.codex.hooks, []);
+      assert.match(c.codex.problems[0], /\.codex\/hooks\.json: ENOENT/);
+      assert.deepEqual(c.antigravity.problems, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies each host's tools, ignoring case only where the host does", () => {
+    assert.equal(toolKind("claude", "Bash"), "shell");
+    assert.equal(toolKind("claude", "bash"), null);
+    assert.equal(toolKind("claude", "Task"), "agent");
+    assert.equal(toolKind("antigravity", "list_dir"), "read");
+    assert.equal(toolKind("cursor", "Run_Terminal_Cmd"), "shell");
+    assert.equal(toolKind("codex", "container.exec"), "shell");
+    assert.equal(toolKind("codex", "containerXexec"), null);
+    assert.equal(toolKind("codex", "APPLY_PATCH"), "patch");
+    assert.equal(toolKind("codex", "Delete_File"), "write");
+    assert.equal(toolKind("codex", "web_search"), null);
+    assert.equal(toolKind("nohost", "bash"), null);
+  });
+
+  it("keeps docs/HOOK-EVENTS.md in step with the config files", () => {
+    const doc = readFileSync(path.join(ROOT, "docs", "HOOK-EVENTS.md"), "utf8");
+    const table = /<!-- coverage:start -->\r?\n([\s\S]*?)\r?\n<!-- coverage:end -->/.exec(doc)?.[1];
+    assert.equal(table?.replace(/\r/g, ""), coverageMatrix(hostCoverage(ROOT)));
+  });
+
+  it("host-adapter refuses when the table module is missing", async () => {
+    const { dir } = tempRepo({ "a.txt": "x\n" });
+    try {
+      await withHarnessHome((home) => {
+        for (const sub of [path.join(".claude", "hooks"), path.join("harness", "global")]) {
+          mkdirSync(path.join(dir, sub), { recursive: true });
+          for (const f of readdirSync(path.join(ROOT, sub))) {
+            if (f.endsWith(".mjs") && f !== "host-events.mjs") writeFileSync(path.join(dir, sub, f), readFileSync(path.join(ROOT, sub, f)));
+          }
+        }
+        const res = spawnSync(process.execPath, [path.join(dir, ".claude", "hooks", "host-adapter.mjs"), "codex", "pre-tool"], {
+          cwd: dir, input: JSON.stringify({ tool_name: "shell", tool_input: { command: ["bash", "-lc", "ls"] } }), encoding: "utf8", env: { ...process.env, AGENT_HARNESS_HOME: home },
+        });
+        assert.notEqual(res.status, 0);
+        assert.doesNotMatch(res.stdout, /allow/);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the module protected and owned", () => {
+    assert.ok(readFileSync(path.join(ROOT, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).includes("harness/global/host-events.mjs"));
+    assert.match(readFileSync(path.join(ROOT, ".github", "CODEOWNERS"), "utf8"), /^\/harness\/global\/host-events\.mjs @/m);
   });
 });

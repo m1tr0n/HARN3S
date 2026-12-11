@@ -73,3 +73,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-11 — Learned facts from repeated refusals · active · `.claude/hooks/session-start.mjs`, `.github/CODEOWNERS`, `docs/PROTECTED.txt`, `harness/global/learned.mjs`
 - 2026-12-11 — Token and cache metrics per session · active · `scripts/harness-metrics.mjs`
 - 2026-12-11 — An A/A noise band for ab-benchmark latency · active · `.scratch/latency-aa.json`, `scripts/ab-benchmark.mjs`
+- 2026-12-11 — One hook event schema for other agents · active · `.claude/hooks/host-adapter.mjs`, `.github/CODEOWNERS`, `docs/HOOK-EVENTS.md`, `docs/PROTECTED.txt`, `harness/global/host-events.mjs`, `host-adapter.mjs`

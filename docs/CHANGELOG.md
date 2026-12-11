@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - one hook event schema (2026-12-11)
+### Added
+- `harness/global/host-events.mjs` (protected): one table of the hook config file, the host events used with the Claude Code event each stands for, and the tool names of each kind, for Claude Code, Antigravity, Cursor and Codex. `hostCoverage()` reads the four config files and reports which harness hooks each host runs and any event, command or matcher the table does not describe.
+- `docs/HOOK-EVENTS.md`: the coverage matrix and the gaps. Cursor and Codex run only the three pre-tool guards; Antigravity has no sub-agent guard. A test keeps the matrix, the table and the config files in step.
+### Changed
+- `host-adapter.mjs` classifies Cursor and Codex tools from the table instead of its own patterns; the names and decisions are unchanged.
+
 ## [Unreleased] - A/A noise band (2026-12-11)
 ### Added
 - `npm run bench:ab -- --aa` measures hook latency five times on the unchanged tree and saves each metric's median and spread to `.scratch/latency-aa.json` (per machine, git-ignored). `npm run bench:ab -- --compare` measures three times after a change: a difference within the spread is TIE, beyond it IMPROVED or REGRESSED; a regression exits 1, and a band from another Node version or platform is reported as not comparable.
