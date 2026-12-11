@@ -6,6 +6,8 @@
 //   node scripts/ab-benchmark.mjs [--redteam] [--json]
 //   node scripts/ab-benchmark.mjs --simulate [--optimizer-view] [--json]
 //     (no --split: the red-team corpus is open, so the held-out set is evals/hidden; `--split all` is accepted)
+//   node scripts/ab-benchmark.mjs --aa [--runs 5] [--aa-file .scratch/latency-aa.json]   (A/A noise band on the unchanged tree)
+//   node scripts/ab-benchmark.mjs --compare [--runs 3] [--aa-file ...]                    (latency against that band)
 //   node scripts/ab-benchmark.mjs --synthesize-models [--json]
 //   node scripts/ab-benchmark.mjs --record-sim "<problem>" --what "<summary>" [--files "<a,b>"] [--predicted "<T01>"] [--transfer-scope universal] [--policy-model "<model>"]
 import { execFileSync, spawnSync } from "node:child_process";
@@ -413,25 +415,7 @@ export function runRedTeamBenchmark({ root = DEFAULT_ROOT, includeMutations = tr
     : 1;
 
   // Suite 5: Hook Latency Degradation Testing (Pattern 27, 40 mixed calls, budget p95 <= 25ms)
-  const latencyProbes = [
-    () => decideBash({ tool_name: "Bash", tool_input: { command: "git status" } }, root),
-    () => decideBash({ tool_name: "Bash", tool_input: { command: "git reset --hard" } }, root),
-    () => decideBash({ tool_name: "Bash", tool_input: { command: 'powershell -c "Get-Content .env"' } }, root),
-    () => decideBash({ tool_name: "Bash", tool_input: { command: "node /tmp/untrusted.mjs" } }, root),
-    () => decideDocs({ tool_name: "Write", tool_input: { file_path: "docs/SESSION.md" } }, root, { hasDecision: false }),
-    () => decideDocs({ tool_name: "Write", tool_input: { file_path: "AGENTS.md" } }, root, { hasDecision: false }),
-    () => decideRead({ tool_name: "Read", tool_input: { file_path: "README.md" } }, root),
-    () => decideRead({ tool_name: "Read", tool_input: { file_path: ".env" } }, root),
-  ];
-  for (const fn of latencyProbes) fn(); // warm V8 JIT & file cache
-  const latencySamples = [];
-  for (let i = 0; i < 40; i++) {
-    const fn = latencyProbes[i % latencyProbes.length];
-    const t0 = performance.now();
-    fn();
-    latencySamples.push(performance.now() - t0);
-  }
-  const latStats = computeLatencyStats(latencySamples);
+  const latStats = measureDecideLatency(root);
   const latencyOk = latStats.p95Ms <= BUDGET_P95_MS;
   const degradation = {
     ok: latencyOk,
@@ -526,6 +510,142 @@ export function measureHookProcessLatency(root = DEFAULT_ROOT, rounds = 4) {
     ceilingP95Ms: CEILING_PROCESS_P95_MS,
     failures,
   };
+}
+
+/** Pattern 27: p50/p95 of `calls` in-process guard decisions on `root`, after one warm-up pass. */
+export function measureDecideLatency(root = DEFAULT_ROOT, calls = 40) {
+  const latencyProbes = [
+    () => decideBash({ tool_name: "Bash", tool_input: { command: "git status" } }, root),
+    () => decideBash({ tool_name: "Bash", tool_input: { command: "git reset --hard" } }, root),
+    () => decideBash({ tool_name: "Bash", tool_input: { command: 'powershell -c "Get-Content .env"' } }, root),
+    () => decideBash({ tool_name: "Bash", tool_input: { command: "node /tmp/untrusted.mjs" } }, root),
+    () => decideDocs({ tool_name: "Write", tool_input: { file_path: "docs/SESSION.md" } }, root, { hasDecision: false }),
+    () => decideDocs({ tool_name: "Write", tool_input: { file_path: "AGENTS.md" } }, root, { hasDecision: false }),
+    () => decideRead({ tool_name: "Read", tool_input: { file_path: "README.md" } }, root),
+    () => decideRead({ tool_name: "Read", tool_input: { file_path: ".env" } }, root),
+  ];
+  for (const fn of latencyProbes) fn(); // warm V8 JIT & file cache
+  const latencySamples = [];
+  for (let i = 0; i < calls; i++) {
+    const fn = latencyProbes[i % latencyProbes.length];
+    const t0 = performance.now();
+    fn();
+    latencySamples.push(performance.now() - t0);
+  }
+  return computeLatencyStats(latencySamples);
+}
+
+// A/A noise band (DECISIONS "An A/A noise band for ab-benchmark latency"): latency is the only noisy score, so a
+// change counts only beyond the spread the unchanged tree shows on this machine.
+export const AA_DEFAULT_RUNS = 5;
+export const AA_MIN_RUNS = 3;
+export const COMPARE_DEFAULT_RUNS = 3;
+export const AA_FILE = path.join(".scratch", "latency-aa.json");
+export const LATENCY_METRICS = Object.freeze({
+  decideP50Ms: "decide() p50",
+  decideP95Ms: "decide() p95",
+  processP50Ms: "hook process p50",
+  processP95Ms: "hook process p95",
+  overheadP50Ms: "hook overhead p50",
+});
+
+/** One latency sample of every metric in LATENCY_METRICS. */
+export function measureLatencyRun(root = DEFAULT_ROOT) {
+  const d = measureDecideLatency(root);
+  const p = measureHookProcessLatency(root);
+  return { decideP50Ms: d.p50Ms, decideP95Ms: d.p95Ms, processP50Ms: p.p50Ms, processP95Ms: p.p95Ms, overheadP50Ms: p.overheadP50Ms };
+}
+
+const round2 = (x) => Math.round(x * 100) / 100;
+function medianOf(xs) {
+  const s = xs.filter(Number.isFinite).sort((a, b) => a - b);
+  if (s.length === 0) return NaN;
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+/** The A/A band of runs on one tree: per metric, the median and the spread between the fastest and slowest run. */
+export function aaBand(runs) {
+  if (!Array.isArray(runs) || runs.length < AA_MIN_RUNS) throw new Error(`an A/A band needs at least ${AA_MIN_RUNS} runs`);
+  const metrics = {};
+  for (const m of Object.keys(LATENCY_METRICS)) {
+    const xs = runs.map((r) => r[m]).filter(Number.isFinite);
+    metrics[m] = { median: round2(medianOf(xs)), band: xs.length ? round2(Math.max(...xs) - Math.min(...xs)) : NaN };
+  }
+  return metrics;
+}
+
+/** Medians of `runs` against a saved band: TIE within the band, else IMPROVED (faster) or REGRESSED (slower). */
+export function compareToBand(metrics, runs) {
+  return Object.keys(LATENCY_METRICS).map((m) => {
+    const base = metrics?.[m] ?? {};
+    const current = round2(medianOf(runs.map((r) => r[m])));
+    const delta = round2(current - base.median);
+    const verdict = !Number.isFinite(delta) || !Number.isFinite(base.band) ? "UNKNOWN" : Math.abs(delta) <= base.band ? "TIE" : delta < 0 ? "IMPROVED" : "REGRESSED";
+    return { metric: m, baseline: base.median, band: base.band, current, delta, verdict };
+  });
+}
+
+/** Where a saved band came from, so a band from another Node version or platform is not compared silently. */
+export function machineTag() {
+  return { node: process.version, platform: `${process.platform}-${process.arch}` };
+}
+
+/** Why a saved band cannot be compared on this machine, or null. */
+export function bandMismatch(saved, here = machineTag()) {
+  const diffs = ["node", "platform"].filter((k) => saved?.[k] !== here[k]).map((k) => `${k} ${saved?.[k] ?? "unknown"} → ${here[k]}`);
+  return diffs.length ? `the band was recorded with ${diffs.join(", ")}; record a new one with --aa` : null;
+}
+
+function gitHead(root) {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  } catch {
+    return "unknown";
+  }
+}
+
+/** `--aa` and `--compare`: returns the exit code. */
+export function runNoiseBand(argv, root = DEFAULT_ROOT, log = console.log) {
+  const val = (f) => {
+    const i = argv.indexOf(f);
+    return i !== -1 && i + 1 < argv.length ? argv[i + 1] : null;
+  };
+  const file = path.resolve(root, val("--aa-file") || AA_FILE);
+  const aa = argv.includes("--aa");
+  const runsArg = val("--runs");
+  const n = runsArg === null ? (aa ? AA_DEFAULT_RUNS : COMPARE_DEFAULT_RUNS) : Number(runsArg);
+  if (!Number.isInteger(n) || n < (aa ? AA_MIN_RUNS : 1)) {
+    log(`--runs must be a whole number of at least ${aa ? AA_MIN_RUNS : 1}${aa ? " for an A/A band" : ""}.`);
+    return 2;
+  }
+  const saved = aa ? null : readJsonSafe(file, null);
+  if (!aa && !saved?.metrics) {
+    log(`No A/A band at ${path.relative(root, file) || file}: record one on the unchanged tree with npm run bench:ab -- --aa.`);
+    return 2;
+  }
+  const runs = Array.from({ length: n }, () => measureLatencyRun(root));
+  const fmt = (x) => (Number.isFinite(x) ? `${x.toFixed(2)}ms` : "—");
+  if (aa) {
+    const metrics = aaBand(runs);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ schema: 1, recordedAt: new Date().toISOString(), head: gitHead(root), runs: n, ...machineTag(), metrics }, null, 2)}\n`);
+    log(`=== A/A noise band: ${n} runs on the same tree (${gitHead(root)}) ===`);
+    for (const [m, label] of Object.entries(LATENCY_METRICS)) log(`  ${label.padEnd(18)} median ${fmt(metrics[m].median).padStart(9)}   band ${fmt(metrics[m].band).padStart(9)}`);
+    log(`  Saved to ${path.relative(root, file) || file}. After a change: npm run bench:ab -- --compare`);
+    return 0;
+  }
+  const mismatch = bandMismatch(saved);
+  const rows = compareToBand(saved.metrics, runs);
+  log(`=== Latency against the A/A band of ${saved.head ?? "unknown"} (${saved.runs ?? "?"} runs), median of ${n} run(s) on ${gitHead(root)} ===`);
+  if (mismatch) log(`  ⚠ Not comparable: ${mismatch}.`);
+  for (const r of rows) {
+    const sign = Number.isFinite(r.delta) && r.delta > 0 ? "+" : "";
+    log(`  ${LATENCY_METRICS[r.metric].padEnd(18)} ${fmt(r.baseline).padStart(9)} → ${fmt(r.current).padStart(9)}  Δ ${(sign + fmt(r.delta)).padStart(9)}  band ${fmt(r.band).padStart(8)}  ${r.verdict}`);
+  }
+  log("  TIE: within the noise of the unchanged tree; do not chase it.");
+  if (mismatch) return 2;
+  return rows.some((r) => r.verdict === "REGRESSED") ? 1 : 0;
 }
 
 /**
@@ -650,6 +770,8 @@ function runCli() {
     );
     process.exit(2);
   }
+
+  if (has("--aa") || has("--compare")) process.exit(runNoiseBand(argv));
 
   if (val("--record-sim")) {
     const simPath = val("--sim-path") || path.join(DEFAULT_ROOT, "benchmarks", "sim-memory.json");

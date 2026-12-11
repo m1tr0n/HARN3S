@@ -23,7 +23,7 @@ import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decision
 import { createUniversalChecks } from "../scripts/rules-check.mjs";
 import { HOOK_P95_BUDGET_MS, TOKEN_SESSIONS, cacheReadShare, claudeProjectDir, formatTokenReport, mineTrajectory, sessionTokenReport, transcriptTokenUsage } from "../scripts/harness-metrics.mjs";
 import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "../scripts/harness-sync.mjs";
-import { isolateHarnessHome, processLatencyOk } from "../scripts/ab-benchmark.mjs";
+import { AA_MIN_RUNS, LATENCY_METRICS, aaBand, bandMismatch, compareToBand, isolateHarnessHome, machineTag, processLatencyOk, runNoiseBand } from "../scripts/ab-benchmark.mjs";
 import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
 import { agentConfigProblems } from "../scripts/rules-check.mjs";
 
@@ -2002,5 +2002,63 @@ describe("Token and cache metrics per session 2026-12-11", () => {
     assert.match(text, /abcdef12 .* 10\.0% ⚠/);
     assert.match(text, /sessions under 80%: 1/);
     assert.match(formatTokenReport([]).join("\n"), /No Claude Code transcripts found/);
+  });
+});
+
+describe("An A/A noise band for ab-benchmark latency 2026-12-11", () => {
+  const run = (v) => Object.fromEntries(Object.keys(LATENCY_METRICS).map((m) => [m, v]));
+
+  it("takes the median and the spread of the runs and needs at least three", () => {
+    const band = aaBand([run(10), run(14), run(11), run(30), run(12)]);
+    assert.deepEqual(band.processP95Ms, { median: 12, band: 20 });
+    assert.deepEqual(aaBand([run(1), run(2), run(3), run(4)]).decideP50Ms, { median: 2.5, band: 3 });
+    assert.throws(() => aaBand([run(1), run(2)]), new RegExp(`at least ${AA_MIN_RUNS} runs`));
+  });
+
+  it("calls a difference within the band TIE and beyond it IMPROVED or REGRESSED", () => {
+    const metrics = aaBand([run(10), run(12), run(14)]); // median 12, band 4
+    const verdict = (runs) => compareToBand(metrics, runs)[0].verdict;
+    assert.equal(verdict([run(16)]), "TIE", "on the band edge");
+    assert.equal(verdict([run(9), run(13), run(30)]), "TIE", "the median of the runs counts");
+    assert.equal(verdict([run(16.5)]), "REGRESSED");
+    assert.equal(verdict([run(7)]), "IMPROVED");
+    assert.equal(compareToBand({}, [run(1)])[0].verdict, "UNKNOWN");
+  });
+
+  it("flags a band from another Node version or platform", () => {
+    const here = machineTag();
+    assert.equal(bandMismatch({ ...here }), null);
+    assert.match(bandMismatch({ ...here, node: "v1.0.0" }), /node v1\.0\.0 → /);
+    assert.match(bandMismatch({}), /platform unknown → /);
+  });
+
+  it("refuses a comparison without a band and a band from fewer than three runs", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aa-band-"));
+    try {
+      const lines = [];
+      assert.equal(runNoiseBand(["--compare", "--aa-file", path.join(dir, "none.json")], ROOT, (l) => lines.push(l)), 2);
+      assert.match(lines.join("\n"), /No A\/A band .*npm run bench:ab -- --aa/);
+      assert.equal(runNoiseBand(["--aa", "--runs", "2", "--aa-file", path.join(dir, "aa.json")], ROOT, (l) => lines.push(l)), 2);
+      assert.equal(existsSync(path.join(dir, "aa.json")), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("compares real runs with a saved band and exits 1 on a regression", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "aa-band-"));
+    try {
+      const file = path.join(dir, "aa.json");
+      const save = (median, band) => writeFileSync(file, JSON.stringify({ head: "x", runs: 5, ...machineTag(), metrics: Object.fromEntries(Object.keys(LATENCY_METRICS).map((m) => [m, { median, band }])) }));
+      const lines = [];
+      save(0, 100_000);
+      assert.equal(runNoiseBand(["--compare", "--runs", "1", "--aa-file", file], ROOT, (l) => lines.push(l)), 0);
+      assert.equal(lines.filter((l) => / TIE$/.test(l)).length, Object.keys(LATENCY_METRICS).length);
+      save(-1, 0);
+      assert.equal(runNoiseBand(["--compare", "--runs", "1", "--aa-file", file], ROOT, (l) => lines.push(l)), 1);
+      assert.ok(lines.some((l) => / REGRESSED$/.test(l)));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

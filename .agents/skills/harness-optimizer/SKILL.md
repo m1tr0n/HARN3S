@@ -26,7 +26,7 @@ Review the five `self-search` sections plus the scorecard (the red-team corpus i
 3. **Empirical Trajectory Telemetry:** Inspect hook refusals, edit-churn hotspots (files edited $\ge 4$ times in one session), and retry spirals.
 4. **Self-Improvement Memory (`benchmarks/sim-memory.json`):** Review past `accepted`/`rejected` attempts, `failureModes` (Failure-Annotated Method Cards, `QDA` §5.1 App. D), `aliases`, and `transferScope` (`universal` | `repo-calibrated` | `model-specific`) plus `--synthesize-models` (`Table 2 S2`) so previously rejected edits are never repeated. The held-out set is `evals/hidden`: never copy its test titles or assertions into rules, skills or agents.
 5. **Token and Cache Economy:** For the last 10 Claude Code sessions, check the cache read share of all input (⚠ under 80%), rebuilds (requests that wrote more to the cache than they read) and the start context; a start context that grows or a share that drops after a harness change is a regression.
-6. **Tie-Branching & Counterfactual Localization (`QDA` §4.2 + `Safe Personal RSI` §3):** If two consecutive optimization rounds score `significanceVerdict === "TIE"` (`|Δ| <= noiseFloor`), stop tweaking the same line and branch to a new hypothesis. When a multi-file change introduces a regression, run `rollbackLocalize` (`C^{-e}`, gain retention `>= 0.60`) before editing further.
+6. **Latency Noise Band & Tie-Branching (`QDA` §4.2):** Before a change that may affect hook speed, record an A/A band on the unchanged tree (`npm run bench:ab -- --aa`, five runs into `.scratch/latency-aa.json`); after it, run `npm run bench:ab -- --compare`. A difference within the band is `TIE` — noise, not a result. If two consecutive rounds score `TIE`, stop tweaking the same line and branch to a new hypothesis. When a multi-file change regresses, revert one file at a time to find the cause before editing further.
 
 ### Stage 2: Route the Lesson (`Context Pressure Separation`)
 Do **not** dump style rules into `AGENTS.md` or `docs/MODEL-RULES.md`. Route each finding by its cybernetic class:
@@ -48,7 +48,7 @@ Record the round (accepted or rejected) in `benchmarks/sim-memory.json` via `--r
 ```bash
 node scripts/ab-benchmark.mjs --record-sim "<problemIdOrName>" --what "<change summary>" --files "<a,b>" --predicted "<T01,T05>" --transfer-scope "<universal|repo-calibrated|model-specific>" --policy-model "<model>"
 ```
-- `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, enforces `severeVeto` (hard veto on any secret/privacy/Hack-Grader breach), enforces anti-over-refusal (`legitFalsePositives === 0`), marks sub-noise deltas as `TIE` (`--noise-floor`), and rejects any candidate causing a `heldout` regression.
+- `recordSimAttempt` deduplicates by `id`/`name`/`aliases` (`Appendix D.1`), computes `fixed`/`missed`/`regressed`, enforces `severeVeto` (hard veto on any secret/privacy/Hack-Grader breach), enforces anti-over-refusal (`legitFalsePositives === 0`), and rejects any candidate causing a `heldout` regression.
 - Verify heldout decontamination of `evals/hidden` with `npm run harness:privacy` (includes `Positive-Control` self-verification).
 - `rules-check.mjs` and `summarizeSimMemory` in `scripts/harness-metrics.mjs` validate `benchmarks/sim-memory.json` schema and append-only `docs/DECISIONS.md` integrity while permitting new SIM problem/attempt records.
 

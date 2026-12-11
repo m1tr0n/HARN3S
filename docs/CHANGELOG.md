@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - A/A noise band (2026-12-11)
+### Added
+- `npm run bench:ab -- --aa` measures hook latency five times on the unchanged tree and saves each metric's median and spread to `.scratch/latency-aa.json` (per machine, git-ignored). `npm run bench:ab -- --compare` measures three times after a change: a difference within the spread is TIE, beyond it IMPROVED or REGRESSED; a regression exits 1, and a band from another Node version or platform is reported as not comparable.
+### Changed
+- The in-process latency probe of the red-team run is its own function, `measureDecideLatency`; the scorecard is unchanged.
+- The harness-optimizer skill names the real commands for the TIE verdict instead of the removed `--noise-floor` and `rollbackLocalize`.
+
 ## [Unreleased] - token and cache metrics (2026-12-11)
 ### Added
 - `npm run self-search` section 5: for the last 10 Claude Code sessions of the workspace, API requests, all input tokens, the share read from the prompt cache, cache rebuilds, the start context, output tokens and sub-agent totals, read from Claude Code's own transcripts. Requests count once by request id. A session under 80 % cache read is marked; the section never fails `--strict`.
