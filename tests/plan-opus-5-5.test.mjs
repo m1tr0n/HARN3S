@@ -25,7 +25,7 @@ import { HOOK_P95_BUDGET_MS, TOKEN_SESSIONS, cacheReadShare, claudeProjectDir, f
 import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "../scripts/harness-sync.mjs";
 import { AA_MIN_RUNS, LATENCY_METRICS, aaBand, bandMismatch, compareToBand, isolateHarnessHome, machineTag, processLatencyOk, runNoiseBand } from "../scripts/ab-benchmark.mjs";
 import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
-import { agentConfigProblems } from "../scripts/rules-check.mjs";
+import { agentConfigProblems, instructionBoosters } from "../scripts/rules-check.mjs";
 import { HOSTS, coverageMatrix, hostCoverage, toolKind } from "../harness/global/host-events.mjs";
 
 const ROOT = process.cwd();
@@ -2277,5 +2277,59 @@ describe("Hook messages said once per session 2026-12-11", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Pressure words in agent instructions 2026-12-11", () => {
+  function repo(files) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "boost-"));
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      writeFileSync(path.join(dir, rel), text);
+    }
+    return dir;
+  }
+
+  it("fails a file dense with all-caps pressure words and names it", () => {
+    const dir = repo({ "CLAUDE.md": "You MUST test. NEVER skip. ALWAYS lint.\n", ".agents/skills/x/SKILL.md": "IMPORTANT: one.\nCRITICAL: two. MUST three.\n" });
+    try {
+      const p = instructionBoosters(dir);
+      assert.equal(p.length, 2, p.join("\n"));
+      assert.match(p.join("\n"), /CLAUDE\.md has 3 all-caps pressure words \(MUST, NEVER, ALWAYS\)/);
+      assert.match(p.join("\n"), /\.agents\/skills\/x\/SKILL\.md has 3 all-caps/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails each generic booster", () => {
+    for (const phrase of ["Double-check your work.", "Re-verify before responding.", "Think step by step.", "Take a deep breath.", "Don't be lazy."]) {
+      const dir = repo({ ".claude/agents/a.md": `Do the task. ${phrase}\n` });
+      try {
+        const p = instructionBoosters(dir);
+        assert.equal(p.length, 1, phrase);
+        assert.match(p[0], /^\.claude\/agents\/a\.md says ".+": name the specific check instead$/, phrase);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("passes two capitals, words in code, ordinary words and files outside the agent folders", () => {
+    const dir = repo({
+      "AGENTS.md": "You MUST run tests. NEVER push to main.\n`MUST MUST MUST` and `double-check your work`\n```\nIMPORTANT CRITICAL ALWAYS\nthink step by step\n```\nCheck the log; verify the import. Important: must not.\n",
+      "docs/notes.md": "MUST NEVER ALWAYS IMPORTANT. Think step by step.\n",
+      ".claude/hooks/x.mjs": "// MUST NEVER ALWAYS\n",
+    });
+    try {
+      assert.deepEqual(instructionBoosters(dir), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("this repository passes, and the check is a universal rule", () => {
+    assert.deepEqual(instructionBoosters(ROOT), []);
+    assert.ok(createUniversalChecks(ROOT).some((c) => c.name.startsWith("agent instructions: no dense all-caps")));
   });
 });

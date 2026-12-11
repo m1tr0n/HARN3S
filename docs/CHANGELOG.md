@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - pressure words in agent instructions (2026-12-11)
+### Added
+- Rule check 23 (universal, so adopting projects get it): Markdown an agent loads (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.md`/`.mdc` under `.claude`, `.agents`, `.cursor`, `.codex`) fails with three or more all-caps pressure words (MUST, NEVER, ALWAYS, CRITICAL, IMPORTANT, MANDATORY) in one file, or a generic booster ("double-check your work", "re-verify before…", "think step by step", "take a deep breath", "don't be lazy"). Code blocks and inline code are left out. An adopted project now runs 22 checks.
+
 ## [Unreleased] - prompt audit of the instruction files (2026-12-11)
 ### Changed
 - `docs/PROMPT-AUDIT-2026-12-11.md`: audit of `CLAUDE.md`, `AGENTS.md`, `MODEL-RULES`, the agents and the skills with the prompt-audit guide; 12 findings, 8 applied, 3 left to the owner, 1 kept.

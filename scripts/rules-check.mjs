@@ -43,6 +43,42 @@ const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)
 const SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/i;
 const LOCAL_URL_RE = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i;
 
+// Pressure words and generic boosters (DECISIONS "Rule check for pressure words in agent instructions"):
+// text written for older models that makes current ones over-apply a rule or re-check without a target.
+const PRESSURE_RE = /\b(?:MUST|NEVER|ALWAYS|CRITICAL|IMPORTANT|MANDATORY)\b/g;
+const PRESSURE_LIMIT = 3;
+const BOOSTER_RE = /\bdouble-?check(?:ing)? (?:your|all|every)\w*\b|\bre-?verify (?:before|your|everything)\b|\bthink step[- ]by[- ]step\b|\btake a deep breath\b|\b(?:do not|don't) be lazy\b/gi;
+
+/**
+ * Agent instruction files under `root` (Markdown an agent loads) that shout or carry a generic
+ * booster, one line each; code blocks and inline code are left out. Empty when every file is plain.
+ */
+export function instructionBoosters(root = ROOT) {
+  const files = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== ".observations" && e.name !== "node_modules") walk(abs); } // symlinks are neither
+      else if (e.isFile() && /\.(?:md|mdc)$/i.test(e.name)) files.push(abs);
+    }
+  };
+  for (const d of [".claude", ".agents", ".cursor", ".codex"]) walk(path.join(root, d));
+  for (const f of ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]) if (existsSync(path.join(root, f))) files.push(path.join(root, f));
+  const problems = [];
+  for (const abs of files) {
+    let text = "";
+    try { text = readFileSync(abs, "utf8"); } catch { continue; }
+    const prose = text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
+    const rel = path.relative(root, abs).split(path.sep).join("/");
+    const caps = prose.match(PRESSURE_RE) ?? [];
+    if (caps.length >= PRESSURE_LIMIT) problems.push(`${rel} has ${caps.length} all-caps pressure words (${[...new Set(caps)].join(", ")}): state each rule once at normal volume with its reason`);
+    for (const m of new Set((prose.match(BOOSTER_RE) ?? []).map((s) => s.toLowerCase()))) problems.push(`${rel} says "${m}": name the specific check instead`);
+  }
+  return problems;
+}
+
 /** Problems in the agent configuration under `root`, one line each; empty when it is clean. */
 export function agentConfigProblems(root = ROOT) {
   const problems = [];
@@ -424,6 +460,13 @@ export function createUniversalChecks(root = ROOT) {
       name: "agent setup: no hidden characters, permission bypass, unpinned or plaintext MCP servers, or download-to-shell",
       run: () => {
         const problems = agentConfigProblems(root);
+        return problems.length > 0 ? problems.slice(0, 8).join("; ") : null;
+      },
+    },
+    {
+      name: "agent instructions: no dense all-caps pressure words or generic boosters",
+      run: () => {
+        const problems = instructionBoosters(root);
         return problems.length > 0 ? problems.slice(0, 8).join("; ") : null;
       },
     },
