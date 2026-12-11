@@ -35,6 +35,64 @@ function walkAgentFilesFallback(root) {
   return out.sort();
 }
 
+// Agent setup checks, after the safe-anything project's agent rules (MIT): what a pull request can change in the
+// agent's own configuration. Invisible or bidirectional characters hide text from a reviewer (a BOM at the start
+// is allowed; the zero-width joiner is left out because emoji use it).
+const INVISIBLE_RE = /[​‌‎‏‪-‮⁠-⁤⁦-⁩\u{E0000}-\u{E007F}]|(?<!^)﻿/u;
+const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/;
+const SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/i;
+const LOCAL_URL_RE = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i;
+
+/** Problems in the agent configuration under `root`, one line each; empty when it is clean. */
+export function agentConfigProblems(root = ROOT) {
+  const problems = [];
+  const files = [];
+  const rel = (abs) => path.relative(root, abs).split(path.sep).join("/");
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== ".observations" && e.name !== "node_modules") walk(abs); } // symlinks are neither
+      else if (e.isFile() && /\.(?:md|mdc|json|toml)$/i.test(e.name)) files.push(abs);
+    }
+  };
+  for (const d of [".claude", ".agents", ".cursor", ".codex"]) walk(path.join(root, d));
+  for (const f of ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".mcp.json"]) if (existsSync(path.join(root, f))) files.push(path.join(root, f));
+  for (const abs of files) {
+    let text = "";
+    try { text = readFileSync(abs, "utf8"); } catch { continue; }
+    if (INVISIBLE_RE.test(text)) problems.push(`${rel(abs)} holds an invisible or bidirectional Unicode character`);
+    if (/\/skills\/|\/commands\//.test(`/${rel(abs)}`) && PIPE_TO_SHELL_RE.test(text)) problems.push(`${rel(abs)} pipes a download into a shell`);
+  }
+  const json = (p) => { try { return JSON.parse(readFileSync(path.join(root, p), "utf8")); } catch { return null; } };
+  const settings = existsSync(path.join(root, ".claude/settings.json")) ? json(".claude/settings.json") : null;
+  if (settings) {
+    const perms = settings.permissions ?? {};
+    if (perms.defaultMode === "bypassPermissions") problems.push(".claude/settings.json sets permissions.defaultMode to bypassPermissions");
+    if ((perms.allow ?? []).some((a) => /^Bash(?:\((?:\*|\*:\*)?\))?$/.test(String(a).trim()))) problems.push(".claude/settings.json allows every Bash command");
+    if (settings.enableAllProjectMcpServers === true) problems.push(".claude/settings.json enables every project MCP server without a prompt");
+    for (const groups of Object.values(settings.hooks ?? {})) {
+      for (const g of Array.isArray(groups) ? groups : []) {
+        for (const h of g?.hooks ?? []) if (PIPE_TO_SHELL_RE.test(String(h?.command ?? ""))) problems.push(".claude/settings.json has a hook that pipes a download into a shell");
+      }
+    }
+  }
+  const mcp = existsSync(path.join(root, ".mcp.json")) ? json(".mcp.json") : null;
+  for (const [name, s] of Object.entries(mcp?.mcpServers ?? {})) {
+    const args = (s?.args ?? []).map(String);
+    if (/(?:^|[\\/])npx(?:\.cmd)?$/i.test(String(s?.command ?? "")) && args.some((a) => a === "-y" || a === "--yes")) {
+      const pkg = args.find((a) => !a.startsWith("-"));
+      if (pkg && !/^(?:@[^/]+\/)?[^@/]+@\S+$/.test(pkg)) problems.push(`.mcp.json server ${name} runs \`npx -y ${pkg}\` without a pinned version`);
+    }
+    for (const [k, v] of Object.entries(s?.env ?? {})) {
+      if (SECRET_KEY_RE.test(k) && typeof v === "string" && v && !/^\$\{?[A-Za-z_]/.test(v)) problems.push(`.mcp.json server ${name} holds a plaintext value for ${k}; use \${${k}}`);
+    }
+    if (typeof s?.url === "string" && /^http:\/\//i.test(s.url) && !LOCAL_URL_RE.test(s.url)) problems.push(`.mcp.json server ${name} uses an unencrypted http:// URL`);
+  }
+  return problems;
+}
+
 export function createUniversalChecks(root = ROOT) {
   const read = (p) => readFileSync(path.join(root, p), "utf8");
   const exists = (p) => existsSync(path.join(root, p));
@@ -360,6 +418,13 @@ export function createUniversalChecks(root = ROOT) {
           }
         }
         return broken.length > 0 ? broken.join("; ") : null;
+      },
+    },
+    {
+      name: "agent setup: no hidden characters, permission bypass, unpinned or plaintext MCP servers, or download-to-shell",
+      run: () => {
+        const problems = agentConfigProblems(root);
+        return problems.length > 0 ? problems.slice(0, 8).join("; ") : null;
       },
     },
     {

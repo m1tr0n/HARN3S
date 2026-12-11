@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased] - sandbox path, foreign instructions, claude config, managed policy, bulk home writes, agent setup check, paired hook latency (2026-12-11)
+### Fixed
+- The sandbox wrapper failed with a missing module whenever the shell's working directory was not the repository root (it named `scripts/sandbox-run.mjs` relatively). From another directory it now names the script absolutely, passes `--root` with the repository root and runs the command after a `cd` back to the working directory; from the root it is unchanged.
+- The F34 hook process check failed on slow Windows runners although the hooks did the same work. It now times a bare `node -e ""` just before each probe and passes when p95 ≤ 250 ms, or when the hook's median overhead over that control is ≤ 150 ms and p95 ≤ 1,000 ms; the report shows both.
+### Changed
+- `claude mcp add`, `add-json` and `add-from-claude-desktop` outside `--scope project`, `claude plugin install`, `enable` and `update`, and `claude plugin marketplace add` are refused, also through `npx` or `bunx`.
+- Claude Code's managed policy folders (`/etc/claude-code`, `/Library/Application Support/ClaudeCode`, `C:\Program Files\ClaudeCode`, `C:\ProgramData\ClaudeCode`) are refused as shell write targets.
+- A bulk copy, sync or unpack into the home directory itself or into `~/.ssh`, `~/.config`, `~/.config/git` or `~/.config/fish` is refused: recursive `cp`/`mv` of a folder's contents, `rsync`/`scp`, `tar` extraction, `unzip`, `curl -O` and `wget` there, also after `cd`. Copying a named file or folder into home, and `git clone` there, stay allowed.
+### Added
+- guard-bash notes, without refusing, when `git clone`, `gh repo clone`, `tar` extraction or `unzip` puts third-party code inside the project, where Claude Code loads a `CLAUDE.md` as instructions.
+- Rule check 21, "agent setup", after safe-anything's agent rules (MIT): invisible or bidirectional Unicode in agent instruction files; `bypassPermissions`, a blanket `Bash` allow or `enableAllProjectMcpServers` in `.claude/settings.json`; `npx -y` of an unpinned package, plaintext secrets and non-local `http://` URLs in `.mcp.json`; a download piped into a shell in hooks, skills and commands.
+
 ## [Unreleased] - Claude Code's user folder (2026-12-11)
 ### Changed
 - The shell may no longer write what Claude Code loads in every project from the user's Claude folder (`~/.claude`, and `CLAUDE_CONFIG_DIR` when set): the settings and account files, the user memory file, the `rules`, `agents`, `skills`, `commands`, `output-styles`, `plugins`, `workflows` and `agent-memory` folders, and the folder itself. `CLAUDE_CODE_PLUGIN_CACHE_DIR` counts as a plugins folder. Reads and the folder's other files stay allowed (DECISIONS "Shell writes to Claude Code's user folder are refused", owner approval 2026-12-11).

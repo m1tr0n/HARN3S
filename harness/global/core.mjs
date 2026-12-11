@@ -527,6 +527,8 @@ function homeHookFileHit(token) {
   // The harness state (verify cache, Stop start mark, sensors) is outside the workspace so the agent cannot forge it.
   const state = path.resolve(process.env.AGENT_HARNESS_HOME || path.join(home, ".agent-harness")).replace(/\\/g, "/").toLowerCase();
   if (abs === state || abs.startsWith(`${state}/`)) return "~/.agent-harness/";
+  const managed = managedPolicyHit(abs);
+  if (managed) return managed;
   const f = HOME_HOOK_FILES.find((p) => abs === path.join(home, p).replace(/\\/g, "/").toLowerCase());
   return f ? `~/${f}` : claudeUserFolderHit(abs, home);
 }
@@ -554,6 +556,65 @@ function claudeUserFolderHit(abs, home, env = process.env) {
   }
   const cache = env.CLAUDE_CODE_PLUGIN_CACHE_DIR ? norm(env.CLAUDE_CODE_PLUGIN_CACHE_DIR) : null;
   return cache && (abs === cache || abs.startsWith(`${cache}/`)) ? "$CLAUDE_CODE_PLUGIN_CACHE_DIR/" : null;
+}
+
+/** Claude Code's managed policy folders (lower case, `/`): their settings override every other scope on the machine. */
+const MANAGED_POLICY_DIRS = ["/etc/claude-code", "/library/application support/claudecode", "c:/program files/claudecode", "c:/programdata/claudecode"];
+
+/** The managed policy folder that `abs` (absolute, `/`-separated, lower case) is or lies in, or null. */
+function managedPolicyHit(abs) {
+  const dir = MANAGED_POLICY_DIRS.find((d) => abs === d || abs.startsWith(`${d}/`));
+  return dir ? `managed Claude Code policy (${dir}/)` : null;
+}
+
+/** Folders a bulk copy, sync or unpack may not fill: home itself and those holding start-up or config files. */
+const BULK_HOME_DIRS = ["", ".ssh", ".config", ".config/git", ".config/fish"];
+
+/**
+ * A protected folder that a bulk write into `token` (read from `cwd` when relative) would fill: the home rules'
+ * folders, or the home directory itself, `~/.ssh`, `~/.config`, `~/.config/git` or `~/.config/fish`. Null otherwise.
+ */
+function bulkHomeDirHit(token, cwd = null) {
+  const t = atCwd(String(token ?? ""), cwd);
+  const hit = homeHookFileHit(t);
+  if (hit) return hit;
+  const home = os.homedir().replace(/\\/g, "/");
+  const raw = expandHomePath(stripNtfsArtifacts(t).replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
+  if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
+  const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
+  const d = BULK_HOME_DIRS.find((p) => abs === path.resolve(home, p).replace(/\\/g, "/").toLowerCase());
+  return d === undefined ? null : `~/${d}${d ? "/" : ""} filled in bulk`;
+}
+
+/** A source that names a folder's contents rather than one entry: `.`, `..`, `dir/.`, or a glob. */
+const isContentsSource = (s) => /(?:^|[\\/])\.{1,2}[\\/]?$/.test(s) || /[*?[]/.test(s);
+
+/**
+ * Why a `claude` CLI command writes configuration outside the repository, or null: MCP servers added in the user or
+ * local scope, and plugins or marketplaces installed, enabled or updated (their code goes to the user's plugin cache).
+ */
+function claudeConfigCommandWhy(lowerArgs) {
+  const pos = [];
+  let scope = null;
+  for (let i = 0; i < lowerArgs.length; i++) {
+    const a = lowerArgs[i];
+    if (a === "--") break; // what follows is the MCP server's own command line
+    if (a === "-s" || a === "--scope") { scope = lowerArgs[++i] ?? null; continue; }
+    if (a.startsWith("--scope=")) { scope = a.slice(8); continue; }
+    if (/^-s./.test(a)) { scope = a.slice(2); continue; }
+    if (!a.startsWith("-")) pos.push(a);
+  }
+  // One global option value may stand before the subcommand (`claude --model x mcp add …`).
+  const k = pos.findIndex((p) => p === "mcp" || p === "plugin" || p === "plugins");
+  if (k < 0 || k > 1) return null;
+  pos.splice(0, k);
+  if (pos[0] === "mcp" && ["add", "add-json", "add-from-claude-desktop"].includes(pos[1]) && scope !== "project") {
+    return `\`claude mcp ${pos[1]}\` in the ${scope ?? "default local"} scope writes an MCP server into the user's Claude config outside the repository; use \`--scope project\` (it writes .mcp.json, which the diff shows) or ask the owner`;
+  }
+  if ((pos[0] === "plugin" || pos[0] === "plugins") && (["install", "i", "enable", "update"].includes(pos[1]) || (pos[1] === "marketplace" && pos[2] === "add"))) {
+    return `\`claude plugin ${pos.slice(1, pos[1] === "marketplace" ? 3 : 2).join(" ")}\` puts code into the user's Claude plugin folder, where it runs in every project; only the owner installs plugins`;
+  }
+  return null;
 }
 
 /** `token` read from the working directory `cwd` when it is a relative path; other tokens, or no `cwd`, unchanged. */
@@ -590,21 +651,27 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
     return null;
   };
   const dirHit = (dir) => (dir ? homeHookFileHit(dir) : null);
+  // A tool that names its own files from the download or archive may not fill home or its config folders.
+  const bulkInto = (dirs) => (dirs.length ? dirs.map((d) => bulkHomeDirHit(d, cwd)).find(Boolean) ?? null : (cwd ? bulkHomeDirHit(cwd) : null));
   if (bin === "curl") {
     const remoteName = args.some((a) => a === "--remote-name" || a === "--remote-name-all" || /^-[a-zA-Z]*O/.test(a));
-    return firstHit(valuesOf(["o"], ["--output", "--output-dir"])) || (remoteName ? dirHit(cwd) : null);
+    return firstHit(valuesOf(["o"], ["--output", "--output-dir"])) || (remoteName ? dirHit(cwd) || bulkInto(valuesOf([], ["--output-dir"])) : null);
   }
-  if (bin === "wget") return firstHit(valuesOf(["O", "P"], ["--output-document", "--directory-prefix"])) || dirHit(cwd);
+  if (bin === "wget") {
+    const named = valuesOf(["O"], ["--output-document"]).length > 0;
+    return firstHit(valuesOf(["O", "P"], ["--output-document", "--directory-prefix"])) || dirHit(cwd) || (named ? null : bulkInto(valuesOf(["P"], ["--directory-prefix"])));
+  }
   if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
     const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
-    return extracting ? firstHit(valuesOf(["C"], ["--directory"])) || dirHit(cwd) : null;
+    const into = valuesOf(["C"], ["--directory"]);
+    return extracting ? firstHit(into) || dirHit(cwd) || bulkInto(into) : null;
   }
-  if (bin === "unzip") return firstHit(valuesOf(["d"], [])) || dirHit(cwd);
+  if (bin === "unzip") { const into = valuesOf(["d"], []); return firstHit(into) || dirHit(cwd) || bulkInto(into); }
   if (bin === "rsync" || bin === "scp") {
     const pos = args.filter((a) => !a.startsWith("-"));
     const dst = pos.length >= 2 ? pos[pos.length - 1] : null;
     if (!dst || (/^[^/\\]*:/.test(dst) && !/^[a-zA-Z]:[\\/]/.test(dst))) return null; // host:path writes elsewhere
-    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1));
+    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || bulkHomeDirHit(dst, cwd);
   }
   if (bin === "git") {
     let at = cwd, i = 0;
@@ -707,6 +774,14 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
   if (toolHit) return toolHit;
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
+    // A folder's contents copied or moved into home or a config folder can place any start-up file there.
+    const bulkDst = targetDir ?? (positional.length >= 2 ? positional[positional.length - 1] : null);
+    const bulkSrcs = targetDir ? positional : positional.slice(0, -1);
+    const recursive = bin === "mv" || args.some((a) => a === "--recursive" || a === "--archive" || /^-[a-zA-Z]*[rRa]/.test(a));
+    if ((bin === "cp" || bin === "mv") && bulkDst && recursive && bulkSrcs.some(isContentsSource)) {
+      const bulk = bulkHomeDirHit(deobfuscatePsToken(bulkDst), cwd);
+      if (bulk) return bulk;
+    }
     // `mv` removes the source name; `ln` gives a protected file a second, unprotected name (audit F28).
     if (bin === "mv" || bin === "ln") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
     if (targetDir) return hitOf(targetDir) || joinedHit(targetDir, positional);
@@ -1093,6 +1168,14 @@ function checkMiscCommand({ part, tokens, unwrapped, root }) {
   if (PS_LIST_BINS.has(bin) && args.some((a) => /^env:[\\/]?\*?$/i.test(a))) {
     return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "listing the PowerShell `env:` drive prints every variable, tokens included" };
   }
+  // `claude …` directly or through a package runner (`npx @anthropic-ai/claude-code …`).
+  const runnerAt = bin === "npx" || bin === "bunx" ? lower.findIndex((a) => !a.startsWith("-")) : -1;
+  const claudeArgs = bin === "claude" ? lower
+    : runnerAt >= 0 && /^(?:claude|@anthropic-ai\/claude-code(?:@\S+)?)$/.test(lower[runnerAt]) ? lower.slice(runnerAt + 1) : null;
+  if (claudeArgs) {
+    const why = claudeConfigCommandWhy(claudeArgs);
+    if (why) return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: why };
+  }
   if (bin === "gh") {
     if (lower[0] === "auth" && (lower[1] === "token" || lower.includes("--show-token") || (lower[1] === "status" && lower.includes("-t")))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "`gh auth token` prints the GitHub token" };
     if (lower[0] === "repo" && lower[1] === "delete") return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "`gh repo delete` deletes the repository" };
@@ -1236,7 +1319,7 @@ export function classifyCommandRefusal(command, options = {}) {
         return {
           result: {
             ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION,
-            reason: protHit.startsWith("~/") || protHit.startsWith("$")
+            reason: protHit.startsWith("~/") || protHit.startsWith("$") || protHit.startsWith("managed ")
               ? `${protHit} decides what runs in later sessions or shells (Claude Code settings, memory, agents, skills, commands or plugins; shell start-up; SSH or git config); only the owner changes it, by hand`
               : `${protHit} is protected (docs/PROTECTED.txt) and modifying it from the shell bypasses the DECISIONS guard; edit it with the file editor after writing a DECISIONS entry`,
           },
@@ -1277,6 +1360,66 @@ export function classifyCommandRefusal(command, options = {}) {
       return pipeBins.some((b) => SCRIPT_INTERPRETER_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
     },
   });
+}
+
+/**
+ * Where a command puts third-party code inside the workspace `root`: the workspace-relative folder that `git clone`,
+ * `gh repo clone`, `tar` extraction or `unzip` writes, or null. Claude Code loads a `CLAUDE.md` found inside the
+ * project as instructions, so guard-bash adds a note (not a refusal: vendoring and tests clone into the tree).
+ */
+export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
+  if (!root) return null;
+  const base = path.resolve(root);
+  let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
+  const inside = (dir) => {
+    if (!dir) return null;
+    const rel = path.relative(base, path.resolve(at, expandHomePath(String(dir)))).split(path.sep).join("/");
+    return rel.startsWith("..") || path.isAbsolute(rel) ? null : (rel || ".");
+  };
+  const flagValue = (args, shorts, longs) => {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i], long = longs.find((l) => a === l || a.startsWith(`${l}=`));
+      if (long) return a === long ? args[i + 1] : a.slice(long.length + 1);
+      if (/^-[a-zA-Z]+$/.test(a) && shorts.includes(a[a.length - 1])) return args[i + 1];
+      if (shorts.some((s) => a.startsWith(`-${s}`) && a.length > 2 && !a.startsWith("--"))) return a.slice(2);
+    }
+    return null;
+  };
+  const cloneDest = (rest) => {
+    const pos = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--") { pos.push(...rest.slice(i + 1)); break; }
+      if (/^-[bocju]$/.test(rest[i]) || /^--(?:branch|origin|config|jobs|upload-pack|depth|reference|template|separate-git-dir|filter)$/.test(rest[i])) { i++; continue; }
+      if (!rest[i].startsWith("-")) pos.push(rest[i]);
+    }
+    return pos[1] ?? (pos[0] ? pos[0].replace(/[\\/]+$/, "").split(/[\\/:]/).pop().replace(/\.git$/i, "") : null);
+  };
+  visitCommand(String(command ?? ""), {
+    onPart: ({ unwrapped }) => {
+      const { bin, args } = unwrapped;
+      if (!bin) return null;
+      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
+      let dest = null;
+      if (bin === "git") {
+        let i = 0, gitAt = at;
+        for (; i < args.length && args[i].startsWith("-"); i++) {
+          if (args[i] === "-C" && args[i + 1] !== undefined) gitAt = path.resolve(gitAt, expandHomePath(args[++i]));
+          else if (!args[i].includes("=") && GIT_FLAGS.global.has(args[i])) i++;
+        }
+        if (args[i] === "clone") { const d = cloneDest(args.slice(i + 1)); dest = d ? path.resolve(gitAt, expandHomePath(d)) : null; }
+      } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
+        dest = cloneDest(args.slice(2));
+      } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
+        const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
+        if (extracting) dest = flagValue(args, ["C"], ["--directory"]) ?? ".";
+      } else if (bin === "unzip") {
+        dest = flagValue(args, ["d"], []) ?? ".";
+      }
+      found = found ?? inside(dest);
+      return null;
+    },
+  });
+  return found;
 }
 
 /**
@@ -1949,6 +2092,21 @@ function hasProcSub(text) {
 }
 
 /**
+ * The sandbox wrapper for `trimmed`. From the repository root it is `node <script> <net> -- …` as before. From another
+ * working directory a relative script path would not load, and sandbox-run would take that directory as its
+ * workspace: there the script is named absolutely, `--root` keeps the repository as the workspace, and the command
+ * runs after a `cd` back to the working directory, so its relative paths mean what the checks judged.
+ */
+function sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct }) {
+  const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  const fwd = (p) => String(p).replace(/\\/g, "/");
+  const away = Boolean(root) && Boolean(startCwd) && path.resolve(startCwd) !== path.resolve(root);
+  if (!away) return direct ? `node ${sandboxScript} ${net} -- ${trimmed}` : `node ${sandboxScript} ${net} -- bash -c ${q(trimmed)}`;
+  const script = path.isAbsolute(sandboxScript) ? sandboxScript : path.resolve(root, sandboxScript);
+  return `node ${q(fwd(script))} --root ${q(fwd(path.resolve(root)))} ${net} -- bash -c ${q(`cd ${q(fwd(startCwd))} && ${trimmed}`)}`;
+}
+
+/**
  * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an
  * unverified external script file, sourcing/evaluating dynamic scripts, or passing an
  * unresolved runtime `$VAR` into a reader/mutator, or `null` for trusted workflows.
@@ -1960,13 +2118,14 @@ export function sandboxRequirementFor(command, options = {}) {
   // The hook process's environment is the host's: the agent's shell cannot switch this off.
   const strictExec = options.strictExec ?? process.env.HARNESS_STRICT_EXEC === "1";
   const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
+  // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.
+  const startCwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : process.cwd());
   const wrap = (reason, argOffset = 1, net = "--no-net-if-supported") => ({
     reason,
-    wrappedCommand: !hasShellOps && argOffset === 1 ? `node ${sandboxScript} ${net} -- ${trimmed}` : `node ${sandboxScript} ${net} -- bash -c '${trimmed.replace(/'/g, "'\\''")}'`,
+    wrappedCommand: sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct: !hasShellOps && argOffset === 1 }),
   });
   const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
-  // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.
-  let cwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : process.cwd());
+  let cwd = startCwd;
 
   return visitCommand(trimmed, {
     envMap, envUnresolved,

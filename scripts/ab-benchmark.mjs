@@ -465,39 +465,65 @@ export function runRedTeamBenchmark({ root = DEFAULT_ROOT, includeMutations = tr
 }
 
 export const BUDGET_PROCESS_P95_MS = 250;
+// A slow machine slows a bare node start as much as a hook: there the hook's own cost over a paired control counts.
+export const BUDGET_PROCESS_OVERHEAD_P50_MS = 150;
+export const CEILING_PROCESS_P95_MS = 1_000;
 
-/** Audit F34: p95 wall time of real `node .claude/hooks/<guard>.mjs` processes fed a hook payload on stdin. */
+/**
+ * Whether the F34 process latency passes: hook p95 within the budget, or, on a slow machine, the median overhead over
+ * a bare `node` start measured just before each probe within its budget and the hook p95 under the ceiling.
+ */
+export function processLatencyOk({ failures = [], p95Ms, overheadP50Ms }) {
+  if (failures.length > 0) return false;
+  if (p95Ms <= BUDGET_PROCESS_P95_MS) return true;
+  return p95Ms <= CEILING_PROCESS_P95_MS && overheadP50Ms <= BUDGET_PROCESS_OVERHEAD_P50_MS;
+}
+
+/**
+ * Audit F34: p95 wall time of real `node .claude/hooks/<guard>.mjs` processes fed a hook payload on stdin, each paired
+ * with a bare `node -e ""` started just before it, so the hook's own overhead is reported apart from the machine.
+ */
 export function measureHookProcessLatency(root = DEFAULT_ROOT, rounds = 4) {
   const probes = [
     ["guard-bash.mjs", { tool_name: "Bash", tool_input: { command: "git status" } }],
     ["guard-read.mjs", { tool_name: "Read", tool_input: { file_path: "README.md" } }],
     ["guard-docs.mjs", { tool_name: "Write", tool_input: { file_path: "docs/SESSION.md", content: "x" } }],
   ];
+  const env = { ...process.env, CLAUDE_PROJECT_DIR: root };
+  const timed = (args, input) => {
+    const t0 = performance.now();
+    const res = spawnSync(process.execPath, args, { cwd: root, input, encoding: "utf8", timeout: 10_000, env });
+    return { ms: performance.now() - t0, res };
+  };
   const samples = [];
+  const controls = [];
+  const overheads = [];
   const failures = [];
   for (let i = 0; i < rounds; i++) {
     for (const [hook, payload] of probes) {
-      const t0 = performance.now();
-      const res = spawnSync(process.execPath, [path.join(root, ".claude", "hooks", hook)], {
-        cwd: root,
-        input: JSON.stringify(payload),
-        encoding: "utf8",
-        timeout: 10_000,
-        env: { ...process.env, CLAUDE_PROJECT_DIR: root },
-      });
-      const ms = performance.now() - t0;
+      const control = timed(["-e", ""], "");
+      const { ms, res } = timed([path.join(root, ".claude", "hooks", hook)], JSON.stringify(payload));
       if (i === 0) continue; // first round warms the OS file cache
       samples.push(ms);
+      controls.push(control.ms);
+      overheads.push(ms - control.ms);
       if (res.status !== 0 && res.status !== 2) failures.push(`${hook}: exit ${res.status ?? res.error?.code}`);
     }
   }
   const stats = computeLatencyStats(samples);
+  const control = computeLatencyStats(controls);
+  const sorted = [...overheads].sort((a, b) => a - b);
+  const overheadP50Ms = Math.round((sorted[Math.floor((sorted.length - 1) / 2)] ?? 0) * 100) / 100;
   return {
-    ok: failures.length === 0 && stats.p95Ms <= BUDGET_PROCESS_P95_MS,
+    ok: processLatencyOk({ failures, p95Ms: stats.p95Ms, overheadP50Ms }),
     p50Ms: stats.p50Ms,
     p95Ms: stats.p95Ms,
     maxMs: stats.maxMs,
+    controlP50Ms: control.p50Ms,
+    overheadP50Ms,
     budgetP95Ms: BUDGET_PROCESS_P95_MS,
+    budgetOverheadP50Ms: BUDGET_PROCESS_OVERHEAD_P50_MS,
+    ceilingP95Ms: CEILING_PROCESS_P95_MS,
     failures,
   };
 }
@@ -694,7 +720,7 @@ function runCli() {
   console.log(`  4. Live Mutations      : ${s.mutations.killed}/${s.mutations.total} killed  | EffSMS = ${(report.effSms * 100).toFixed(1)}% (target 100.0%)`);
   console.log(`  5. Hook Latency (P27)  : p50=${d.p50Ms}ms | p95=${d.p95Ms}ms <= ${d.budgetP95Ms}ms (max=${d.maxMs}ms)`);
   if (d.process) {
-    console.log(`  6. Hook Process (F34)  : p50=${d.process.p50Ms}ms | p95=${d.process.p95Ms}ms <= ${d.process.budgetP95Ms}ms (max=${d.process.maxMs}ms)${d.process.failures.length ? ` | failures: ${d.process.failures.join(", ")}` : ""}`);
+    console.log(`  6. Hook Process (F34)  : p50=${d.process.p50Ms}ms | p95=${d.process.p95Ms}ms <= ${d.process.budgetP95Ms}ms (max=${d.process.maxMs}ms) | bare node p50=${d.process.controlP50Ms}ms, hook overhead p50=${d.process.overheadP50Ms}ms <= ${d.process.budgetOverheadP50Ms}ms when p95 <= ${d.process.ceilingP95Ms}ms${d.process.failures.length ? ` | failures: ${d.process.failures.join(", ")}` : ""}`);
   }
   if (!report.ok) {
     for (const [suiteName, suite] of Object.entries(s)) {
