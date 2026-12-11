@@ -21,7 +21,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
+import { appendHookAudit, trackSessionAnomaly, updateSessionRecord } from "../../harness/global/audit.mjs";
 import { loadProtectedPaths } from "../../harness/global/core.mjs";
 
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
@@ -104,6 +104,30 @@ function makeResult(text) {
   };
 }
 
+/**
+ * The failing lines this session has not been told about: a `FAIL <check>` line whose check was not
+ * failing at the previous report of the session. Returns "" when every failing check was already
+ * reported, and the lines unchanged when no record can be kept or no check is named.
+ */
+export function newFailingLines(root, sessionId, failing) {
+  const lines = String(failing ?? "").split("\n").filter(Boolean);
+  const names = lines.map((l) => /^FAIL (.+)$/.exec(l)?.[1]?.trim()).filter(Boolean);
+  if (!names.length) return lines.join("\n");
+  try {
+    const before = updateSessionRecord(root, sessionId, "notes", (prev) => ({ ...prev, docsFailing: names }));
+    const seen = new Set(Array.isArray(before?.docsFailing) ? before.docsFailing : []);
+    const fresh = lines.filter((l) => { const n = /^FAIL (.+)$/.exec(l)?.[1]?.trim(); return n ? !seen.has(n) : true; });
+    return fresh.some((l) => /^FAIL /.test(l)) ? fresh.join("\n") : "";
+  } catch {
+    return lines.join("\n");
+  }
+}
+
+/** Records that every rule check passed, so a check that fails again is reported again. */
+function clearFailing(root, sessionId) {
+  try { updateSessionRecord(root, sessionId, "notes", (prev) => ({ ...prev, docsFailing: [] })); } catch {}
+}
+
 export function evaluate(parsed = {}, root = ROOT, opts = {}) {
   const t0 = performance.now();
   const shouldAudit = opts?.audit !== false;
@@ -172,6 +196,7 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
       timeout: 15_000,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     });
+    if (shouldAudit) clearFailing(root, sessionId);
     return emit(null);
   } catch (e) {
     const out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
@@ -186,7 +211,10 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
       );
     }
     // The checks cover the whole tree, so a failure may predate this edit: do not blame the edited file.
-    return emit(`rules:check has failing checks after editing ${rel}; they may predate this edit. Fix them before committing:\n${failing}`);
+    // A check already reported in this session stays quiet until it has passed again.
+    const report = shouldAudit ? newFailingLines(root, sessionId, failing) : failing;
+    if (!report) return emit(null);
+    return emit(`rules:check has failing checks after editing ${rel}; they may predate this edit. Fix them before committing:\n${report}`);
   }
 }
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - hook messages said once (2026-12-11)
+### Changed
+- The sandbox note is whole on the first sandboxed command of a session; later commands get one short line with the reason and the network mode. The advice about new files comes once; the advice to split off a network part comes every time it applies.
+- after-docs reports a failing rule check only when it was not failing at the previous protected-file edit of the session; a check that passed in between is reported again.
+- `verify` adds a line to `review: ESCALATE…` when the most recently started session has used its reviewer budget, instead of asking for a reviewer the hook would refuse.
+- On `resume`, the start note leaves out `docs/SESSION.md` when its text is unchanged for that session, and leaves out the learned facts. `compact` still gets both.
+### Added
+- `updateSessionRecord()` in `audit.mjs`: a per-session record in the harness state directory. Without a readable record every message is whole, as before.
+
 ## [Unreleased] - one hook event schema (2026-12-11)
 ### Added
 - `harness/global/host-events.mjs` (protected): one table of the hook config file, the host events used with the Claude Code event each stands for, and the tool names of each kind, for Claude Code, Antigravity, Cursor and Codex. `hostCoverage()` reads the four config files and reports which harness hooks each host runs and any event, command or matcher the table does not describe.

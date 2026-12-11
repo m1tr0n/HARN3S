@@ -185,7 +185,8 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     ? `PRE-COMMIT HOOK NOT ACTIVE: ${opts.hooksPathWarning}. Commits skip the rule and Floor Guard checks until the owner runs \`git config core.hooksPath .githooks\`.`
     : "";
   const warning = [guardWarning, disableWarning, hooksWarning].filter(Boolean).join("\n");
-  const learned = opts?.learned === false || typeof learnedFactsNote !== "function" ? null : learnedFactsNote(root, sessionId);
+  // A resumed conversation already holds the learned facts from its first start.
+  const learned = opts?.learned === false || payload?.source === "resume" || typeof learnedFactsNote !== "function" ? null : learnedFactsNote(root, sessionId);
   return {
     status: 0,
     output: {

@@ -13,7 +13,7 @@
 // Exit codes: 0 green, 1 red, 2 usage error.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readJsonSafe, writeAtomicJson } from "../harness/global/core.mjs";
@@ -239,11 +239,38 @@ async function runCheck(root, check, timeoutMs) {
   return { name: check.name, ok, ms: Date.now() - t0, excerpt: ok ? "" : failureExcerpt(out) };
 }
 
+/** The reviewer's own per-session budget (`SEPARATE_BUDGETS.reviewer` in the guard-agent hook). */
+export const REVIEWER_BUDGET = 2;
+
+/**
+ * Whether the most recently started session of this workspace (its newest `stop-state-*` record)
+ * has used the reviewer budget, by the guard-agent counter of the same session. False when either
+ * record is missing or unreadable: then the review line stays as it was.
+ */
+export function reviewerBudgetSpent(root, budget = REVIEWER_BUDGET) {
+  try {
+    const dir = resolveStateDir(root);
+    let newest = null;
+    for (const name of readdirSync(dir)) {
+      const m = /^stop-state-(.+)\.json$/.exec(name);
+      if (!m) continue;
+      const at = lstatSync(path.join(dir, name)).mtimeMs;
+      if (!newest || at > newest.at) newest = { key: m[1], at };
+    }
+    if (!newest) return false;
+    const counter = readJsonSafe(path.join(dir, `subagents-${newest.key}.json`), null);
+    return (Number(counter?.byType?.reviewer) || 0) >= budget;
+  } catch {
+    return false;
+  }
+}
+
 async function reviewRoute(root) {
   try {
     const { evaluateCriticGate } = await import(pathToFileURL(path.join(root, "harness", "global", "critic-gate.mjs")).href);
     const r = evaluateCriticGate({ root });
-    return { decision: r.decision, reasons: r.reasons ?? [] };
+    const spent = /^ESCALATE/.test(String(r.decision)) && reviewerBudgetSpent(root);
+    return { decision: r.decision, reasons: r.reasons ?? [], ...(spent ? { budgetSpent: true } : {}) };
   } catch (err) {
     return { decision: "UNAVAILABLE", reasons: [err instanceof Error ? err.message : String(err)] };
   }
@@ -288,6 +315,8 @@ export function formatResult(r) {
       const reasons = r.review.reasons.map((s) => (s.length > 140 ? `${s.slice(0, 140)}…` : s));
       const shown = reasons.slice(0, 3).join("; ") + (reasons.length > 3 ? `; +${reasons.length - 3} more` : "");
       lines.push(`review: ${r.review.decision}${shown ? ` — ${shown}` : ""}`);
+      // The guard-agent hook would refuse the reviewer: say so instead of asking for it.
+      if (r.review.budgetSpent) lines.push("review: the reviewer budget of this session is spent, so no reviewer runs; say so in the DECISIONS entry.");
     }
   } else {
     lines.push(`VERIFY RED: ${r.failed.join(", ")}`);

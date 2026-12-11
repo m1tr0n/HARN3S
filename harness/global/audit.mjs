@@ -43,6 +43,24 @@ export const resolveStateDir = (ws) => path.join(harnessHome(), "state", keyOf(n
 /** Resolves tamper-resistant out-of-workspace audit directory for `ws`. */
 export const resolveAuditDir = (ws) => path.join(harnessHome(), "audit", keyOf(normalizeWs(ws)));
 
+/**
+ * Reads and updates one per-session record `<kind>-<session>.json` in the state directory under its
+ * lock, and returns the record as it was before (null when there was none or it could not be read).
+ * Hooks use it to say a message once per session; a caller treats a thrown error as "no record",
+ * which gives the whole message.
+ */
+export function updateSessionRecord(ws, sessionId, kind, mutator) {
+  const dir = resolveStateDir(ws);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${String(kind).replace(/[^a-z-]/g, "")}-${safeSessionKey(sessionId)}.json`);
+  let before = null;
+  updateJsonState(file, (prev) => {
+    before = prev && typeof prev === "object" && !Array.isArray(prev) ? prev : null;
+    return mutator(before ?? {});
+  }, null);
+  return before;
+}
+
 function sanitizeAuditText(raw) {
   return String(raw ?? "")
     .replace(/[\r\n\t]+/g, " ")

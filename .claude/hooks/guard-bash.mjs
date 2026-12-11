@@ -4,7 +4,7 @@
 // in-process invocation by `agy-adapter.mjs`.
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
+import { appendHookAudit, trackSessionAnomaly, updateSessionRecord } from "../../harness/global/audit.mjs";
 import {
   FAIL_CLOSED_REASON,
   REFUSAL_RULES,
@@ -69,21 +69,41 @@ const NETWORK_RES = [
  * sandbox-run itself warns where the network stays on (proxy and env stripping only) or where
  * `--net-registry` turns it off.
  */
-export function sandboxNote(rawReason = "", command = "", wrappedCommand = "") {
+export function sandboxNote(rawReason = "", command = "", wrappedCommand = "", said = null) {
   // Only the wrapper's own flags, before its ` -- `: the command text itself may mention the flag.
   const wrapperFlags = String(wrappedCommand ?? "").split(" -- ")[0];
   const registry = /\s--net-registry(?:\s|$)/.test(` ${wrapperFlags}`);
   const net = registry ? "registry-only network" : "no network";
-  const parts = [`Whole command ran in the harness sandbox (${String(rawReason ?? "").slice(0, 40)}): writes outside the workspace or to home are denied; ${net}.`];
+  const reason = String(rawReason ?? "").slice(0, 40);
+  // `said` is what this session was already told (sandboxNoteOnce): then the sentence shrinks to a line.
+  const parts = [said?.base
+    ? `Ran in the harness sandbox (${reason}; ${net}).`
+    : `Whole command ran in the harness sandbox (${reason}): writes outside the workspace or to home are denied; ${net}.`];
   const cmd = String(command ?? "").slice(0, NOTE_SCAN_CHARS);
   const bare = cmd.replace(QUOTED_RE, "''");
-  if (WRITES_FILE_RES.some((re) => re.test(cmd)) || REDIRECT_RE.test(bare)) {
+  if (!said?.write && (WRITES_FILE_RES.some((re) => re.test(cmd)) || REDIRECT_RE.test(bare))) {
     parts.push("New files may fail in the repository root and in folders holding protected or secret files: edit with the Edit tool or write to .scratch/.");
   }
   if (!registry && COMPOUND_RE.test(bare.replace(FD_COPY_RE, " ")) && NETWORK_RES.some((re) => re.test(cmd)) && !UPLOAD_RE.test(cmd)) {
     parts.push("It uses the network: run that part as its own command.");
   }
   return parts.join(" ");
+}
+
+/**
+ * The sandbox note said once per session: the whole sentence on the first sandboxed command, a
+ * short line afterwards; the advice on new files once; the network advice each time it applies.
+ * Without a readable record the whole note is given.
+ */
+export function sandboxNoteOnce(root, sessionId, rawReason = "", command = "", wrappedCommand = "") {
+  const full = sandboxNote(rawReason, command, wrappedCommand);
+  try {
+    const writes = full.includes("New files may fail");
+    const before = updateSessionRecord(root, sessionId, "notes", (prev) => ({ ...prev, sandboxBase: true, sandboxWrite: prev.sandboxWrite === true || writes }));
+    return sandboxNote(rawReason, command, wrappedCommand, { base: before?.sandboxBase === true, write: before?.sandboxWrite === true });
+  } catch {
+    return full;
+  }
 }
 
 /**
@@ -247,8 +267,11 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
       safeAudit({ session: verdict.sessionId, shell: verdict.shell, hook: "guard-bash", tool: verdict.tool, decision: "sandbox", ruleId: verdict.ruleId, reason: verdict.rawReason, command: verdict.command, sandboxMode: verdict.sandboxMode, durationMs: performance.now() - t0 }, root);
     }
     // Audit F06: the model must know the whole command ran confined, or it misreads the failures.
-    // AGENTS.md explains the sandbox once per session; the note adds what this command will meet.
-    const note = sandboxNote(verdict.rawReason, verdict.command, verdict.wrappedCommand);
+    // AGENTS.md explains the sandbox once per session; the note adds what this command will meet,
+    // in full once per session (sandboxNoteOnce) when this run keeps session state.
+    const note = shouldAudit
+      ? sandboxNoteOnce(root, verdict.sessionId, verdict.rawReason, verdict.command, verdict.wrappedCommand)
+      : sandboxNote(verdict.rawReason, verdict.command, verdict.wrappedCommand);
     return {
       status: 0,
       output: {

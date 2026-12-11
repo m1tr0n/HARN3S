@@ -28,7 +28,7 @@
 //   echo '{"hook_event_name":"SessionStart","session_id":"x"}' | node .claude/hooks/handoff.mjs
 import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, fsyncSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -38,7 +38,7 @@ const AUDIT_URL = existsSync(new URL("./audit.mjs", import.meta.url))
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../../harness/global/core.mjs", import.meta.url);
-const { appendHookAudit, resolveStateDir } = await import(AUDIT_URL);
+const { appendHookAudit, resolveStateDir, updateSessionRecord } = await import(AUDIT_URL);
 const { keyOf } = await import(CORE_URL);
 
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
@@ -305,6 +305,22 @@ export function sessionFileNote(root = ROOT) {
   }
 }
 
+/**
+ * Whether a resumed session already holds this SESSION.md note: records the note's digest for the
+ * session on every start, and answers true only on `resume` when the recorded digest is the same.
+ * False without a record (an older global audit module, an unwritable state directory).
+ */
+export function sessionNoteAlreadyGiven(root, sessionId, source, sessionNote) {
+  if (!sessionNote || typeof updateSessionRecord !== "function") return false;
+  try {
+    const digest = createHash("sha256").update(sessionNote, "utf8").digest("hex").slice(0, 16);
+    const before = updateSessionRecord(root, sessionId || "default", "notes", (prev) => ({ ...prev, sessionDigest: digest }));
+    return source === "resume" && before?.sessionDigest === digest;
+  } catch {
+    return false;
+  }
+}
+
 export function buildNote(prev, parsed, now = Date.now(), root = ROOT) {
   const who = `${prev.shell}${prev.model ? ` (${prev.model})` : ""}`;
   const lines = [
@@ -528,8 +544,10 @@ export function handle(input, now = Date.now(), root = ROOT, opts = {}) {
       note = buildNote({ ...prev, plans }, parsed, now, root);
     }
     const sessionNote = sessionFileNote(root);
+    // A resumed conversation already holds an unchanged SESSION.md; `compact` gets it again (the summary may drop it).
+    const given = opts?.audit !== false && sessionNoteAlreadyGiven(root, me.session, input.source, sessionNote);
     const parts = [];
-    if (sessionNote) parts.push(sessionNote);
+    if (sessionNote && !given) parts.push(sessionNote);
     if (checkpoint) parts.push(formatCheckpointSection(checkpoint));
     if (note) parts.push(note);
     if (parts.length > 0) {

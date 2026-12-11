@@ -12,13 +12,13 @@ import { appendHookAudit, readHookAudit, resolveAuditDir, resolveStateDir, track
 import { LEARNED_HINTS, LEARNED_MAX, LEARNED_MAX_CHARS, LEARNED_RETIRE_AFTER, LEARNED_WINDOW, learnedFactsFrom, learnedFactsNote, recentRefusalSessions } from "../harness/global/learned.mjs";
 import { evaluateCriticGate, lastCommitMs } from "../harness/global/critic-gate.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
-import { decide as decideBash, evaluate as evaluateBash, sandboxNote } from "../.claude/hooks/guard-bash.mjs";
+import { decide as decideBash, evaluate as evaluateBash, sandboxNote, sandboxNoteOnce } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as evaluateAfterBash } from "../.claude/hooks/after-bash.mjs";
-import { evaluate as evaluateAfterDocs } from "../.claude/hooks/after-docs.mjs";
+import { evaluate as evaluateAfterDocs, newFailingLines } from "../.claude/hooks/after-docs.mjs";
 import { blockerOf, evaluate as evaluateStop } from "../.claude/hooks/stop-checks.mjs";
 import { evaluate as evaluateStart } from "../.claude/hooks/session-start.mjs";
-import { sessionFileNote } from "../.claude/hooks/handoff.mjs";
-import { CHECKS, changedPaths, configuredTestCommand, planChecks, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, runVerify, treeKey } from "../scripts/verify.mjs";
+import { evaluate as evaluateHandoff, sessionFileNote, sessionNoteAlreadyGiven } from "../.claude/hooks/handoff.mjs";
+import { CHECKS, REVIEWER_BUDGET, changedPaths, configuredTestCommand, planChecks, failureExcerpt, formatResult, levelOf, parseArgs, readVerifyState, reviewerBudgetSpent, runVerify, treeKey } from "../scripts/verify.mjs";
 import { indexIsCurrent, parseDecisions, renderIndex } from "../scripts/decisions-index.mjs";
 import { createUniversalChecks } from "../scripts/rules-check.mjs";
 import { HOOK_P95_BUDGET_MS, TOKEN_SESSIONS, cacheReadShare, claudeProjectDir, formatTokenReport, mineTrajectory, sessionTokenReport, transcriptTokenUsage } from "../scripts/harness-metrics.mjs";
@@ -2143,5 +2143,139 @@ describe("One hook event schema for other agents 2026-12-11", () => {
   it("keeps the module protected and owned", () => {
     assert.ok(readFileSync(path.join(ROOT, "docs", "PROTECTED.txt"), "utf8").split(/\r?\n/).includes("harness/global/host-events.mjs"));
     assert.match(readFileSync(path.join(ROOT, ".github", "CODEOWNERS"), "utf8"), /^\/harness\/global\/host-events\.mjs @/m);
+  });
+});
+
+describe("Hook messages said once per session 2026-12-11", () => {
+  const NEW_FILES = /New files may fail in the repository root/;
+  const NETWORK = /It uses the network: run that part as its own command\./;
+
+  it("gives the whole sandbox note once per session, then a short line", () => withHarnessHome(() => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "notes-ws-"));
+    try {
+      const wrap = "node scripts/sandbox-run.mjs --no-net-if-supported -- x";
+      const first = sandboxNoteOnce(ws, "s1", "unproven script", "sed -i s/a/b/ docs/x.md", wrap);
+      assert.equal(first, sandboxNote("unproven script", "sed -i s/a/b/ docs/x.md", wrap), "the first note is the whole note");
+      assert.match(first, NEW_FILES);
+      const second = sandboxNoteOnce(ws, "s1", "unproven script", "sed -i s/a/b/ docs/y.md", wrap);
+      assert.equal(second, "Ran in the harness sandbox (unproven script; no network).");
+      const net = sandboxNoteOnce(ws, "s1", "r", "while read l; do gh api x; done < <(echo a)", wrap);
+      assert.match(net, /^Ran in the harness sandbox \(r; no network\)\. /);
+      assert.match(net, NETWORK, "the network advice comes every time it applies");
+      assert.equal(sandboxNoteOnce(ws, "s2", "r", "node x", wrap), sandboxNote("r", "node x", wrap), "a new session gets the whole note");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  }));
+
+  it("the guard hook shortens the note only when it keeps session state", () => withHarnessHome(() => {
+    const note = (audit) => evaluateBash({ session_id: "once", tool_name: "Bash", tool_input: { command: "node /tmp/x.mjs" } }, ROOT, { audit }).output.hookSpecificOutput?.additionalContext ?? "";
+    assert.match(note(false), /^Whole command ran in the harness sandbox/);
+    assert.match(note(true), /^Whole command ran in the harness sandbox/);
+    assert.match(note(true), /^Ran in the harness sandbox \(/);
+    assert.match(note(false), /^Whole command ran in the harness sandbox/, "a run without state gets the whole note");
+  }));
+
+  it("gives the whole note when the session record cannot be kept", () => withHarnessHome((home) => {
+    writeFileSync(path.join(home, "state"), "not a directory");
+    const ws = mkdtempSync(path.join(os.tmpdir(), "notes-ws-"));
+    try {
+      for (let i = 0; i < 2; i++) assert.match(sandboxNoteOnce(ws, "s", "r", "node x", "w"), /^Whole command ran/);
+      assert.equal(newFailingLines(ws, "s", "FAIL a"), "FAIL a");
+      assert.equal(newFailingLines(ws, "s", "FAIL a"), "FAIL a");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  }));
+
+  it("after-docs reports a failing check once until it has passed again", () => withHarnessHome(() => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "notes-ws-"));
+    try {
+      assert.equal(newFailingLines(ws, "s", "FAIL a"), "FAIL a");
+      assert.equal(newFailingLines(ws, "s", "FAIL a"), "", "a check still failing is not repeated");
+      assert.equal(newFailingLines(ws, "s", "FAIL a\nFAIL b"), "FAIL b", "only the new check");
+      assert.equal(newFailingLines(ws, "s", "FAIL b"), "");
+      assert.equal(newFailingLines(ws, "s", "FAIL a\nFAIL b"), "FAIL a", "a check that passed in between is new again");
+      assert.equal(newFailingLines(ws, "other", "FAIL a"), "FAIL a", "another session is told");
+      assert.equal(newFailingLines(ws, "s", "line with chars > 4000"), "line with chars > 4000", "unnamed lines are kept");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  }));
+
+  it("the after-docs hook stays quiet on the second edit while the same check fails", () => withHarnessHome(() => {
+    const { dir } = tempRepo({
+      "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
+    });
+    try {
+      const edit = { session_id: "quiet", tool_name: "Edit", tool_input: { file_path: "docs/SESSION.md" }, tool_response: { filePath: path.join(dir, "docs", "SESSION.md") } };
+      const text = () => evaluateAfterDocs(edit, dir).output.hookSpecificOutput?.additionalContext ?? "";
+      assert.match(text(), /rules:check has failing checks after editing docs\/SESSION\.md/);
+      assert.doesNotMatch(text(), /rules:check has failing checks/);
+      assert.match(evaluateAfterDocs(edit, dir, { audit: false }).output.hookSpecificOutput?.additionalContext ?? "", /rules:check has failing checks/, "without state every report is whole");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("verify says when the reviewer budget of the latest session is spent", () => withHarnessHome(() => {
+    assert.equal(REVIEWER_BUDGET, SEPARATE_BUDGETS.reviewer);
+    const ws = mkdtempSync(path.join(os.tmpdir(), "notes-ws-"));
+    try {
+      assert.equal(reviewerBudgetSpent(ws), false, "no state");
+      const dir = resolveStateDir(ws);
+      mkdirSync(dir, { recursive: true });
+      const now = Date.now() / 1000;
+      writeFileSync(path.join(dir, "stop-state-old.json"), "{}");
+      utimesSync(path.join(dir, "stop-state-old.json"), now - 600, now - 600);
+      writeFileSync(path.join(dir, "subagents-old.json"), JSON.stringify({ started: 0, byType: { reviewer: 2 } }));
+      writeFileSync(path.join(dir, "stop-state-new.json"), "{}");
+      assert.equal(reviewerBudgetSpent(ws), false, "the latest session has not used it");
+      writeFileSync(path.join(dir, "subagents-new.json"), JSON.stringify({ started: 1, byType: { reviewer: 1 } }));
+      assert.equal(reviewerBudgetSpent(ws), false);
+      writeFileSync(path.join(dir, "subagents-new.json"), JSON.stringify({ started: 1, byType: { reviewer: 2 } }));
+      assert.equal(reviewerBudgetSpent(ws), true);
+      const r = { green: true, cached: true, cachedAt: "t", key: "k", profile: "p", base: "full", checks: [] };
+      const spent = formatResult({ ...r, review: { decision: "ESCALATE", reasons: ["x"], budgetSpent: true } });
+      assert.match(spent, /review: ESCALATE — x\nreview: the reviewer budget of this session is spent, so no reviewer runs/);
+      assert.doesNotMatch(formatResult({ ...r, review: { decision: "ESCALATE", reasons: ["x"] } }), /budget/);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  }));
+
+  it("a resumed session is not given an unchanged SESSION.md again", () => withHarnessHome(() => {
+    const { dir } = tempRepo({ "docs/SESSION.md": "# Session State\n\nUpdated: 2026-12-11\n" });
+    try {
+      const ctx = (source, opts = {}) => evaluateHandoff({ hook_event_name: "SessionStart", session_id: "r", source }, dir, opts).output.hookSpecificOutput?.additionalContext ?? "";
+      assert.match(ctx("startup"), /docs\/SESSION\.md, the live handoff/);
+      assert.doesNotMatch(ctx("resume"), /docs\/SESSION\.md, the live handoff/);
+      assert.match(ctx("compact"), /docs\/SESSION\.md, the live handoff/, "compact gets it again");
+      writeFileSync(path.join(dir, "docs", "SESSION.md"), "# Session State\n\nUpdated: 2026-12-12\n");
+      assert.match(ctx("resume"), /Updated: 2026-12-12/, "a changed file is given again");
+      assert.match(ctx("resume", { audit: false }), /Updated: 2026-12-12/, "without state it is always given");
+      assert.equal(sessionNoteAlreadyGiven(dir, "r", "startup", "x"), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it("a resumed session is not given the learned facts again", async () => {
+    const { dir } = tempRepo({ "a.txt": "x\n" });
+    try {
+      await withHarnessHome(() => {
+        const auditDir = resolveAuditDir(dir);
+        mkdirSync(auditDir, { recursive: true });
+        for (const id of ["a", "b", "c"]) writeFileSync(path.join(auditDir, `${id}.jsonl`), `${JSON.stringify({ session: id, hook: "guard-bash", decision: "deny", ruleId: "GIT_MASS_STAGE" })}\n`);
+        const ctx = (source) => evaluateStart({ session_id: "now", source }, dir, { audit: false }).output.hookSpecificOutput.additionalContext;
+        assert.match(ctx("startup"), /Learned from refusals/);
+        assert.doesNotMatch(ctx("resume"), /Learned from refusals/);
+        assert.match(ctx("compact"), /Learned from refusals/);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
