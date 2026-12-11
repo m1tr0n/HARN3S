@@ -1752,3 +1752,80 @@ describe("Claude Code auto memory is off under the harness 2026-12-11", () => {
     }
   });
 });
+
+describe("A growth budget for the harness 2026-12-11", () => {
+  it("harness source files stay within 1,500 lines and frozen files may not grow", async () => {
+    const { growthBudgetProblems, lineCount, FROZEN_LINES } = await import("../scripts/project-rules.mjs");
+    assert.deepEqual(growthBudgetProblems(ROOT), [], "this repository is within its budget");
+    assert.equal(lineCount(""), 0);
+    assert.equal(lineCount("a\nb\n"), 2);
+    assert.equal(lineCount("a\nb"), 2);
+    const ws = mkdtempSync(path.join(os.tmpdir(), "growth-"));
+    try {
+      mkdirSync(path.join(ws, "scripts"), { recursive: true });
+      mkdirSync(path.join(ws, "harness", "global"), { recursive: true });
+      const lines = (n) => "x\n".repeat(n);
+      writeFileSync(path.join(ws, "scripts", "ok.mjs"), lines(1500));
+      writeFileSync(path.join(ws, "scripts", "notes.md"), lines(3000));
+      assert.deepEqual(growthBudgetProblems(ws), [], "at the cap, and not a source file");
+      writeFileSync(path.join(ws, "scripts", "big.mjs"), lines(1501));
+      assert.match(growthBudgetProblems(ws).join("\n"), /scripts\/big\.mjs has 1501 lines, over the 1500-line cap/);
+      rmSync(path.join(ws, "scripts", "big.mjs"));
+      const frozen = { "harness/global/core.mjs": 1600 };
+      writeFileSync(path.join(ws, "harness", "global", "core.mjs"), lines(1600));
+      assert.deepEqual(growthBudgetProblems(ws, frozen), [], "a frozen file at its size");
+      writeFileSync(path.join(ws, "harness", "global", "core.mjs"), lines(1550));
+      assert.deepEqual(growthBudgetProblems(ws, frozen), [], "shrinking needs nothing");
+      writeFileSync(path.join(ws, "harness", "global", "core.mjs"), lines(1601));
+      assert.match(growthBudgetProblems(ws, frozen).join("\n"), /over its frozen 1600: .*raise the number in scripts\/project-rules\.mjs with a DECISIONS entry/);
+      assert.ok(Object.keys(FROZEN_LINES).includes("harness/global/core.mjs"));
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("verify counts the trees a check failed on in a row and notes the third", async () => {
+    const { nextRedStreaks, roundsNoteFor, RED_ROUNDS } = await import("../scripts/verify.mjs");
+    assert.equal(RED_ROUNDS, 3);
+    let s = nextRedStreaks({}, { key: "a", failed: ["tests"] });
+    s = nextRedStreaks(s, { key: "a", failed: ["tests"] });
+    assert.deepEqual(s, { tests: ["a"] }, "a rerun on the same tree does not count");
+    s = nextRedStreaks(s, { key: "b", failed: ["tests", "rules"] });
+    assert.equal(roundsNoteFor(s), null);
+    s = nextRedStreaks(s, { key: "c", failed: ["tests"] });
+    assert.deepEqual(s, { tests: ["a", "b", "c"] }, "a check that passed drops its streak");
+    assert.match(roundsNoteFor(s), /^tests failed on 3 different trees in a row: stop patching\./);
+    assert.deepEqual(nextRedStreaks(s, { key: "d", failed: [] }), {}, "green clears");
+    assert.deepEqual(nextRedStreaks(s, { key: null, failed: ["tests"] }), s, "no tree key, no change");
+
+    const { dir } = tempRepo({
+      "package.json": JSON.stringify({ scripts: { test: "node t.mjs" } }),
+      "t.mjs": "process.exit(1);\n",
+      "scripts/rules-check.mjs": 'console.log("rules ok");\n',
+    });
+    try {
+      await withHarnessHome(async () => {
+        const runs = [];
+        for (const n of [1, 2, 3]) {
+          writeFileSync(path.join(dir, "edit.txt"), `round ${n}\n`);
+          runs.push(await runVerify(dir, { full: true, cache: false }));
+        }
+        assert.equal(runs[1].roundsNote, null);
+        assert.match(runs[2].roundsNote, /^tests failed on 3 different trees in a row/);
+        assert.match(formatResult(runs[2]), /VERIFY RED: tests\ntests failed on 3 different trees in a row/);
+        writeFileSync(path.join(dir, "t.mjs"), "process.exit(0);\n");
+        const green = await runVerify(dir, { full: true, cache: false });
+        assert.equal(green.green, true);
+        assert.deepEqual(readVerifyState(dir).redStreaks, {});
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the Stop hook adds the rounds note to its verify message", () => {
+    const text = readFileSync(path.join(ROOT, ".claude", "hooks", "stop-checks.mjs"), "utf8");
+    assert.match(text, /v\.roundsNote/);
+    assert.match(readFileSync(path.join(ROOT, "docs", "CODING-STANDARDS.md"), "utf8"), /removes apparatus freely and adds a check, hook, rule or note only with a measured gain/);
+  });
+});

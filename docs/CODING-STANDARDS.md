@@ -22,6 +22,9 @@ Review rubric for zero-context antagonistic audits (`.agents/agents/argon-critic
 - Security guards fail closed on malformed or empty inputs; never leak secrets or host user paths into logs or commits.
 - A guard that loads another module or file refuses when it is missing or throws, and a test covers that branch.
 
+## 3a. Growth Budget
+- The harness removes apparatus freely and adds a check, hook, rule or note only with a measured gain or a closed gap named in the change; every addition costs hook time and context in every adopting project. A harness source file stays within 1,500 lines, and a larger one may not grow without a DECISIONS entry (`scripts/project-rules.mjs`).
+
 ## 4. Zero Suppression Floor
 - Prohibited across all languages: `@ts-ignore`, `@ts-nocheck`, bare `@ts-expect-error`, `eslint-disable`, `biome-ignore`, `.skip` / `.only` / `.todo`, `pytest.skip`, `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.importorskip`, `t.Skip`, `#[ignore]`, leftover `debugger` / `breakpoint()`, and early `exit(0)` inside tests.
 

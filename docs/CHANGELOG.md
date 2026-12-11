@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - growth budget (2026-12-11)
+### Added
+- Project rule check 22: a harness source file under `harness/`, `scripts/` or `.claude/hooks/` has at most 1,500 lines; `core.mjs` (2,235), `sandbox-run.mjs` (2,070) and `harness-sync.mjs` (1,767) are frozen at their size, and raising a number is a protected edit with a DECISIONS entry.
+- `verify` keeps, per check, the trees it failed on in a row; on the third different tree the result carries a note to stop patching and change approach or record a blocker. Manual runs print it; the Stop hook adds it to its message.
+- `docs/CODING-STANDARDS.md` §3a: remove apparatus freely; add a check, hook, rule or note only with a measured gain or a named closed gap.
+
 ## [Unreleased] - known gaps as tests (2026-12-11)
 ### Added
 - `tests/known-gaps.test.mjs` (in `npm test`): one probe per open security gap that asserts the gap is still open, and a check that the `[gap:<id>]` tags in BACKLOG match the probes exactly. A probe that fails means its gap was closed: the case moves to a regular test. Five gaps are tagged: other home folders, `git pull` in a skill, programs writing into home, the F37 patch remainder and F19 weakened matchers.

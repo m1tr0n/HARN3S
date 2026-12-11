@@ -152,6 +152,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     } else if (v && v.green === false) {
       const excerpt = (v.checks ?? []).filter((c) => !c.ok).map((c) => `[${c.name}]\n${c.excerpt ?? ""}`).join("\n").split("\n").slice(0, 40).join("\n");
       verifyFailure = `VERIFY RED: ${(v.failed ?? []).join(", ")} (npm run verify -- ${v.args}).\n${excerpt}`;
+      if (typeof v.roundsNote === "string" && v.roundsNote) verifyFailure += `\n${v.roundsNote.slice(0, 400)}`;
       verifySig = `verify:${(v.failed ?? []).join(",")}:${failureDigest(excerpt)}`;
       messages.push(verifyFailure);
     }

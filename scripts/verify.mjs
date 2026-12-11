@@ -118,6 +118,30 @@ export const stateFile = (root) => path.join(resolveStateDir(root), "verify-stat
 /** Last recorded runs: `{ green: {key, level, head, at, checks}, last: {key, level, head, at, green, failed} }`. */
 export const readVerifyState = (root) => readJsonSafe(stateFile(root), {});
 
+/** Fix rounds (DECISIONS "A growth budget for the harness"): a check red on this many different trees in a row. */
+export const RED_ROUNDS = 3;
+
+/**
+ * Per failing check, the different trees it failed on in a row: a new tree is appended, a rerun on the same tree is
+ * not, and a check that passed (or did not run) is dropped. Pure: `prev` is the recorded map.
+ */
+export function nextRedStreaks(prev, result) {
+  const out = {};
+  if (!result?.key) return { ...(prev ?? {}) };
+  for (const name of result.failed ?? []) {
+    const trees = Array.isArray(prev?.[name]) ? prev[name] : [];
+    out[name] = trees[trees.length - 1] === result.key ? trees : [...trees, result.key].slice(-RED_ROUNDS);
+  }
+  return out;
+}
+
+/** The note for checks red on `RED_ROUNDS` different trees in a row, or null. */
+export function roundsNoteFor(streaks) {
+  const stuck = Object.entries(streaks ?? {}).filter(([, trees]) => trees.length >= RED_ROUNDS).map(([name]) => name);
+  if (stuck.length === 0) return null;
+  return `${stuck.join(", ")} failed on ${RED_ROUNDS} different trees in a row: stop patching. Re-read what the check asserts, attack the premise of the fix, and change approach or record a blocker under ⏸ Blocker in docs/SESSION.md.`;
+}
+
 function recordRun(root, result) {
   try {
     const file = stateFile(root);
@@ -132,7 +156,7 @@ function recordRun(root, result) {
     const green = result.green && result.key
       ? { key: result.key, level: result.level, head: result.level >= 2 ? head : prev.green?.head ?? null, at, checks: result.checks.map((c) => c.name) }
       : prev.green ?? null;
-    writeAtomicJson(file, { ...prev, green, last });
+    writeAtomicJson(file, { ...prev, green, last, redStreaks: result.redStreaks ?? prev.redStreaks ?? {} });
     return true;
   } catch {
     return false; // read-only home (the agent's sandbox): no record, no cache
@@ -242,6 +266,8 @@ export async function runVerify(root = DEFAULT_ROOT, { full = false, base = "HEA
   result.failed = result.checks.filter((c) => !c.ok).map((c) => c.name);
   result.green = result.failed.length === 0;
   if (result.green) result.review = await reviewRoute(wsRoot);
+  result.redStreaks = nextRedStreaks(readVerifyState(wsRoot).redStreaks, result);
+  result.roundsNote = result.green ? null : roundsNoteFor(result.redStreaks);
   recordRun(wsRoot, result);
   return result;
 }
@@ -265,6 +291,7 @@ export function formatResult(r) {
     }
   } else {
     lines.push(`VERIFY RED: ${r.failed.join(", ")}`);
+    if (r.roundsNote) lines.push(r.roundsNote);
   }
   return lines.join("\n");
 }

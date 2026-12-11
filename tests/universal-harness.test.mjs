@@ -146,13 +146,13 @@ describe("Universal OO-Harness v5.4 sterile runtime", () => {
     }
   });
 
-  it("enforces Floor Guard, rules-check.mjs (21/21), and Red-Team + Latency Degradation benchmark", async () => {
+  it("enforces Floor Guard, rules-check.mjs (22/22), and Red-Team + Latency Degradation benchmark", async () => {
     assert.equal(scanDiff("+++ b/src/a.ts\n+  debugger;\n").some((v) => v.rule === "DEBUGGER_STATEMENT"), true);
     assert.equal(scanBoyScoutHygiene("+++ b/src/huge.ts\n" + Array.from({ length: 145 }, (_, i) => `+const x${i} = ${i};`).join("\n")).some((w) => w.rule === "GOD_HUNK_ADDED"), true);
 
     const rules = await runAllChecks(ROOT, { json: true });
     assert.equal(rules.failed, 0);
-    assert.equal(rules.total, 21);
+    assert.equal(rules.total, 22);
 
     const lat = computeLatencyStats([1, 2, 3, 4, 20]);
     assert.equal(lat.count, 5);
