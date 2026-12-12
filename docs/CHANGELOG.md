@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Floor Guard sees a weakened assertion (2026-12-12)
+### Added
+- Floor Guard rule `ASSERTION_WEAKENED`: a test diff that removes exact assertions and adds ones that only check existence or truthiness (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`, `assertEqual` → `assertIsNotNone`, `assert_eq!` → `assert!(x.is_some())`) fails unless a dated DECISIONS entry names the file. Closes the known gap `f19-weakened-matchers`; its probe became a regular test.
+
 ## [Unreleased] - faster after-docs (2026-12-12)
 ### Changed
 - after-docs runs the edit-phase rule checks in its own process instead of a second `node`; a TypeScript checker, a checker that fails to load or a direct `evaluate` call keep the child process. The whole hook process on a SESSION.md edit: 142 ms before, 81 ms after (p50 of 11 here).

@@ -71,7 +71,8 @@
 - [x] Owner decision (delegated, DECISIONS 2026-12-04): Windows PowerShell commands that need the sandbox stay refused (`SANDBOX_SHELL_UNSUPPORTED`). Wrapping them would run `iex (iwr …)` under a user-space-only sandbox with the agent's rights; the alternative is WSL2 or a container (`ADOPT.md`).
 - [x] F36: Seatbelt start-up on `macos-latest` (fix 18d: read of the literal `/`; run 47327271989 green).
 - [x] F19 follow-up: detect weakened assertions (fix 16: `ASSERTION_REMOVED`, `ASSERTION_TAUTOLOGY`).
-- [ ] F19 follow-up [gap:f19-weakened-matchers]: weakened matchers (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`) and in-file Rust `#[cfg(test)]` modules are not caught; mutation testing would be the full answer.
+- [x] F19 follow-up: weakened matchers (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`, `assertEqual` → `assertIsNotNone`) are flagged as `ASSERTION_WEAKENED` (2026-12-12, DECISIONS "Floor Guard flags a weakened assertion").
+- [ ] F19 follow-up: in-file Rust `#[cfg(test)]` modules are not treated as test files; mutation testing would be the full answer to test erosion.
 
 ## Deferred from the Habr #1102544 review (2026-12-03; protected files, need owner approval)
 - [ ] `.claude/hooks/handoff.mjs`: on `SessionStart` with `source: compact`, append bounded `git status --short` inside `NOTE_LIMIT`.

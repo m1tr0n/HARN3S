@@ -691,6 +691,40 @@ const TAUTOLOGY_RES = [
 ];
 const isTautology = (line) => !COMMENT_LINE_RE.test(line) && TAUTOLOGY_RES.some((re) => re.test(line));
 
+// DECISIONS 2026-12-12 "Floor Guard flags a weakened assertion": a weak assertion says only that a value
+// exists or is truthy; a strong one states a value or an outcome. Weak is tested first, so `toBeDefined`
+// is never read as `toBe`.
+const COMPARISON_RE = /===|!==|==|!=|<=|>=|<|>|\bin\b/;
+const WEAK_ASSERTION_RES = [
+  /\bexpect\s*\(.*\)\s*\.\s*(?:toBeDefined|toBeTruthy|not\s*\.\s*(?:toBeUndefined|toBeNull|toBeFalsy))\s*\(\s*\)/,
+  /\bself\.assert(?:True|IsNotNone)\s*\(/,
+];
+const STRONG_ASSERTION_RES = [
+  /\bexpect\s*\(.*\)\s*\.\s*(?:not\s*\.\s*)?(?:resolves\s*\.\s*|rejects\s*\.\s*)?(?:toBe|toEqual|toStrictEqual|toMatch|toMatchObject|toThrow|toThrowError|toHaveLength|toContain|toContainEqual|toHaveProperty|toHaveBeenCalledWith|toHaveBeenCalledTimes|toBeCloseTo|toBeGreaterThan|toBeGreaterThanOrEqual|toBeLessThan|toBeLessThanOrEqual|toBeInstanceOf|toBeNull|toBeUndefined|toBeFalsy)\s*\(/,
+  /(?:^|[^\w.$])assert\.(?:strict\.)?(?:equal|strictEqual|deepEqual|deepStrictEqual|notEqual|notStrictEqual|notDeepEqual|notDeepStrictEqual|match|doesNotMatch|throws|rejects|doesNotThrow|doesNotReject)\s*\(/,
+  /\bself\.assert(?:Equal|Equals|NotEqual|In|NotIn|Raises|RaisesRegex|AlmostEqual|DictEqual|ListEqual|CountEqual|Regex|Is|IsNone|IsInstance|Greater|GreaterEqual|Less|LessEqual|False)\s*\(/,
+  /\bpytest\.raises\s*\(/,
+  /\bassert_(?:eq|ne)!\s*\(/,
+];
+/** "weak", "strong" or null for one line of a test file. */
+function assertionStrength(line) {
+  if (COMMENT_LINE_RE.test(line)) return null;
+  if (WEAK_ASSERTION_RES.some((re) => re.test(line))) return "weak";
+  if (STRONG_ASSERTION_RES.some((re) => re.test(line))) return "strong";
+  const jsBare = /(?:^|[^\w.$])assert(?:\.ok)?\s*\((.*)\)/.exec(line);
+  if (jsBare) return COMPARISON_RE.test(jsBare[1]) ? "strong" : "weak";
+  const pyBare = /^\s*assert\s+(.+)$/.exec(line);
+  if (pyBare) return COMPARISON_RE.test(pyBare[1].replace(/\s+is\s+not\s+None\b/, "")) && !/\bor\s+True\b/.test(pyBare[1]) ? "strong" : "weak";
+  const rsBare = /\b(?:debug_)?assert!\s*\((.*)\)/.exec(line);
+  if (rsBare) return COMPARISON_RE.test(rsBare[1]) && !/\|\|\s*true\b/.test(rsBare[1]) ? "strong" : "weak";
+  return null;
+}
+const strengthCounts = (lines) => {
+  const n = { strong: 0, weak: 0 };
+  for (const line of lines) { const s = assertionStrength(line); if (s) n[s]++; }
+  return n;
+};
+
 /** Fix 16: assertion-level erosion in one test file's diff lines (`TEST_REMOVED` is reported elsewhere). */
 function assertionErosion(file, f) {
   const out = [];
@@ -702,6 +736,19 @@ function assertionErosion(file, f) {
       rule: "ASSERTION_REMOVED",
       message: `Removed or commented out ${lost} assertion(s) without a DECISIONS entry naming this file`,
       snippet: gone.trim().replace(/\s+/g, " ").slice(0, 100),
+    });
+  }
+  const before = strengthCounts(f.removed);
+  // An always-true line is reported once, as ASSERTION_TAUTOLOGY below.
+  const added = f.added.filter((l) => !isTautology(l));
+  const after = strengthCounts(added);
+  if (before.strong > after.strong && after.weak > before.weak) {
+    const weak = added.find((l) => assertionStrength(l) === "weak") ?? "";
+    out.push({
+      file,
+      rule: "ASSERTION_WEAKENED",
+      message: "Replaced an exact assertion with a weaker one (only that the value exists or is truthy) without a DECISIONS entry naming this file",
+      snippet: weak.trim().replace(/\s+/g, " ").slice(0, 100),
     });
   }
   const taut = f.added.find(isTautology);

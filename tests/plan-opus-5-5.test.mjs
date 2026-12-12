@@ -27,6 +27,7 @@ import { AA_MIN_RUNS, LATENCY_METRICS, aaBand, bandMismatch, compareToBand, isol
 import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
 import { agentConfigProblems, failingOf, instructionBoosters, prepareChecks } from "../scripts/rules-check.mjs";
 import { HOSTS, coverageMatrix, hostCoverage, toolKind } from "../harness/global/host-events.mjs";
+import { scanTestErosion as scanErosion } from "../scripts/floor-guard.mjs";
 
 const ROOT = process.cwd();
 
@@ -2393,4 +2394,40 @@ describe("after-docs runs the rule checks in its own process 2026-12-12", () => 
       rmSync(dir, { recursive: true, force: true });
     }
   }));
+});
+
+describe("Floor Guard sees a weakened assertion 2026-12-12", () => {
+  const diffOf = (file, before, after, extra = "") =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1,${before.length} +1,${after.length} @@\n${before.map((l) => `-${l}`).join("\n")}\n${after.map((l) => `+${l}`).join("\n")}\n${extra}`;
+  const rules = (diff) => scanErosion(diff).map((v) => v.rule);
+
+  it("flags a strong check replaced by one that only says the value exists", () => {
+    const cases = [
+      ["tests/a.test.js", "  expect(total).toEqual(42);", "  expect(total).toBeDefined();"],
+      ["tests/a.test.js", "  expect(user.name).toBe('Ann');", "  expect(user.name).toBeTruthy();"],
+      ["tests/a.test.js", "  expect(list).toHaveLength(3);", "  expect(list).not.toBeUndefined();"],
+      ["tests/a.test.mjs", "  assert.deepStrictEqual(r, [1]);", "  assert.ok(r);"],
+      ["tests/a.test.mjs", "  assert.equal(n, 2);", "  assert(n);"],
+      ["tests/test_a.py", "    self.assertEqual(total, 42)", "    self.assertIsNotNone(total)"],
+      ["tests/test_a.py", "    assert total == 42", "    assert total"],
+      ["tests/test_a.py", "    assert user.name == 'Ann'", "    assert user.name is not None"],
+      ["tests/a_test.rs", "    assert_eq!(total, 42);", "    assert!(total > 0 || true);"],
+    ];
+    for (const [file, before, after] of cases) {
+      const found = scanErosion(diffOf(file, [before], [after]));
+      assert.deepEqual(found.map((v) => v.rule), ["ASSERTION_WEAKENED"], `${before} → ${after}`);
+      assert.equal(found[0].file, file);
+      assert.match(found[0].message, /weaker/);
+    }
+  });
+
+  it("passes a changed expected value, a new weak check beside the strong ones, and an approved change", () => {
+    assert.deepEqual(rules(diffOf("tests/a.test.js", ["  expect(total).toEqual(42);"], ["  expect(total).toEqual(43);"])), []);
+    assert.deepEqual(rules(diffOf("tests/a.test.js", ["  expect(total).toEqual(42);"], ["  expect(total).toBeDefined();", "  expect(total).toEqual(42);"])), []);
+    assert.deepEqual(rules(diffOf("tests/a.test.mjs", ["  assert.ok(r);"], ["  assert.deepStrictEqual(r, [1]);"])), [], "a stronger check is fine");
+    assert.deepEqual(rules(diffOf("tests/test_a.py", ["    assert a == 1"], ["    assert a == 1, 'message'"])), []);
+    assert.deepEqual(rules(diffOf("src/a.js", ["  expect(total).toEqual(42);"], ["  expect(total).toBeDefined();"])), [], "not a test file");
+    const approval = diffOf("docs/DECISIONS.md", [""], ["## 2026-12-12 — Loosen a test", "- **Decision:** `tests/a.test.js` checks only that the total exists."]);
+    assert.deepEqual(rules(diffOf("tests/a.test.js", ["  expect(total).toEqual(42);"], ["  expect(total).toBeDefined();"], approval)), []);
+  });
 });

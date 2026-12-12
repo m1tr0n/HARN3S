@@ -26,10 +26,6 @@ const GAPS = {
   "home-programs": () => allowed("pip install --user pkg") && allowed("npm install -g pkg"),
   // F37 remainder: a patch or mailbox applied by git can change protected files without a file write the guard sees.
   "f37-patch-apply": () => allowed("git apply p.diff") && allowed("git am p.mbox") && allowed("git read-tree -u HEAD~1"),
-  // F19: a weakened matcher keeps the assertion count, so Floor Guard does not see the erosion.
-  "f19-weakened-matchers": () =>
-    scanTestErosion(testDiff("  expect(total).toEqual(42);", "  expect(total).toBeDefined();")).length === 0 &&
-    scanTestErosion(testDiff("  assert.deepStrictEqual(r, [1]);", "  assert.ok(r);")).length === 0,
 };
 
 describe("Known security gaps stay recorded until they are closed", () => {
@@ -42,6 +38,12 @@ describe("Known security gaps stay recorded until they are closed", () => {
   it("closed gap: rm, mv and cp of a protected path given relative to a cd target are refused", () => {
     for (const cmd of ["cd harness && rm global/core.mjs", "cd docs && mv MODEL-RULES.md x.md", "cd scripts && cp /tmp/x verify.mjs"]) {
       assert.equal(allowed(cmd), false, cmd);
+    }
+  });
+
+  it("closed gap: a weakened matcher is flagged by Floor Guard (ASSERTION_WEAKENED)", () => {
+    for (const [before, after] of [["  expect(total).toEqual(42);", "  expect(total).toBeDefined();"], ["  assert.deepStrictEqual(r, [1]);", "  assert.ok(r);"]]) {
+      assert.deepEqual(scanTestErosion(testDiff(before, after)).map((v) => v.rule), ["ASSERTION_WEAKENED"], after);
     }
   });
 
