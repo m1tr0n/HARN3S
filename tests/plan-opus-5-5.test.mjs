@@ -405,7 +405,7 @@ describe("F37: git commands that name a protected path", () => {
   it("leaves the ordinary forms alone", () => {
     for (const command of [
       "git stash", "git stash push", "git stash push -- tests/x.mjs", "git stash list", "git stash show -p", "git stash save wip", "git rm tests/old.mjs", "git mv a.md b.md", "git checkout-index -a",
-      "git rm -r tests/old", 'git rm "tests/*.mjs"', "git mv src lib", "git stash push -- tests", 'git stash push -- ":!docs"', "git checkout main", "git restore src/a.mjs", "git restore --staged .claude",
+      "git rm -r tests/old", 'git rm "tests/*.mjs"', "git mv src lib", "git stash push -- tests", 'git stash push -- ":!docs"', "git checkout -b topic", "git restore src/a.mjs", "git restore --staged .claude",
     ]) {
       assert.notEqual(bash(command).decision, "deny", command);
     }
@@ -2490,5 +2490,61 @@ describe("three small fixes from the BACKLOG 2026-12-12", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("F37 remainder: patches, stashes and commit moves that rewrite protected files 2026-12-12", () => {
+  const repo = mkdtempSync(path.join(os.tmpdir(), "f37-probe-"));
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const put = (file, text) => { mkdirSync(path.dirname(path.join(repo, file)), { recursive: true }); writeFileSync(path.join(repo, file), text); };
+  git("init", "-q", "-b", "main");
+  git("config", "user.email", "probe@example.invalid");
+  git("config", "user.name", "probe");
+  git("config", "commit.gpgsign", "false");
+  put("docs/PROTECTED.txt", "guard.mjs\n");
+  put("guard.mjs", "v1\n");
+  put("other.txt", "a\n");
+  git("add", "docs/PROTECTED.txt", "guard.mjs", "other.txt");
+  git("commit", "-q", "--no-verify", "-m", "a");
+  const first = git("rev-parse", "HEAD");
+  put("guard.mjs", "v2\n");
+  git("commit", "-q", "--no-verify", "-m", "b", "--", "guard.mjs");
+  git("branch", "same");
+  put("guard.mjs", "v3\n");
+  git("stash", "push", "-q", "--", "guard.mjs");
+  put("other.txt", "b\n");
+  git("stash", "push", "-q", "--", "other.txt");
+  put("prot.diff", "diff --git a/guard.mjs b/guard.mjs\n--- a/guard.mjs\n+++ b/guard.mjs\n@@ -1 +1 @@\n-v2\n+v9\n");
+  put("ok.diff", "diff --git a/other.txt b/other.txt\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-a\n+c\n");
+  const verdict = (command) => decideBash({ tool_name: "Bash", tool_input: { command } }, repo);
+  const refused = (command, rule) => { const v = verdict(command); assert.equal(v.decision, "deny", command); if (rule) assert.equal(v.ruleId, rule, command); return v.rawReason; };
+  const allowedHere = (command) => assert.notEqual(verdict(command).decision, "deny", `${command}: ${verdict(command).rawReason}`);
+
+  it("a move to a commit whose protected files differ is refused; other moves pass", () => {
+    assert.match(refused(`git checkout ${first}`, "GIT_CHECKOUT_PROTECTED"), /guard\.mjs/);
+    for (const cmd of [`git switch --detach ${first}`, `git reset --keep ${first}`, "git reset --merge HEAD~1", `git checkout -b old ${first}`, `git switch -c old ${first}`]) refused(cmd, "GIT_CHECKOUT_PROTECTED");
+    for (const cmd of ["git checkout same", "git switch same", "git switch -c fresh", "git checkout other.txt", "git reset --soft HEAD~1", "git reset --keep HEAD", "git checkout"]) allowedHere(cmd);
+  });
+
+  it("a patch or mailbox that changes a protected file is refused before it is applied", () => {
+    assert.match(refused("git apply prot.diff", "PROTECTED_SHELL_MUTATION"), /guard\.mjs/);
+    for (const cmd of ["git am prot.diff", "git apply --index prot.diff", "git apply ok.diff prot.diff", "git apply < prot.diff", "cat prot.diff | git apply", "git apply missing.diff"]) refused(cmd, "PROTECTED_SHELL_MUTATION");
+    for (const cmd of ["git apply ok.diff", "git apply --check prot.diff", "git apply --stat prot.diff", "git am --abort", "git am --continue"]) allowedHere(cmd);
+  });
+
+  it("applying a stash that holds a protected file is refused", () => {
+    for (const cmd of ["git stash pop stash@{1}", "git stash apply 1", "git stash branch b stash@{1}"]) assert.match(refused(cmd, "PROTECTED_SHELL_MUTATION"), /guard\.mjs/, cmd);
+    for (const cmd of ["git stash apply", "git stash pop", "git stash list", "git stash show stash@{1}"]) allowedHere(cmd);
+  });
+
+  it("git read-tree -u rewrites the working tree and is refused; without -u it is allowed", () => {
+    refused(`git read-tree -u -m HEAD ${first}`, "PROTECTED_SHELL_MUTATION");
+    refused(`git read-tree -mu HEAD ${first}`, "PROTECTED_SHELL_MUTATION");
+    allowedHere(`git read-tree ${first}`);
+  });
+
+  it("cleans up its probe repository", () => {
+    rmSync(repo, { recursive: true, force: true });
+    assert.equal(existsSync(repo), false);
   });
 });

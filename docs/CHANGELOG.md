@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - F37 remainder (2026-12-12)
+### Security
+- The guard refuses `git apply` and `git am` when a patch names a protected file or comes from standard input, `git stash apply|pop|branch` when the stash holds a protected file, `git read-tree -u`, and `git checkout <rev>`, `git switch` and `git reset --keep|--merge` when the target commit has other versions of protected files. Ordinary branch, stash and patch work that does not touch protected files passes.
+- Known gap left: `git merge`, `pull`, `rebase` and `cherry-pick` (BACKLOG `f37-commit-import`).
+
 ## [Unreleased] - three small fixes (2026-12-12)
 ### Fixed
 - The sandbox note ignores heredoc bodies, so a script's text no longer earns write or network advice.

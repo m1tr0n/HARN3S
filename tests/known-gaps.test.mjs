@@ -24,8 +24,8 @@ const GAPS = {
   "skill-git-pull": () => allowed("git -C ~/.claude/skills/s pull") && allowed("cd ~/.claude/skills/s && git pull"),
   // Programs that write into home on their own: a user-site package can add a .pth file Python runs at start.
   "home-programs": () => allowed("pip install --user pkg") && allowed("npm install -g pkg"),
-  // F37 remainder: a patch or mailbox applied by git can change protected files without a file write the guard sees.
-  "f37-patch-apply": () => allowed("git apply p.diff") && allowed("git am p.mbox") && allowed("git read-tree -u HEAD~1"),
+  // F37 remainder after 2026-12-12: commits brought in by merge, pull, rebase or cherry-pick are not compared with the protected list.
+  "f37-commit-import": () => allowed("git merge other-branch") && allowed("git cherry-pick abc1234") && allowed("git rebase other-branch"),
 };
 
 describe("Known security gaps stay recorded until they are closed", () => {
@@ -39,6 +39,10 @@ describe("Known security gaps stay recorded until they are closed", () => {
     for (const cmd of ["cd harness && rm global/core.mjs", "cd docs && mv MODEL-RULES.md x.md", "cd scripts && cp /tmp/x verify.mjs"]) {
       assert.equal(allowed(cmd), false, cmd);
     }
+  });
+
+  it("closed gap: a patch or mailbox the guard cannot check and read-tree -u are refused (F37)", () => {
+    for (const cmd of ["git apply p.diff", "git am p.mbox", "git read-tree -u HEAD~1"]) assert.equal(allowed(cmd), false, cmd);
   });
 
   it("closed gap: a weakened matcher is flagged by Floor Guard (ASSERTION_WEAKENED)", () => {

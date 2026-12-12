@@ -82,3 +82,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-12 — after-docs runs the rule checks in its own process · active · `.claude/hooks/after-docs.mjs`, `rules-check.mjs`, `scripts/rules-check.mjs`
 - 2026-12-12 — Floor Guard flags a weakened assertion · active · `scripts/floor-guard.mjs`
 - 2026-12-12 — Three small fixes: heredoc in the sandbox note, a list-only .scratch, readable SIM records · active · `.claude/hooks/guard-bash.mjs`, `benchmarks/sim-memory.json`, `scripts/ab-benchmark.mjs`, `scripts/sandbox-run.mjs`
+- 2026-12-12 — F37 remainder: patches, stashes and commit moves are checked by the files they change · active · `core.mjs`, `harness/global/core.mjs`, `scripts/project-rules.mjs`

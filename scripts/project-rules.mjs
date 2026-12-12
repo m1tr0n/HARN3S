@@ -8,7 +8,7 @@ import path from "node:path";
 // protected edit, so growth gets a DECISIONS entry; shrinking needs nothing.
 export const LINE_CAP = 1500;
 export const FROZEN_LINES = Object.freeze({
-  "harness/global/core.mjs": 2235,
+  "harness/global/core.mjs": 2290, // +55 for the F37 remainder (DECISIONS 2026-12-12)
   "scripts/sandbox-run.mjs": 2070,
   "scripts/harness-sync.mjs": 1767,
 });

@@ -915,7 +915,37 @@ function configuredRemotes(root) {
   return r.status === 0 ? new Set(String(r.stdout).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) : null;
 }
 
-function checkGitCommand(parsedGit, protectedList, root) {
+// Audit F37 remainder (DECISIONS 2026-12-12): patches, stashes and commit moves are judged by the files they change.
+const PATCH_PATH_RE = /^(?:diff --git a\/(\S+) b\/(\S+)|(?:---|\+\+\+) (?:[ab]\/)?(\S+)|(?:rename|copy) (?:from|to) (\S+))/gm;
+/** Why applying these patch files would change a protected path, or null. */
+function patchHit(files, dir, protectedList, root, cwd) {
+  if (files.length === 0 || files.includes("-")) return "the patch comes from standard input, which the guard cannot read";
+  for (const f of files) {
+    let text = "";
+    try { const abs = path.resolve(cwd || root || ".", f); if (statSync(abs).size > 8e6) throw new Error("large"); text = readFileSync(abs, "utf8"); } catch { return `${f} cannot be read, so the guard cannot see which files it changes`; }
+    for (const m of text.matchAll(PATCH_PATH_RE)) {
+      const hit = m.slice(1).map((p) => (p && p !== "/dev/null" ? findProtectedHit(dir ? `${dir.replace(/\/+$/, "")}/${p}` : p, protectedList, root) : null)).find(Boolean);
+      if (hit) return `${f} changes ${hit}, which is protected (docs/PROTECTED.txt)`;
+    }
+  }
+  return null;
+}
+/** The first protected path that differs between commits `from` and `to`; null when none or `to` is not a commit; fails closed when git cannot compare a commit. */
+function commitChangeHit(from, to, protectedList, root) {
+  if (protectedList.length === 0) return null;
+  const git = (args) => spawnSync("git", args, { cwd: root || undefined, encoding: "utf8", timeout: 3000 });
+  const d = git(["diff", "--name-only", "--no-renames", "--no-ext-diff", from, to, "--", ...protectedList]);
+  if (d.status === 0) return String(d.stdout).split(/\r?\n/).find(Boolean) ?? null;
+  return git(["rev-parse", "--verify", "-q", `${to}^{commit}`]).status === 0 ? `the protected files of ${to} (git could not compare them)` : null;
+}
+
+/** A refusal when moving the working tree from HEAD to commit `to` would change a protected file, or null. */
+function moveRefusal(cmd, to, protectedList, root) {
+  const hit = commitChangeHit("HEAD", to, protectedList, root);
+  return hit ? { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `\`${cmd} ${to}\` would change ${hit}, which is protected (docs/PROTECTED.txt), swapping the guards without a DECISIONS entry; read the other version with \`git diff HEAD ${to}\` or \`git show ${to}:<path>\`` } : null;
+}
+
+function checkGitCommand(parsedGit, protectedList, root, cwd) {
   for (const kv of parsedGit.overrides) {
     const eq = kv.indexOf("=");
     if (eq !== -1 && kv.slice(0, eq).trim().toLowerCase() === "core.hookspath" && kv.slice(eq + 1).trim() !== ".githooks") {
@@ -995,12 +1025,14 @@ function checkGitCommand(parsedGit, protectedList, root) {
     const isCo = sub === "checkout", vFlags = isCo ? GIT_FLAGS.checkout : GIT_FLAGS.switch, crRe = isCo ? /^-[bB]./ : /^-[cC]./;
     const crFlags = isCo ? new Set(["-b", "-B", "--orphan"]) : new Set(["-c", "-C", "--orphan"]);
     let sawCreate = false, afterDD = false;
+    const pos = [];
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === "--") { if (!isCo) break; afterDD = true; continue; }
       if (!afterDD && crFlags.has(a)) { sawCreate = true; i++; continue; }
       if (!afterDD && crRe.test(a)) { sawCreate = true; continue; }
       if (!afterDD && vFlags.has(a)) { i++; continue; }
+      if (!afterDD && (a === "-" || !a.startsWith("-"))) pos.push(a === "-" ? "@{-1}" : a);
       if (!afterDD && (a === "--force" || (!isCo && a === "--discard-changes") || (!a.startsWith("--") && /^-[a-zA-Z]*f/.test(a)))) {
         return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_FORCE, reason: isCo ? "`git checkout -f` discards all uncommitted working-tree changes" : "`git switch -f / --discard-changes` discards all uncommitted working-tree changes" };
       }
@@ -1008,6 +1040,29 @@ function checkGitCommand(parsedGit, protectedList, root) {
       if (isTreeWildcard(a) && (afterDD || !sawCreate)) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_FORCE, reason: "`git checkout .` discards all uncommitted working-tree changes" };
       if (!sawCreate || afterDD) { const hit = protectedPathspecHit(a, protectedList, root); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance (to change branches, use \`git switch\`)` }; }
     }
+    const to = pos.length === 1 && !(isCo && afterDD) ? pos[0] : null;
+    const why = to ? moveRefusal(`git ${sub}`, to, protectedList, root) : null;
+    if (why) return why;
+  }
+  if (sub === "reset" && restLower.some((w) => w === "--keep" || w === "--merge")) {
+    const why = moveRefusal("git reset", rest.find((w) => !w.startsWith("-")) ?? "HEAD", protectedList, root);
+    if (why) return why;
+  }
+  if (sub === "read-tree" && restLower.some((w) => /^-[a-z]*u[a-z]*$/.test(w))) {
+    return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: "`git read-tree -u` rewrites the working tree from a tree the guard does not check; `git switch` and `git checkout <rev>` are checked" };
+  }
+  if (sub === "apply" || sub === "am") {
+    const files = rest.filter((w) => w === "-" || !w.startsWith("-"));
+    const readOnly = sub === "apply" ? restLower.some((w) => ["--check", "--stat", "--numstat", "--summary"].includes(w)) && !restLower.includes("--apply")
+      : files.length === 0 && restLower.some((w) => /^(?:--(?:abort|continue|skip|quit|resolved|retry|show-current-patch)|-r)(?:=|$)/.test(w));
+    const dir = rest.find((w) => w.includes("=") && isLongOpt(w, "directory"))?.split("=").slice(1).join("=") ?? "";
+    const why = readOnly ? null : patchHit(files, dir, protectedList, root, cwd);
+    if (why) return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: `\`git ${sub}\`: ${why}; change protected files with the file editor after a DECISIONS entry` };
+  }
+  if (sub === "stash" && ["apply", "pop", "branch"].includes(restLower[0])) {
+    const pos = rest.slice(1).filter((w) => !w.startsWith("-")), ref = (restLower[0] === "branch" ? pos[1] : pos[0]) ?? "stash@{0}";
+    const s = /^\d+$/.test(ref) ? `stash@{${ref}}` : ref, hit = commitChangeHit(`${s}^1`, s, protectedList, root);
+    if (hit) return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: `\`git stash ${restLower[0]}\` would change ${hit}, which is protected (docs/PROTECTED.txt); see it with \`git stash show -p ${s}\` and change protected files with the file editor after a DECISIONS entry` };
   }
   const shortHas = (ch) => rest.some((w) => /^-[A-Za-z]+$/.test(w) && w.includes(ch));
   if (sub === "restore" && (!(restLower.some((w) => isLongOpt(w, "staged", 3)) || shortHas("S")) || restLower.some((w) => isLongOpt(w, "worktree")) || shortHas("W"))) {
@@ -1329,7 +1384,7 @@ export function classifyCommandRefusal(command, options = {}) {
         };
       }
       const git = normalizeGitSubcommand(unwrapped);
-      if (git) { const gitRefusal = checkGitCommand(git, protectedList, root); if (gitRefusal) return { result: gitRefusal }; }
+      if (git) { const gitRefusal = checkGitCommand(git, protectedList, root, cwd); if (gitRefusal) return { result: gitRefusal }; }
       const miscRefusal = checkMiscCommand({ part, tokens, unwrapped, root });
       if (miscRefusal) return { result: miscRefusal };
       const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
