@@ -56,4 +56,4 @@ stretches move.
 ## Owner decisions (2026-12-12)
 - Finding 9: applied as recommended; maker-checker points Claude Code to the `reviewer` agent.
 - Finding 11: applied as recommended; the `main` line states the `harness:propose` route and the green-CI rule.
-- Finding 10: open.
+- Finding 10: decided 2026-12-12; test first for every change to code behaviour (MODEL-RULES §3 and agentic-tdd agree), no rule to delete code written before its test.

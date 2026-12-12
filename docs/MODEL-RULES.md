@@ -26,8 +26,10 @@ follow on a conflict, the edit and test habits, and the formats of the shared do
 - Check an external API, path or schema in its source before relying on it.
 
 ## 3. Tests
-- Write the test first where a failure would be silent: detectors, parsers, filters, boundary
-  validators.
+- Every change to the behaviour of code (scripts, hooks, guards, libraries) starts with a test
+  that fails for the expected reason. Documents, message wording, configuration and pure renames
+  need none. If the code is already written, write the test next and see it fail on the version
+  before the change.
 - One hypothesis per failure. After two failed attempts at the same failure, change approach or
   record the dead end in `docs/SESSION.md`.
 

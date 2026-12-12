@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - owner decisions on the prompt audit (2026-12-12)
+### Changed
+- MODEL-RULES §3 and the agentic-tdd skill: every change to the behaviour of code starts with a failing test; documents, message wording, configuration and pure renames need none; code already written gets its test next, seen failing on the version before the change. The rule to delete code written before its test is gone.
+- maker-checker points Claude Code to the `reviewer` agent; its fresh-context procedure stays for Antigravity, Codex and Cursor.
+- harness-optimizer: changes from other machines reach `main` only through `harness:propose`; `main` moves only to a commit green on three OSes.
+
 ## [Unreleased] - pressure words in agent instructions (2026-12-11)
 ### Added
 - Rule check 23 (universal, so adopting projects get it): Markdown an agent loads (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.md`/`.mdc` under `.claude`, `.agents`, `.cursor`, `.codex`) fails with three or more all-caps pressure words (MUST, NEVER, ALWAYS, CRITICAL, IMPORTANT, MANDATORY) in one file, or a generic booster ("double-check your work", "re-verify before…", "think step by step", "take a deep breath", "don't be lazy"). Code blocks and inline code are left out. An adopted project now runs 22 checks.

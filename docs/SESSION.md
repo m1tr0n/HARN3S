@@ -17,7 +17,7 @@ Updated: 2026-12-12
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
 - Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals.
-- Done 2026-12-11 (owner's picks, CHANGELOG): auto memory off through hook event schema, on `main` (db50bb8); hook messages said once (028db4f); prompt audit (PROMPT-AUDIT-2026-12-11.md; finding 10 open); rule check 23.
+- Done 2026-12-11 (owner's picks, CHANGELOG): auto memory off through hook event schema, on `main` (db50bb8); hook messages said once (028db4f); prompt audit (all findings decided); rule check 23; test first for any code change.
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
 
 ## ⏸ Blocker

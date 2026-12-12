@@ -1,5 +1,5 @@
 interface:
   display_name: "agentic-tdd"
-  short_description: "Test-first loop for a feature, bug fix or guard: a failing test, the least code that passes it, then Floor Guard and the"
+  short_description: "Test-first loop for any change to code behaviour: a failing test, the least code that passes it, then Floor Guard and th"
 policy:
   allow_implicit_invocation: true

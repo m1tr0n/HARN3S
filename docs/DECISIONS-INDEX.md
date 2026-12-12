@@ -78,3 +78,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-11 — Prompt audit of the instruction files · active · `.claude/hooks/guard-docs.mjs`, `AGENTS.md`, `CLAUDE.md`, `docs/MODEL-RULES.md`, `docs/PROMPT-AUDIT-2026-12-11.md`, `docs/PROTECTED.txt`, `harness/templates/CLAUDE.md`, `harness/templates/docs/PROTECTED.txt`
 - 2026-12-11 — Rule check for pressure words in agent instructions · active · `.md`, `.mdc`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `scripts/rules-check.mjs`
 - 2026-12-12 — Owner decisions on the prompt audit conflicts 1 and 3 · active · `CLAUDE.md`, `crsi/*`, `docs/PROMPT-AUDIT-2026-12-11.md`
+- 2026-12-12 — Test first for every code change · active · `docs/MODEL-RULES.md`, `harness/templates/docs/MODEL-RULES.md`
