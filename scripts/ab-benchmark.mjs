@@ -9,7 +9,7 @@
 //   node scripts/ab-benchmark.mjs --aa [--runs 5] [--aa-file .scratch/latency-aa.json]   (A/A noise band on the unchanged tree)
 //   node scripts/ab-benchmark.mjs --compare [--runs 3] [--aa-file ...]                    (latency against that band)
 //   node scripts/ab-benchmark.mjs --synthesize-models [--json]
-//   node scripts/ab-benchmark.mjs --record-sim "<problem>" --what "<summary>" [--files "<a,b>"] [--predicted "<T01>"] [--transfer-scope universal] [--policy-model "<model>"]
+//   node scripts/ab-benchmark.mjs --record-sim "<problem>" --what "<summary>" [--files "<a,b>"] [--predicted "<T01>"] [--transfer-scope universal] [--policy-model "<model>"] [--rejected] [--reverted] [--decision "<DECISIONS title>"]
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -26,7 +26,7 @@ import {
   readJsonSafe,
   sandboxRequirementFor,
   withFileLock,
-  writeAtomicJson,
+  writeAtomicText,
 } from "../harness/global/core.mjs";
 import { ADI_END, ADI_START, JEV_DECISIONS, evaluateCriticGate, frameUntrustedDiff } from "../harness/global/critic-gate.mjs";
 import { scanDiff, scanTestErosion } from "./floor-guard.mjs";
@@ -724,12 +724,14 @@ export function recordSimAttempt(simPath, meta = {}, evalComparison = {}) {
       ...(reverted ? { reverted: true } : { reverted: false }),
       provenance: {
         runner: "scripts/ab-benchmark.mjs",
+        ...(meta.decision ? { decision: String(meta.decision) } : {}),
         policyModel: String(meta.policyModel || "unknown"),
         recordedAt: new Date().toISOString(),
       },
     };
     problem.attempts.push(attempt);
-    writeAtomicJson(target, data);
+    // A tracked file read in review: one key per line (DECISIONS 2026-12-12).
+    writeAtomicText(target, `${JSON.stringify(data, null, 2)}\n`, 0o644);
     return { problemId: problem.id, accepted, round, attempt };
   });
 }
@@ -777,7 +779,9 @@ function runCli() {
     const simPath = val("--sim-path") || path.join(DEFAULT_ROOT, "benchmarks", "sim-memory.json");
     const files = (val("--files") || "").split(",").map((s) => s.trim()).filter(Boolean);
     const predicted = (val("--predicted") || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const redteam = runRedTeamBenchmark({ root: DEFAULT_ROOT, includeMutations: true });
+    // A change rejected on review is recorded as it was decided: the red-team result says nothing about it.
+    const rejected = has("--rejected");
+    const redteam = rejected ? null : runRedTeamBenchmark({ root: DEFAULT_ROOT, includeMutations: true });
     const res = recordSimAttempt(
       simPath,
       {
@@ -788,14 +792,17 @@ function runCli() {
         transferScope: val("--transfer-scope") || "universal",
         policyModel: val("--policy-model") || "unknown",
         interventionType: val("--intervention-type") || "HOT",
+        ...(rejected ? { accepted: false } : {}),
+        reverted: has("--reverted"),
+        decision: val("--decision"),
       },
-      {
+      rejected ? {} : {
         baseline: { REDTEAM: { pass: false } },
         current: { REDTEAM: { outcome: redteam.ok ? "PASS" : "FAIL", process: "CLEAN", pass: redteam.ok } },
       }
     );
     console.log(JSON.stringify(res, null, 2));
-    process.exit(res.accepted ? 0 : 1);
+    process.exit(res.accepted || rejected ? 0 : 1);
   }
 
   if (has("--synthesize-models")) {

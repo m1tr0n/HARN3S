@@ -2,10 +2,7 @@
 // Cross-platform OS Sandbox Execution Wrapper:
 //   - Linux: Kernel Landlock ABI >= 1 (unprivileged), excluding secrets & locking protected files.
 //   - Windows / macOS / forced fallback: `userspace-confinement` (script static scan,
-//     env scrubbing, per-run isolated TMPDIR, secret vaulting, and chmod 0o444 + SHA-256 protected lock).
-//
-// Usage:
-//   node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] -- <cmd> [args...]
+//     env scrubbing, per-run isolated TMPDIR, secret vaulting, and chmod 0o444 + SHA-256 protected lock). Run it without arguments for usage.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import net from "node:net";
@@ -841,7 +838,7 @@ export function buildLandlockPolicy(root, options = {}) {
         for (const child of readdirSync(cur, { withFileTypes: true })) {
           const childAbs = path.join(cur, child.name);
           const childRel = path.relative(wsRoot, childAbs).split(path.sep).join("/");
-          if (child.isSymbolicLink() || isSecretPath(childRel) || isSecretName(child.name)) return true;
+          if (child.isSymbolicLink() || isSecretPath(childRel) || isSecretName(child.name)) return childRel;
           if (child.isDirectory() && child.name !== "node_modules" && child.name !== ".git") stack.push(childAbs);
         }
       }
@@ -901,7 +898,7 @@ export function buildLandlockPolicy(root, options = {}) {
 
   const dirListOnlySet = new Set();
   if (options.sandboxTmpDir) dirListOnlySet.add(path.resolve(options.sandboxTmpDir));
-  let secretExcludedCount = 0;
+  let secretExcludedCount = 0, scratchListOnly = null;
   const forceRo = Boolean(options.ro) || Boolean(options.ephemeralSnapDir);
   const skipGit = Boolean(options.ephemeralSnapDir);
   const installSet = new Set(forceRo ? [] : (options.installDirs || []).map((p) => path.resolve(p)));
@@ -943,13 +940,11 @@ export function buildLandlockPolicy(root, options = {}) {
       }
 
       if (isDir) {
-        if (isProtected && !hasNestedSecretOrSymlink(abs) && entry.name !== ".git") {
-          roSet.add(abs);
-        } else if (protectedAncestors.has(relLow) || entry.name === ".git" || hasNestedSecretOrSymlink(abs)) {
-          classifyDir(abs, rel);
-        } else {
-          rwSet.add(abs);
-        }
+        const nested = entry.name === ".git" || (!isProtected && protectedAncestors.has(relLow) ? false : hasNestedSecretOrSymlink(abs));
+        if (rel === ".scratch" && nested) scratchListOnly = nested.split("/").slice(0, 2).join("/");
+        if (isProtected && !nested) roSet.add(abs);
+        else if (nested || protectedAncestors.has(relLow)) classifyDir(abs, rel);
+        else rwSet.add(abs);
       } else {
         if (isProtected) roSet.add(abs);
         else rwSet.add(abs);
@@ -974,6 +969,7 @@ export function buildLandlockPolicy(root, options = {}) {
     ephemeral: Boolean(options.ephemeralSnapDir),
     protectedCount: protectedList.length,
     secretExcludedCount,
+    scratchListOnly,
   };
 }
 
@@ -984,6 +980,10 @@ const INTERPRETER_RE = /^(python(?:\d+(?:\.\d+)*)?|node|bun|deno|sh|bash|zsh|das
 const SCRIPT_EXT_RE = /\.(py|js|mjs|cjs|ts|mts|sh|bash|zsh|ps1|psm1)$/i;
 const WRITE_CALL_RE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|truncateSync|truncate|unlinkSync|unlink|rmSync|renameSync|rename|copyFileSync|copyFile|write_text|write_bytes|rmtree|Set-Content|Out-File|Add-Content|Remove-Item)\b|\.(?:write|unlink|remove|replace|rename)\s*\(/i;
 const SHELL_MUTATE_LINE_RE = /^\s*(?:rm|unlink|shred|truncate|mv|cp|install|ln|tee|sed\s+[^;\n]*-i|Set-Content|Out-File|Add-Content|Remove-Item|del|rd)\b/i;
+
+// One line for a failed command when `.scratch/` was list-only (DECISIONS 2026-12-12).
+export const scratchListOnlyHint = (policy, status) => (!policy?.scratchListOnly || status === 0 ? "" :
+  `sandbox-run: .scratch/ takes no new files in the sandbox because ${policy.scratchListOnly} holds a link, a secret-named file or a harness home; move it out of .scratch/.\n`);
 
 function sha256File(absPath) {
   return createHash("sha256").update(readFileSync(absPath)).digest("hex");
@@ -1884,7 +1884,7 @@ export function runInSandbox(cmdArgs, options = {}) {
       return applySandboxOutputCap({
         status: res.status ?? 1,
         stdout: res.stdout ?? "",
-        stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
+        stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}${scratchListOnlyHint(policy, res.status)}`,
         sandboxed: true,
         mechanism: "darwin-seatbelt",
         signal: res.signal ?? null,
@@ -1922,7 +1922,7 @@ export function runInSandbox(cmdArgs, options = {}) {
     return applySandboxOutputCap({
       status: res.status ?? 1,
       stdout: res.stdout ?? "",
-      stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}`,
+      stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}${scratchListOnlyHint(policy, res.status)}`,
       sandboxed: true,
       mechanism: "linux-landlock",
       sandboxMode,

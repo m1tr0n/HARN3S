@@ -48,6 +48,10 @@ const WRITES_FILE_RES = [
 // a heredoc body (`x => y`) out; `cmd>file` without a space is missed (DECISIONS 2026-12-11).
 const REDIRECT_RE = /(?:^|[\s;&|(])\d?>>?(?![&>])\s*(?!\/dev\/)[^\s;&|<>]/;
 const QUOTED_RE = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
+// A heredoc body is data fed to the command, not commands: keep the line that opens it (its redirect
+// and pipes count) and drop the body up to the end word (DECISIONS 2026-12-12).
+const HEREDOC_RE = /<<(-?)[\t ]*(['"]?)([A-Za-z_][\w.-]*)\2([^\n]*)\n(?:[\s\S]*?\n)?[\t ]*\3[\t ]*(?=\n|$)/g;
+const withoutHeredocBodies = (cmd) => cmd.replace(HEREDOC_RE, (_m, _dash, _q, word, rest) => `<<${word}${rest}`);
 // Descriptor copies (`2>&1`, `>&2`, `&>file`) do not separate commands.
 const FD_COPY_RE = /\d*[<>]&\d*-?|&>>?/g;
 // Advice to run the network part on its own fits only a command with more than one part, read
@@ -79,7 +83,7 @@ export function sandboxNote(rawReason = "", command = "", wrappedCommand = "", s
   const parts = [said?.base
     ? `Ran in the harness sandbox (${reason}; ${net}).`
     : `Whole command ran in the harness sandbox (${reason}): writes outside the workspace or to home are denied; ${net}.`];
-  const cmd = String(command ?? "").slice(0, NOTE_SCAN_CHARS);
+  const cmd = withoutHeredocBodies(String(command ?? "").slice(0, NOTE_SCAN_CHARS));
   const bare = cmd.replace(QUOTED_RE, "''");
   if (!said?.write && (WRITES_FILE_RES.some((re) => re.test(cmd)) || REDIRECT_RE.test(bare))) {
     parts.push("New files may fail in the repository root and in folders holding protected or secret files: edit with the Edit tool or write to .scratch/.");

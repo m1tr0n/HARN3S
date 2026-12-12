@@ -81,3 +81,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-12 — Test first for every code change · active · `docs/MODEL-RULES.md`, `harness/templates/docs/MODEL-RULES.md`
 - 2026-12-12 — after-docs runs the rule checks in its own process · active · `.claude/hooks/after-docs.mjs`, `rules-check.mjs`, `scripts/rules-check.mjs`
 - 2026-12-12 — Floor Guard flags a weakened assertion · active · `scripts/floor-guard.mjs`
+- 2026-12-12 — Three small fixes: heredoc in the sandbox note, a list-only .scratch, readable SIM records · active · `.claude/hooks/guard-bash.mjs`, `benchmarks/sim-memory.json`, `scripts/ab-benchmark.mjs`, `scripts/sandbox-run.mjs`

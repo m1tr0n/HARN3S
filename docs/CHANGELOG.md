@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - three small fixes (2026-12-12)
+### Fixed
+- The sandbox note ignores heredoc bodies, so a script's text no longer earns write or network advice.
+- A failed sandboxed command names the entry inside `.scratch/` (a link, a secret-named file or a harness home) that keeps `.scratch/` list-only.
+- `--record-sim` writes `benchmarks/sim-memory.json` indented and takes `--rejected`, `--reverted` and `--decision` for a change rejected on review.
+
 ## [Unreleased] - Floor Guard sees a weakened assertion (2026-12-12)
 ### Added
 - Floor Guard rule `ASSERTION_WEAKENED`: a test diff that removes exact assertions and adds ones that only check existence or truthiness (`toEqual` → `toBeDefined`, `deepStrictEqual` → `ok`, `assertEqual` → `assertIsNotNone`, `assert_eq!` → `assert!(x.is_some())`) fails unless a dated DECISIONS entry names the file. Closes the known gap `f19-weakened-matchers`; its probe became a regular test.

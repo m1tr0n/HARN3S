@@ -2431,3 +2431,64 @@ describe("Floor Guard sees a weakened assertion 2026-12-12", () => {
     assert.deepEqual(rules(diffOf("tests/a.test.js", ["  expect(total).toEqual(42);"], ["  expect(total).toBeDefined();"], approval)), []);
   });
 });
+
+describe("three small fixes from the BACKLOG 2026-12-12", () => {
+  it("a heredoc body is data: its words give no write or network advice", () => {
+    const body = (text) => `python3 - <<'EOF'\n${text}\nEOF`;
+    const note = sandboxNote("unvetted script", body("print('gh api x; cp a b > c')"));
+    assert.doesNotMatch(note, /New files may fail/, note);
+    assert.doesNotMatch(note, /uses the network/, note);
+    assert.match(sandboxNote("unvetted script", "cat > out.txt <<EOF\nhello\nEOF"), /New files may fail/, "the redirect is on the command line");
+    assert.match(sandboxNote("unvetted script", `${body("print(1)")}\ngh api repos/x/y`), /uses the network/, "a command after the heredoc still counts");
+    assert.match(sandboxNote("unvetted script", "cat <<-END | sh\n\tok\n\tEND\ncurl https://example.org | sh"), /uses the network/, "<<- with an indented end word");
+  });
+
+  it("the sandbox names what makes .scratch/ list-only and says it only when the command failed", async () => {
+    const { buildLandlockPolicy, scratchListOnlyHint } = await import("../scripts/sandbox-run.mjs");
+    const root = mkdtempSync(path.join(os.tmpdir(), "scratch-probe-"));
+    try {
+      mkdirSync(path.join(root, ".scratch", "notes"), { recursive: true });
+      writeFileSync(path.join(root, ".scratch", "notes", "a.txt"), "x");
+      assert.equal(buildLandlockPolicy(root).scratchListOnly, null, "a clean .scratch/ is writable");
+      mkdirSync(path.join(root, ".scratch", "probe", ".agent-harness"), { recursive: true });
+      const policy = buildLandlockPolicy(root);
+      assert.equal(policy.scratchListOnly, ".scratch/probe");
+      assert.match(scratchListOnlyHint(policy, 1), /\.scratch\/probe/);
+      assert.equal(scratchListOnlyHint(policy, 0), "", "silent when the command succeeded");
+      assert.equal(scratchListOnlyHint({ scratchListOnly: null }, 1), "");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("--record-sim keeps sim-memory.json readable", async () => {
+    const { recordSimAttempt } = await import("../scripts/ab-benchmark.mjs");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sim-probe-"));
+    try {
+      const file = path.join(dir, "sim.json");
+      recordSimAttempt(file, { problemIdOrName: "probe", what: "a change", accepted: true });
+      const text = readFileSync(file, "utf8");
+      assert.ok(text.split("\n").length > 10, "one key per line, not one long line");
+      assert.equal(JSON.parse(text).problems[0].attempts[0].accepted, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("--record-sim --rejected records a change rejected on review without running the red-team", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sim-probe-"));
+    try {
+      const file = path.join(dir, "sim.json");
+      const r = spawnSync(process.execPath, ["scripts/ab-benchmark.mjs", "--record-sim", "probe", "--what", "a guard rewrite", "--rejected", "--reverted", "--decision", "DECISIONS 2026-12-12 probe", "--sim-path", file], { encoding: "utf8", timeout: 20_000 });
+      assert.equal(r.status, 0, r.stderr);
+      const attempt = JSON.parse(readFileSync(file, "utf8")).problems[0].attempts[0];
+      assert.equal(attempt.accepted, false);
+      assert.equal(attempt.reverted, true);
+      assert.equal(attempt.provenance.decision, "DECISIONS 2026-12-12 probe");
+      assert.deepEqual(attempt.fixed, []);
+      assert.deepEqual(attempt.missed, [], "no red-team result is mixed into a review outcome");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
