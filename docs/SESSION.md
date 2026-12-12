@@ -16,8 +16,8 @@ Updated: 2026-12-12
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
-- Owner decisions: F37 remainder; a plan for the self-lock limit; billed evals.
-- Done 2026-12-11 (owner's picks, CHANGELOG): auto memory off through hook event schema, on `main` (db50bb8); hook messages said once (028db4f); prompt audit (all findings decided); rule check 23; test first for any code change.
+- Owner decisions: a plan for the self-lock limit; billed evals.
+- Done 2026-12-11/12 (owner's picks, CHANGELOG): auto memory off … rule check 23; test first; then (/goal) faster after-docs, `ASSERTION_WEAKENED`, three small fixes, F37 remainder (merge/rebase/cherry-pick left as gap `f37-commit-import`).
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
 
 ## ⏸ Blocker
