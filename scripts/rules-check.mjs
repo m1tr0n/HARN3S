@@ -256,6 +256,9 @@ export function createUniversalChecks(root = ROOT) {
     },
     {
       name: "a protected file changed only together with a DECISIONS entry",
+      // A commit-time rule: at edit time guard-docs refuses a protected write without a pending
+      // entry, so after-docs need not pay for a full `git status` (DECISIONS 2026-12-12).
+      phase: "commit",
       run: () => {
         if (!exists("docs/PROTECTED.txt")) return "missing docs/PROTECTED.txt";
         const protectedPaths = protectedList();
@@ -502,6 +505,29 @@ export async function loadProjectChecks(root = ROOT) {
     read: (p) => readFileSync(path.join(root, p), "utf8"),
     exists: (p) => existsSync(path.join(root, p)),
   });
+}
+
+/** The universal and project checks for `root`; `phase: "edit"` leaves out the commit-time ones. */
+export async function prepareChecks(root = ROOT, { phase = "all" } = {}) {
+  const wsRoot = path.resolve(root);
+  const universal = wsRoot === path.resolve(ROOT) ? UNIVERSAL_CHECKS : createUniversalChecks(wsRoot);
+  const project = await loadProjectChecks(wsRoot);
+  return [...universal, ...project].filter((c) => phase !== "edit" || c.phase !== "commit");
+}
+
+/** The checks that fail, as `{ name, error }`, without printing anything (the after-docs hook). */
+export function failingOf(checks) {
+  const failing = [];
+  for (const check of checks) {
+    let result;
+    try {
+      result = check.run();
+    } catch (e) {
+      result = "check could not run: " + String(e).slice(0, 120);
+    }
+    if (result !== null) failing.push({ name: check.name, error: result });
+  }
+  return failing;
 }
 
 export async function runAllChecks(root = ROOT, { json = false, phase = "all" } = {}) {

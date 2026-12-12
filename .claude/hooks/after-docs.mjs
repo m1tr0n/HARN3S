@@ -123,13 +123,47 @@ export function newFailingLines(root, sessionId, failing) {
   }
 }
 
+/** The failing checks as `{ name, error }`, the way `rules-check.mjs` runs them, printing nothing. */
+function failingOf(checks) {
+  const failing = [];
+  for (const check of checks) {
+    let result;
+    try { result = check.run(); } catch (e) { result = "check could not run: " + String(e).slice(0, 120); }
+    if (result !== null) failing.push({ name: check.name, error: result });
+  }
+  return failing;
+}
+
+/**
+ * The project's edit-phase rule checks, loaded into this process when the edit is one after-docs
+ * checks and the project runs them from plain `scripts/rules-check.mjs`. Null otherwise, or when
+ * the checker fails to load: then `evaluate` starts it as a child process, as before.
+ */
+export async function preloadChecks(parsed = {}, root = ROOT) {
+  try {
+    const input = parsed?.tool_input ?? parsed?.toolCall?.args ?? {};
+    const file = parsed?.tool_response?.filePath || input.file_path || input.TargetFile || input.Path || input.path || "";
+    if (!file) return null;
+    const rel = path.relative(root, path.resolve(root, file)).split(path.sep).join("/").toLowerCase();
+    if (![`docs/session.md`, ...loadProtectedPaths(root).map((p) => p.toLowerCase())].includes(rel)) return null;
+    const checker = path.join(root, "scripts", "rules-check.mjs");
+    if (!existsSync(checker) || existsSync(path.join(root, "scripts", "project-rules.ts"))) return null;
+    const mod = await import(pathToFileURL(checker).href);
+    if (typeof mod.prepareChecks !== "function") return null;
+    const checks = await mod.prepareChecks(root, { phase: "edit" });
+    return Array.isArray(checks) ? checks : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Records that every rule check passed, so a check that fails again is reported again. */
 function clearFailing(root, sessionId) {
   try { updateSessionRecord(root, sessionId, "notes", (prev) => ({ ...prev, docsFailing: [] })); } catch {}
 }
 
 export function evaluate(parsed = {}, root = ROOT, opts = {}) {
-  const t0 = performance.now();
+  const t0 = Number.isFinite(opts?.startedAt) ? opts.startedAt : performance.now();
   const shouldAudit = opts?.audit !== false;
   const sessionId = parsed?.session_id || parsed?.conversationId || "default";
   const shell = parsed?.shell || "claude-code";
@@ -188,6 +222,22 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
   }
   if (!args) return emit(null);
 
+  // Checks the hook process loaded itself (preloadChecks): no second `node` start. The lines match
+  // the child process's output after its filter, so the report reads the same either way.
+  if (Array.isArray(opts?.checks) && args.length === 1 && args[0] === checkerMjs) {
+    const failing = failingOf(opts.checks)
+      .flatMap((f) => [`FAIL ${f.name}`, ...`     ${f.error}`.split("\n")])
+      .filter((l) => /FAIL|❌|chars >/.test(l))
+      .join("\n");
+    if (!failing) {
+      if (shouldAudit) clearFailing(root, sessionId);
+      return emit(null);
+    }
+    const report = shouldAudit ? newFailingLines(root, sessionId, failing) : failing;
+    if (!report) return emit(null);
+    return emit(`rules:check has failing checks after editing ${rel}; they may predate this edit. Fix them before committing:\n${report}`);
+  }
+
   try {
     // `--phase edit` leaves out commit-time rules (SESSION.md freshness); an older checker ignores it.
     execFileSync(process.execPath, [...args, "--phase", "edit"], {
@@ -229,7 +279,9 @@ async function main() {
     process.stdout.write("{}");
     return;
   }
-  const { output } = evaluate(parsed, ROOT);
+  const startedAt = performance.now();
+  const checks = await preloadChecks(parsed, ROOT);
+  const { output } = evaluate(parsed, ROOT, checks ? { checks, startedAt } : { startedAt });
   process.stdout.write(JSON.stringify(output));
 }
 

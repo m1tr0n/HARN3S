@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - faster after-docs (2026-12-12)
+### Changed
+- after-docs runs the edit-phase rule checks in its own process instead of a second `node`; a TypeScript checker, a checker that fails to load or a direct `evaluate` call keep the child process. The whole hook process on a SESSION.md edit: 142 ms before, 81 ms after (p50 of 11 here).
+- The rule "a protected file changed only together with a DECISIONS entry" is a commit-time rule; guard-docs holds it at write time.
+### Added
+- `prepareChecks()` and `failingOf()` in `scripts/rules-check.mjs`.
+
 ## [Unreleased] - owner decisions on the prompt audit (2026-12-12)
 ### Changed
 - MODEL-RULES §3 and the agentic-tdd skill: every change to the behaviour of code starts with a failing test; documents, message wording, configuration and pure renames need none; code already written gets its test next, seen failing on the version before the change. The rule to delete code written before its test is gone.

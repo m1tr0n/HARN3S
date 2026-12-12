@@ -25,7 +25,7 @@ import { HOOK_P95_BUDGET_MS, TOKEN_SESSIONS, cacheReadShare, claudeProjectDir, f
 import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "../scripts/harness-sync.mjs";
 import { AA_MIN_RUNS, LATENCY_METRICS, aaBand, bandMismatch, compareToBand, isolateHarnessHome, machineTag, processLatencyOk, runNoiseBand } from "../scripts/ab-benchmark.mjs";
 import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
-import { agentConfigProblems, instructionBoosters } from "../scripts/rules-check.mjs";
+import { agentConfigProblems, failingOf, instructionBoosters, prepareChecks } from "../scripts/rules-check.mjs";
 import { HOSTS, coverageMatrix, hostCoverage, toolKind } from "../harness/global/host-events.mjs";
 
 const ROOT = process.cwd();
@@ -2332,4 +2332,65 @@ describe("Pressure words in agent instructions 2026-12-11", () => {
     assert.deepEqual(instructionBoosters(ROOT), []);
     assert.ok(createUniversalChecks(ROOT).some((c) => c.name.startsWith("agent instructions: no dense all-caps")));
   });
+});
+
+describe("after-docs runs the rule checks in its own process 2026-12-12", () => {
+  const PROTECTED_RULE = "a protected file changed only together with a DECISIONS entry";
+
+  it("the protected-file rule is a commit-time rule: guard-docs already holds it at write time", () => {
+    assert.equal(createUniversalChecks(ROOT).find((c) => c.name === PROTECTED_RULE)?.phase, "commit");
+  });
+
+  it("prepareChecks leaves out commit-time rules for an edit, and failingOf reports without printing", async () => {
+    const edit = await prepareChecks(ROOT, { phase: "edit" });
+    const all = await prepareChecks(ROOT);
+    assert.ok(edit.length < all.length);
+    assert.ok(!edit.some((c) => c.phase === "commit"));
+    const checks = [{ name: "a", run: () => null }, { name: "b", run: () => "bad" }, { name: "c", run: () => { throw new Error("boom"); } }];
+    const log = console.log, err = console.error;
+    let printed = 0;
+    console.log = () => { printed++; }; console.error = () => { printed++; };
+    let failing;
+    try { failing = failingOf(checks); } finally { console.log = log; console.error = err; }
+    assert.equal(printed, 0);
+    assert.deepEqual(failing.map((f) => f.name), ["b", "c"]);
+    assert.equal(failing[0].error, "bad");
+    assert.match(failing[1].error, /^check could not run: Error: boom/);
+  });
+
+  it("evaluate reports the same failure in-process as through a child process", async () => {
+    const { dir } = tempRepo({
+      "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
+    });
+    try {
+      const edit = { session_id: "inproc", tool_name: "Edit", tool_input: { file_path: "docs/SESSION.md" }, tool_response: { filePath: path.join(dir, "docs", "SESSION.md") } };
+      const viaChild = evaluateAfterDocs(edit, dir, { audit: false }).output.hookSpecificOutput?.additionalContext ?? "";
+      const checks = await prepareChecks(dir, { phase: "edit" });
+      const inProcess = evaluateAfterDocs(edit, dir, { audit: false, checks }).output.hookSpecificOutput?.additionalContext ?? "";
+      assert.match(viaChild, /rules:check has failing checks after editing docs\/SESSION\.md/);
+      assert.equal(inProcess, viaChild);
+      const quiet = evaluateAfterDocs(edit, dir, { audit: false, checks: [{ name: "ok", run: () => null }] }).output.hookSpecificOutput?.additionalContext ?? "";
+      assert.equal(quiet, "");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the hook process reports a failing check", () => withHarnessHome((home) => {
+    const { dir } = tempRepo({
+      "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
+    });
+    try {
+      const payload = JSON.stringify({ session_id: "proc", tool_name: "Edit", tool_input: { file_path: "docs/SESSION.md" }, tool_response: { filePath: path.join(dir, "docs", "SESSION.md") } });
+      const res = spawnSync(process.execPath, [path.join(ROOT, ".claude", "hooks", "after-docs.mjs")], { input: payload, encoding: "utf8", env: { ...process.env, AGENT_HARNESS_HOME: home, CLAUDE_PROJECT_DIR: dir } });
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(JSON.parse(res.stdout).hookSpecificOutput.additionalContext, /rules:check has failing checks after editing docs\/SESSION\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
 });
