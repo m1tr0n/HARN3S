@@ -1,6 +1,6 @@
 # Session State
 
-Updated: 2026-12-11
+Updated: 2026-12-12
 
 ## ✅ Done
 - Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
