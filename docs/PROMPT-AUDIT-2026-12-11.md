@@ -52,3 +52,8 @@ than adding the wording back.
 Each applied change is a hypothesis: `npm run verify -- --full` passed with it, and the next
 sessions' metrics (`npm run self-search`, section 5) show whether the start context and the silent
 stretches move.
+
+## Owner decisions (2026-12-12)
+- Finding 9: applied as recommended; maker-checker points Claude Code to the `reviewer` agent.
+- Finding 11: applied as recommended; the `main` line states the `harness:propose` route and the green-CI rule.
+- Finding 10: open.

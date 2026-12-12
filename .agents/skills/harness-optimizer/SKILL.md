@@ -59,5 +59,5 @@ npm run harness:incident -- --hook <name> --severity <COLD|ERROR|FP> --reason "<
 npm run harness:consolidate
 npm run harness:propose -- --branch crsi/<short-id> --title "<fix title>"
 ```
-- Never push directly to `main`; `harness:propose` enforces local `floor:check`, `rules:check`, `test:fast`, and `--privacy-check` (blocking leaked host paths or secrets) before pushing `crsi/*` for 3-OS GitHub Actions CI + owner 1-click Merge.
+- Changes from other machines reach `main` only through `harness:propose` and a `crsi/*` branch; `main` moves only to a commit whose CI is green on all three OSes. `harness:propose` enforces local `floor:check`, `rules:check`, `test:fast`, and `--privacy-check` (blocking leaked host paths or secrets) before pushing `crsi/*` for 3-OS GitHub Actions CI + owner 1-click Merge.
 - Other PCs pull safely via `npm run harness:pull` (fast-forward only + staged validation + `PREVIOUS_VERSION` auto-rollback).

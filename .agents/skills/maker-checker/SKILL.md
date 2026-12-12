@@ -7,9 +7,11 @@ description: Review a spec, design or finished diff in a fresh context before me
 
 Use this skill to verify specifications, architectural designs, or code diffs before merging or completing high-impact work.
 
-## Delegation & Context Isolation Rule (MANDATORY)
+**In Claude Code** the independent review is the `reviewer` agent, run once when `npm run verify` prints `review: ESCALATE`, as `CLAUDE.md` says; it has its own budget and needs nothing from this skill. The rest of this skill is for hosts without that agent (Antigravity, Codex, Cursor).
+
+## Delegation & Context Isolation Rule
 A true review requires a **fresh context window** without the builder's sunk-cost conversation history (`google/elephant-goldfish-model` + `cloudflare/security-audit-skill`):
-1. Spawn a fresh subagent (`invoke_subagent` in Antigravity, `Agent` tool in Claude Code, `spawn_agent` in Codex, `Task` in Cursor) and instruct it to read **`.agents/agents/argon-critic.md`** and **`docs/CODING-STANDARDS.md`** first.
+1. Spawn a fresh subagent (`invoke_subagent` in Antigravity, `spawn_agent` in Codex, `Task` in Cursor) and instruct it to read **`.agents/agents/argon-critic.md`** and **`docs/CODING-STANDARDS.md`** first.
 2. Pass **only** the target files, `git diff`, `docs/GLOSSARY.md`, and `docs/DECISIONS.md` (`GoldfishContext`). Do not pass parent chat deliberations.
 3. If your environment lacks a fresh-context subagent tool, state explicitly that subagent isolation is unavailable before running the deterministic checks below.
 
