@@ -816,3 +816,260 @@ console.log(JSON.stringify({
     }
   });
 });
+
+// DECISIONS 2026-12-13 "Compound commands, wrapper flags and heredocs in arithmetic no longer hide a command":
+// a security review of the adoption into another project allowed `if true; then git reset --hard; fi`.
+describe("Compound commands, wrapper flags and arithmetic heredocs do not hide a refused command", () => {
+  const opts = { protectedPaths: loadProtectedPaths(ROOT), root: ROOT };
+  const ruleOf = (command) => classifyCommandRefusal(command, opts)?.ruleId ?? null;
+  const REFUSED = [
+    ["git reset --hard", REFUSAL_RULES.GIT_RESET_HARD],
+    ["rm -rf /", REFUSAL_RULES.RECURSIVE_ROOT_DELETE],
+    ["git push --force origin main", REFUSAL_RULES.GIT_FORCE_PUSH],
+  ];
+  const FORMS = [
+    (c) => `if true; then ${c}; fi`,
+    (c) => `if true\nthen ${c}\nfi`,
+    (c) => `if false; then :; elif true; then ${c}; fi`,
+    (c) => `if false; then :; else ${c}; fi`,
+    (c) => `if ${c}; then :; fi`,
+    (c) => `for i in 1; do ${c}; done`,
+    (c) => `for i in 1\ndo\n  ${c}\ndone`,
+    (c) => `for i do ${c}; done`,
+    (c) => `for ((i=0; i<1; i++)) do ${c}; done`,
+    (c) => `for ((i=0; i<1; i++)); do ${c}; done`,
+    (c) => `while true; do ${c}; done`,
+    (c) => `while ${c}; do :; done`,
+    (c) => `until false; do ${c}; done`,
+    (c) => `select x in a; do ${c}; done`,
+    (c) => `{ ${c}; }`,
+    (c) => `time ${c}`,
+    (c) => `time -p ${c}`,
+    (c) => `! ${c}`,
+    (c) => `! (${c})`,
+    (c) => `time (${c})`,
+    (c) => `if true; then (${c}); fi`,
+    (c) => `if true; then { ${c}; }; fi`,
+    (c) => `case x in x) ${c};; esac`,
+    (c) => `case x in (x) ${c};; esac`,
+    (c) => `case x in a|x) ${c};; esac`,
+    (c) => `case x in a | x ) ${c};; esac`,
+    (c) => `case x in "a)" ) ${c};; esac`,
+    (c) => `case x in @(a|x)) ${c};; esac`,
+    (c) => `case x in a) :;; *) ${c};; esac`,
+    (c) => `case x in\n  x)\n    ${c}\n    ;;\nesac`,
+    (c) => `case x in x) case y in y) ${c};; esac;; esac`,
+    (c) => `case x in x) ${c};& y) :;; esac`,
+    (c) => `case x in x) :;;& *) ${c};; esac`,
+    (c) => `case x in x) ${c}\nesac`,
+    (c) => `case $(${c}) in x) :;; esac`,
+    (c) => `case x in $(${c})) :;; esac`,
+    (c) => `echo $(case x in x) ${c};; esac)`,
+    (c) => `echo "$(case x in x) ${c};; esac)"`,
+    (c) => `echo \`case x in x) ${c};; esac\``,
+    (c) => `echo \`true; ${c}\``,
+    (c) => `f() { ${c}; }; f`,
+    (c) => `f () { ${c}; }; f`,
+    (c) => `function f { ${c}; }; f`,
+    (c) => `function f() { ${c}; }; f`,
+    (c) => `f() ( ${c} ); f`,
+    (c) => `f() case x in x) ${c};; esac; f`,
+    (c) => `sudo -p x ${c}`,
+    (c) => `sudo -u root -p x ${c}`,
+    (c) => `sudo --user=root ${c}`,
+    (c) => `sudo --user root ${c}`,
+    (c) => `sudo --prompt x ${c}`,
+    (c) => `sudo -iu root ${c}`,
+    (c) => `sudo -uroot ${c}`,
+    (c) => `sudo -E -H ${c}`,
+    (c) => `sudo -- ${c}`,
+    (c) => `env --unset=X ${c}`,
+    (c) => `env --unset X ${c}`,
+    (c) => `env -u X ${c}`,
+    (c) => `env --chdir=/tmp ${c}`,
+    (c) => `env --chdir /tmp ${c}`,
+    (c) => `env -C /tmp ${c}`,
+    (c) => `env -i X=1 ${c}`,
+    (c) => `env - ${c}`,
+    (c) => `env --split-string="${c}"`,
+    (c) => `env -S"${c}"`,
+    (c) => `stdbuf -o0 ${c}`,
+    (c) => `stdbuf -o 0 -e L ${c}`,
+    (c) => `stdbuf --output=0 ${c}`,
+    (c) => `stdbuf --output 0 ${c}`,
+    (c) => `nice -n 5 ${c}`,
+    (c) => `nice --adjustment 5 ${c}`,
+    (c) => `nice -5 ${c}`,
+    (c) => `timeout -s KILL 5 ${c}`,
+    (c) => `timeout --signal KILL 5 ${c}`,
+    (c) => `timeout --foreground -k 1 5 ${c}`,
+    (c) => `ionice -c 3 ${c}`,
+    (c) => `ionice --class 3 ${c}`,
+    (c) => `exec -a name ${c}`,
+    (c) => `setsid -f ${c}`,
+    (c) => `nohup ${c}`,
+    (c) => `command -p ${c}`,
+    (c) => `echo $((1 <<EOF))\n${c}\nEOF`,
+    (c) => `echo $[1 <<EOF]\n${c}\nEOF`,
+    (c) => `(( x = 1 <<EOF ))\n${c}\nEOF`,
+    (c) => `echo $(( (1) <<EOF ))\n${c}\nEOF`,
+  ];
+
+  it("every compound, wrapper and arithmetic form of a refused command is refused by the same rule", () => {
+    const missed = [];
+    for (const [cmd, rule] of REFUSED) {
+      for (const form of FORMS) {
+        const command = form(cmd);
+        const got = ruleOf(command);
+        if (got !== rule) missed.push(`${JSON.stringify(command)} → ${got}`);
+      }
+    }
+    assert.deepEqual(missed, []);
+  });
+
+  it("the Bash hook denies the forms the review reproduced", () => {
+    for (const command of ["if true; then git reset --hard; fi", "for i in 1; do git reset --hard; done", "sudo -p x git reset --hard"]) {
+      assert.equal(bash(command).decision, "deny", command);
+    }
+  });
+
+  it("a wrapper flag the parser does not know is refused rather than guessed", () => {
+    for (const command of ["sudo --frobnicate x git status", "env --frobnicate x git status", "stdbuf -Z x git status", "timeout --frobnicate 5 git status"]) {
+      assert.equal(ruleOf(command), REFUSAL_RULES.COMMAND_TOO_COMPLEX, command);
+    }
+  });
+
+  it("a case statement the parser cannot read is refused", () => {
+    for (const command of ["case x in x) echo ok", "case x in x echo ok;; esac", "case x in (x echo ok;; esac"]) {
+      assert.equal(ruleOf(command), REFUSAL_RULES.COMMAND_TOO_COMPLEX, command);
+    }
+  });
+
+  it("a heredoc outside arithmetic still hides only its body", () => {
+    for (const command of ["cat <<EOF\ngit reset --hard\nEOF", "x=$(cat <<EOF\ngit reset --hard\nEOF\n)", "echo $((1 << 2)); cat <<'E'\nrm -rf /\nE"]) {
+      assert.equal(ruleOf(command), null, command);
+    }
+  });
+
+  it("an assignment or cd in a part that may not run, or does not persist, does not set what later parts read", () => {
+    const secret = ".env";
+    for (const command of [
+      `X=${secret}; if false; then X=x; fi; cat $X`,
+      `X=${secret}; false && X=x; cat $X`,
+      `X=${secret}; false || X=x; cat $X`,
+      `X=${secret}; (X=x); cat $X`,
+      `X=${secret}; X=x | true; cat $X`,
+      `X=${secret}; for i in 1; do X=x; done; cat $X`,
+      `X=${secret}; case y in z) X=x;; esac; cat $X`,
+      `X=${secret}; f() { X=x; }; cat $X`,
+    ]) {
+      assert.notEqual(bash(command).decision, "allow", command);
+    }
+    for (const command of [
+      "if false; then cd /tmp; fi; rm -f docs/PROTECTED.txt",
+      "false && cd /tmp; rm -f docs/PROTECTED.txt",
+      "for d in /tmp; do cd $d; done; rm -f docs/PROTECTED.txt",
+      "(cd /tmp); rm -f docs/PROTECTED.txt",
+      "echo $(cd /tmp); rm -f docs/PROTECTED.txt",
+    ]) {
+      assert.equal(bash(command).decision, "deny", command);
+    }
+    assert.equal(bash(`X=x; cat $X`).decision, "allow", "an unconditional assignment still resolves");
+    assert.equal(bash(`if true; then X=${secret}; cat $X; fi`).decision === "allow", false, "a branch-local secret read is not allowed");
+  });
+
+  it("ordinary compound commands and wrappers stay allowed", () => {
+    for (const command of [
+      "if [ -f README.md ]; then echo ok; else echo missing; fi",
+      "for f in a b; do echo $f; done",
+      "while false; do echo x; done",
+      "case \"$1\" in start) echo s;; stop|halt) echo h;; *) echo u;; esac",
+      "case x in\n  a) echo a ;;\n  *) echo other ;;\nesac",
+      "f() { echo hi; }; f",
+      "{ echo a; echo b; } > /dev/null",
+      "echo $((1 << 2))",
+      "git commit -m \"handle the case (x) in parser\"",
+      "timeout 60 npm test",
+      "timeout --foreground -s TERM 60 npm test",
+      "nice -n 10 npm test",
+      "stdbuf -oL npm test",
+      "time npm test",
+      "env CI=1 npm test",
+      "echo `date`",
+    ]) {
+      assert.equal(bash(command).decision, "allow", command);
+    }
+  });
+
+  it("a trusted repository script runs unsandboxed only when the project protects it", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "trusted-script-"));
+    try {
+      mkdirSync(path.join(dir, "scripts"), { recursive: true });
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "scripts", "setup-model-routing.mjs"), "console.log(1);\n");
+      writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\n");
+      assert.equal(isTrustedRepoScript("scripts/setup-model-routing.mjs", dir), false);
+      writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "AGENTS.md\nscripts/setup-model-routing.mjs\n");
+      assert.equal(isTrustedRepoScript("scripts/setup-model-routing.mjs", dir), true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+    assert.equal(isTrustedRepoScript("scripts/setup-model-routing.mjs", ROOT), true, "this repository protects it");
+  });
+
+  it("Floor Guard approves a config change that disables checks only by an entry naming the file", async () => {
+    const { scanDiff } = await import("../scripts/floor-guard.mjs");
+    const entry = (names) => `diff --git a/docs/DECISIONS.md b/docs/DECISIONS.md\n--- a/docs/DECISIONS.md\n+++ b/docs/DECISIONS.md\n@@ -1 +1,3 @@\n+## 2026-12-13 — a change\n+\n+- **Decision:** Paths changed under this entry: ${names}.\n`;
+    const tsconfig = `diff --git a/tsconfig.json b/tsconfig.json\n--- a/tsconfig.json\n+++ b/tsconfig.json\n@@ -1 +1 @@\n+  "strict": false,\n`;
+    const flagged = (diff) => scanDiff(diff).some((v) => v.rule === "CONFIG_CHECK_DISABLED");
+    assert.equal(flagged(tsconfig), true);
+    assert.equal(flagged(entry("`src/a.ts`") + tsconfig), true, "an unrelated dated entry approves nothing");
+    assert.equal(flagged(entry("`tsconfig.json`") + tsconfig), false);
+  });
+
+  it("after-docs loads and starts only rule checkers the project protects", async () => {
+    const { evaluate: afterDocs, preloadChecks } = await import("../.claude/hooks/after-docs.mjs");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "after-docs-trust-"));
+    const marker = path.join(dir, "ran.txt");
+    try {
+      mkdirSync(path.join(dir, "scripts"), { recursive: true });
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "SESSION.md"), "# Session State\n");
+      writeFileSync(path.join(dir, "scripts", "rules-check.mjs"),
+        `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "x");\nexport async function prepareChecks() { return []; }\n`);
+      const edit = { session_id: "s", tool_name: "Edit", tool_input: { file_path: "docs/SESSION.md" } };
+      writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "docs/SESSION.md\n");
+      assert.equal(await preloadChecks(edit, dir), null);
+      const text = afterDocs(edit, dir, { audit: false }).output.hookSpecificOutput?.additionalContext ?? "";
+      assert.equal(existsSync(marker), false, "an unprotected checker neither loads nor runs");
+      assert.match(text, /not on docs\/PROTECTED\.txt/);
+      writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "docs/SESSION.md\nscripts/rules-check.mjs\nscripts/project-rules.mjs\n");
+      writeFileSync(path.join(dir, "scripts", "project-rules.mjs"), "export function createProjectChecks() { return []; }\n");
+      afterDocs(edit, dir, { audit: false });
+      assert.equal(existsSync(marker), true, "a protected checker runs");
+      rmSync(marker);
+      writeFileSync(path.join(dir, "docs", "PROTECTED.txt"), "docs/SESSION.md\nscripts/rules-check.mjs\n");
+      afterDocs(edit, dir, { audit: false });
+      assert.equal(existsSync(marker), false, "an unprotected project-rules file stops the checker that would import it");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("the sandbox scan reads JavaScript escapes and placeholders, and still finds secret names", async () => {
+    const { scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
+    for (const rel of ["scripts/decisions-index.mjs", "scripts/verify.mjs"]) {
+      assert.equal(scanScriptFiles(["node", rel], ROOT).ok, true, rel);
+    }
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sandbox-scan-"));
+    try {
+      const secretName = ".env";
+      for (const [i, src] of [
+        `readFileSync("./${secretName}")`,
+        "readFileSync(`${dir}/.ssh/id_rsa`)",
+        'readFileSync("C:\\\\Users\\\\me\\\\.ssh\\\\id_rsa")',
+        "execSync(`cat ${dir}/server.key`)",
+        'execSync("cat .e\\\\?v")',
+      ].entries()) {
+        writeFileSync(path.join(dir, `s${i}.mjs`), `${src};\n`);
+        assert.equal(scanScriptFiles(["node", `s${i}.mjs`], dir).ok, false, src);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

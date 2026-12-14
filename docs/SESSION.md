@@ -17,11 +17,11 @@ Updated: 2026-12-12
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
 - Owner decisions: a plan for the self-lock limit; billed evals.
-- Done 2026-12-11/12 (owner's picks, CHANGELOG): auto memory off … rule check 23; test first; then (/goal) faster after-docs, `ASSERTION_WEAKENED`, three small fixes, F37 remainder (merge/rebase/cherry-pick left as gap `f37-commit-import`).
-- Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
+- Done 2026-12-11/12: see CHANGELOG (merge/rebase/cherry-pick left as gap `f37-commit-import`).
+- Optional: delete `~/.agent-harness/audit/` (pre-2026-12-11 logs hold test events).
 
 ## ⏸ Blocker
-- None.
+- Bypass fix: tests red on purpose, fix in `.scratch/sim`; owner to confirm the after-docs approach.
 
 ## ❌ Problem
 - No open critical finding.
