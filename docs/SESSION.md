@@ -21,7 +21,7 @@ Updated: 2026-12-14
 - Optional: delete `~/.agent-harness/audit/` (pre-2026-12-11 logs hold test events).
 
 ## ⏸ Blocker
-- Bypass fix: tests red on purpose, fix in `.scratch/sim`; owner to confirm the after-docs approach.
+- Bypass fix: tests red on purpose, fix in `.scratch/sim`. Owner: push the 2026-12-13 home work (not on origin) or confirm the after-docs approach.
 
 ## ❌ Problem
 - No open critical finding.
