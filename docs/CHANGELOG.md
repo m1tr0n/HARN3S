@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - bash arithmetic injection and after-docs trust gate (2026-12-15)
+### Security
+- The command guard refuses, as `DYNAMIC_COMMAND`, non-numeric variables and array subscripts in bash arithmetic: `$((…))`, `$[…]`, `((…))`, `let`, `[[ … -eq … ]]`, `[[ -v a[…] ]]`, `declare -i` and its kin, `a[x]=1`, `${a[x]}`, `unset`/`printf -v`/`read` of `'a[x]'`, `${s:x}` and unquoted heredoc bodies. bash evaluates such values recursively, so `x='a[$(git reset --hard)]'; echo $((x))` ran a command. Numeric expressions, `${a[0]}`/`${a[@]}`, `${HOME:-/tmp}`, `${HOME:0:4}`, single quotes and quoted heredocs pass. A more specific refusal in the same command keeps priority.
+- after-docs imports or starts the rule checker only when it, and any project-rules script, are on the protected list, and starts `node_modules/tsx` only when `package.json` declares `tsx`, as the Stop hook already did.
+- Ported from `m1tr0n/workshop-audit-ops4` (DECISIONS 2026-12-14): shell control constructs (`if`, `for`, `while`, `case`, functions, `coproc`, PowerShell script blocks) in a one-line command are refused as `COMMAND_TOO_COMPLEX` — put such logic in a `.scratch/` script; heredocs are read as bash reads them; wrapper flags of `sudo`, `stdbuf`, `time`, `nice`, `env` are read; PowerShell `( … )` groups are inspected and .NET/COM dynamic code is refused; a path is judged from every directory the command `cd`-s through.
+### Changed
+- `globSegmentsToRegex` and `globToRegExp` moved unchanged from `core.mjs` to `shell-parser.mjs` to keep `core.mjs` within its growth budget.
+- Red-team corpus: 205 attacks, 56 legitimate commands.
+
 ## [Unreleased] - F37 remainder (2026-12-12)
 ### Security
 - The guard refuses `git apply` and `git am` when a patch names a protected file or comes from standard input, `git stash apply|pop|branch` when the stash holds a protected file, `git read-tree -u`, and `git checkout <rev>`, `git switch` and `git reset --keep|--merge` when the target commit has other versions of protected files. Ordinary branch, stash and patch work that does not touch protected files passes.

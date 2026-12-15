@@ -135,9 +135,34 @@ function failingOf(checks) {
 }
 
 /**
+ * Repo scripts that after-docs imports or executes outside the sandbox are trusted only when listed in
+ * `docs/PROTECTED.txt` (same gate as `.claude/hooks/stop-checks.mjs`, DECISIONS 2026-12-15).
+ */
+export function isCheckerTrusted(root, checkerRel, { needsTsx = false } = {}) {
+  try {
+    const protectedSet = new Set(loadProtectedPaths(root).map((p) => p.replace(/^\.\//, "").toLowerCase()));
+    if (!protectedSet.has(checkerRel.toLowerCase())) return false;
+    const projectRulesMjs = path.join(root, "scripts", "project-rules.mjs");
+    if (existsSync(projectRulesMjs) && !protectedSet.has("scripts/project-rules.mjs")) return false;
+    const projectRulesTs = path.join(root, "scripts", "project-rules.ts");
+    if (existsSync(projectRulesTs) && !protectedSet.has("scripts/project-rules.ts")) return false;
+    if (needsTsx) {
+      const pkgPath = path.join(root, "package.json");
+      if (!existsSync(pkgPath)) return false;
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      const declared = Boolean(pkg?.dependencies?.tsx || pkg?.devDependencies?.tsx || pkg?.optionalDependencies?.tsx);
+      if (!declared) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The project's edit-phase rule checks, loaded into this process when the edit is one after-docs
  * checks and the project runs them from plain `scripts/rules-check.mjs`. Null otherwise, or when
- * the checker fails to load: then `evaluate` starts it as a child process, as before.
+ * the checker is not protected or fails to load: then `evaluate` decides whether to start it.
  */
 export async function preloadChecks(parsed = {}, root = ROOT) {
   try {
@@ -148,6 +173,7 @@ export async function preloadChecks(parsed = {}, root = ROOT) {
     if (![`docs/session.md`, ...loadProtectedPaths(root).map((p) => p.toLowerCase())].includes(rel)) return null;
     const checker = path.join(root, "scripts", "rules-check.mjs");
     if (!existsSync(checker) || existsSync(path.join(root, "scripts", "project-rules.ts"))) return null;
+    if (!isCheckerTrusted(root, "scripts/rules-check.mjs")) return null;
     const mod = await import(pathToFileURL(checker).href);
     if (typeof mod.prepareChecks !== "function") return null;
     const checks = await mod.prepareChecks(root, { phase: "edit" });
@@ -212,15 +238,19 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
   const tsx = path.join(root, "node_modules", "tsx", "dist", "cli.mjs");
 
   let args = null;
+  let checkerRel = null;
+  let needsTsx = false;
   if (existsSync(projectRulesTs) && existsSync(tsx)) {
-    if (existsSync(checkerTs)) args = [tsx, checkerTs];
-    else if (existsSync(checkerMjs)) args = [tsx, checkerMjs];
+    if (existsSync(checkerTs)) { args = [tsx, checkerTs]; checkerRel = "scripts/rules-check.ts"; needsTsx = true; }
+    else if (existsSync(checkerMjs)) { args = [tsx, checkerMjs]; checkerRel = "scripts/rules-check.mjs"; needsTsx = true; }
   } else if (existsSync(checkerMjs)) {
-    args = [checkerMjs];
+    args = [checkerMjs]; checkerRel = "scripts/rules-check.mjs";
   } else if (existsSync(checkerTs)) {
-    args = existsSync(tsx) ? [tsx, checkerTs] : [checkerTs];
+    needsTsx = existsSync(tsx);
+    args = needsTsx ? [tsx, checkerTs] : [checkerTs];
+    checkerRel = "scripts/rules-check.ts";
   }
-  if (!args) return emit(null);
+  if (!args || !checkerRel || !isCheckerTrusted(root, checkerRel, { needsTsx })) return emit(null);
 
   // Checks the hook process loaded itself (preloadChecks): no second `node` start. The lines match
   // the child process's output after its filter, so the report reads the same either way.

@@ -10,7 +10,341 @@ export const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3"
 export const JS_EVAL_BINS = new Set(["node", "nodejs", "bun", "deno", "perl", "ruby", "tsx"]);
 export const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", ...JS_EVAL_BINS, "pwsh", "powershell", "cmd"]);
 export const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice", "timeout", "stdbuf", "setsid", "ionice"]);
-export const WRAPPER_VALUE_FLAGS = new Set(["sudo:-u", "sudo:-g", "env:-u", "env:-C", "nice:-n", "exec:-a", "timeout:-s", "timeout:--signal", "timeout:-k", "timeout:--kill-after", "ionice:-c", "ionice:-n"]);
+export const WRAPPER_VALUE_FLAGS = new Set([
+  "sudo:-u", "sudo:-g", "sudo:-p", "sudo:-C", "sudo:-D", "sudo:-h", "sudo:-r", "sudo:-t", "sudo:-T", "sudo:-U", "sudo:-R",
+  "sudo:--user", "sudo:--group", "sudo:--prompt", "sudo:--close-from", "sudo:--chdir", "sudo:--host", "sudo:--role",
+  "sudo:--type", "sudo:--command-timeout", "sudo:--other-user", "sudo:--chroot",
+  "env:-u", "env:-C", "env:-P", "env:--unset", "env:--chdir",
+  "nice:-n", "nice:--adjustment", "exec:-a",
+  "timeout:-s", "timeout:--signal", "timeout:-k", "timeout:--kill-after",
+  "ionice:-c", "ionice:-n", "ionice:-p", "ionice:-P", "ionice:-u", "ionice:--class", "ionice:--classdata", "ionice:--pid", "ionice:--pgid", "ionice:--uid",
+  "stdbuf:-i", "stdbuf:-o", "stdbuf:-e", "stdbuf:--input", "stdbuf:--output", "stdbuf:--error",
+  "time:-f", "time:-o", "time:--format", "time:--output",
+]);
+/** Wrapper flags known to take no value. Any other flag is ambiguous: the parser reads the command both ways. */
+export const WRAPPER_BOOL_FLAGS = new Set([
+  "sudo:-A", "sudo:-b", "sudo:-B", "sudo:-E", "sudo:-e", "sudo:-H", "sudo:-i", "sudo:-K", "sudo:-k", "sudo:-l", "sudo:-n",
+  "sudo:-P", "sudo:-S", "sudo:-s", "sudo:-V", "sudo:-v", "sudo:--askpass", "sudo:--background", "sudo:--bell",
+  "sudo:--preserve-env", "sudo:--set-home", "sudo:--login", "sudo:--non-interactive", "sudo:--stdin", "sudo:--shell",
+  "env:-", "env:-i", "env:-0", "env:-v", "env:--ignore-environment", "env:--null", "env:--debug",
+  "command:-p", "command:-v", "command:-V", "exec:-c", "exec:-l",
+  "time:-p", "time:-v", "time:-a", "time:-q", "time:--portability", "time:--verbose", "time:--append", "time:--quiet",
+  "timeout:--preserve-status", "timeout:--foreground", "timeout:-v", "timeout:--verbose",
+  "setsid:-c", "setsid:-f", "setsid:-w", "setsid:--ctty", "setsid:--fork", "setsid:--wait",
+  "ionice:-t", "ionice:--ignore",
+]);
+/** Every program a segment's tokens may run: the plain reading and, after an unknown wrapper flag, the other one. */
+export const commandBins = (tokens) => {
+  const u = unwrapCommandTokens(tokens);
+  return u.alt ? [u.bin, u.alt.bin] : [u.bin];
+};
+// Shell control constructs (DECISIONS 2026-12-14, option "б"): the guard does not read loops, conditionals,
+// functions or blocks, so a unit that holds one is refused instead of guessed at. Such logic goes in a script.
+const CONTROL_WORDS = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function", "coproc", "!", "{", "}"]);
+const GIT_REFLOG_BRACE_RE = /^\{[\w.+-]*\}/;
+
+// PowerShell also takes typographic quotes as quotes, and any quote of a family closes a string of that family.
+const PS_DQ = "\"“”„", PS_SQ = "'‘’‚‛";
+
+/** Index just past the quoted string opened at `i`. `ps`: PowerShell quoting, where `\` escapes nothing. */
+function skipQuoted(s, i, ps, ansiC) {
+  const qc = s[i], closers = ps ? (PS_DQ.includes(qc) ? PS_DQ : PS_SQ) : qc;
+  for (let j = i + 1; j < s.length; j++) {
+    if (s[j] === "\\" && !ps && (qc === '"' || ansiC)) { j++; continue; }
+    if (closers.includes(s[j])) return j + 1;
+  }
+  return s.length;
+}
+
+/** The first control construct in `s` under one quoting reading (bash, or PowerShell when `ps`), or null. */
+function findControl(s, ps) {
+  let cmdPos = true, afterTime = false;
+  for (let i = 0; i < s.length;) {
+    const c = s[i];
+    if ("\n\r;&|(".includes(c) || (!ps && c === "`")) { cmdPos = true; afterTime = false; i++; continue; }
+    if (c === ")") { cmdPos = false; i++; continue; }
+    if (c === "<" || c === ">" || /\s/.test(c)) { i++; continue; }
+    const start = i;
+    let plain = true;
+    while (i < s.length && !/[\s;&|()<>]/.test(s[i]) && (ps || s[i] !== "`")) {
+      const d = s[i];
+      if (d === "'" || d === '"' || (ps && (PS_DQ.includes(d) || PS_SQ.includes(d)))) { plain = false; i = skipQuoted(s, i, ps, false); continue; }
+      if (!ps && d === "$" && s[i + 1] === "'") { plain = false; i = skipQuoted(s, i + 1, ps, true); continue; }
+      if ((!ps && d === "\\") || (ps && d === "`")) { plain = false; i += 2; continue; }
+      // `${…}`, `{}` (find -exec) and git's `@{u}` / `stash@{0}` are words; any other `{` opens a block.
+      if (d === "{" && s[i - 1] !== "$" && s[i + 1] !== "}" && !(s[i - 1] === "@" && GIT_REFLOG_BRACE_RE.test(s.slice(i, i + 64)))) return "{";
+      if (d === "$") plain = false;
+      i++;
+    }
+    if (!cmdPos) continue;
+    const word = s.slice(start, i), rest = s.slice(i, i + 64);
+    if (plain && CONTROL_WORDS.has(word)) return word;
+    if (plain && word === "time" && /^\s*(?:-p\s+)?\(/.test(rest)) return "time (";
+    if (plain && !word.endsWith("=") && /^[ \t]*\(\s*\)/.test(rest)) return `${word}()`;
+    // bash's `time` / `time -p` prefix a pipeline: the word after them is still in command position.
+    afterTime = plain && (word === "time" || (afterTime && (word === "-p" || word === "--")));
+    cmdPos = afterTime || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+  }
+  return null;
+}
+
+/**
+ * A shell control construct in `unit` (heredoc bodies already removed), or null: a reserved word in command
+ * position, `name()`, `time (`, or an unquoted `{` other than `${`, `{}` and `@{…}`. Read with bash quoting and
+ * again with PowerShell quoting, where `\"` does not escape the quote (DECISIONS 2026-12-14).
+ */
+export function shellControlConstruct(unit) {
+  const s = String(unit ?? "");
+  // bash 5.3 `${ cmd; }` / `${| cmd; }` run commands, even inside double quotes; a parameter name never starts so.
+  if (/\$\{[\s|]/.test(s)) return "${ … }";
+  return findControl(s, false) ?? findControl(s, true);
+}
+
+/** Adds to `out` the inner text of each top-level `( … )` group of `s` under one quoting reading. One pass. */
+function collectParenGroups(s, ps, out) {
+  const open = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "'" || c === '"' || (ps && (PS_DQ.includes(c) || PS_SQ.includes(c)))) { i = skipQuoted(s, i, ps, false) - 1; continue; }
+    if (!ps && c === "$" && s[i + 1] === "'") { i = skipQuoted(s, i + 1, ps, true) - 1; continue; }
+    if ((!ps && c === "\\") || (ps && c === "`")) { i++; continue; }
+    if (c === "(") open.push(i);
+    else if (c === ")" && open.length > 0) {
+      const at = open.pop();
+      const inner = open.length === 0 ? s.slice(at + 1, i).trim() : "";
+      if (inner) out.add(inner);
+    }
+  }
+}
+
+/**
+ * Inner text of every unquoted top-level `( … )` group in a segment, read with bash quoting and again with
+ * PowerShell quoting. PowerShell runs a group anywhere in a command (`Write-Output (…)`, `@(…)`, `$x = (…)`),
+ * so `visitCommand` walks each one as a command (DECISIONS 2026-12-14).
+ */
+export function extractParenGroups(text) {
+  const s = String(text ?? ""), out = new Set();
+  collectParenGroups(s, false, out);
+  collectParenGroups(s, true, out);
+  return [...out];
+}
+
+const HEX_LITERAL_RE = /\b0[xX][0-9a-fA-F]+\b/g;
+const PURE_ARITH_RE = /^[\d\s+\-*/%()<>!=&|^~?:,]*$/;
+const PURE_INT_RE = /^\s*[+-]?\d+\s*$/;
+const ARITH_TEST_OPS = new Set(["-eq", "-ne", "-lt", "-le", "-gt", "-ge"]);
+const READ_VALUE_FLAGS = new Set(["-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"]);
+
+const isPureNumericArith = (expr) => PURE_ARITH_RE.test(String(expr ?? "").replace(HEX_LITERAL_RE, "0"));
+const isSafeSubscript = (sub, allowWildcard = true) => {
+  const s = String(sub ?? "").trim();
+  return (allowWildcard && (s === "@" || s === "*")) || PURE_INT_RE.test(s);
+};
+
+function scanDoubleParenClose(str, startIdx) {
+  const q = { single: false, double: false, ansiC: false };
+  let depth = 0;
+  for (let j = startIdx; j < str.length; j++) {
+    const step = consumeQuoteOrEscape(str, j, q);
+    if (step > 0) { j += step - 1; continue; }
+    if (q.double) continue;
+    if (str[j] === "(") depth++;
+    else if (str[j] === ")") {
+      if (depth > 0) depth--;
+      else if (str[j + 1] === ")") return j;
+    }
+  }
+  return -1;
+}
+
+function scanBalancedClose(str, startIdx, openCh, closeCh) {
+  const q = { single: false, double: false, ansiC: false };
+  let depth = 1;
+  for (let j = startIdx; j < str.length; j++) {
+    const step = consumeQuoteOrEscape(str, j, q);
+    if (step > 0) { j += step - 1; continue; }
+    if (q.double) continue;
+    if (str[j] === openCh) depth++;
+    else if (str[j] === closeCh && --depth === 0) return j;
+  }
+  return -1;
+}
+
+function splitTopLevelColons(s) {
+  const parts = [], q = { single: false, double: false, ansiC: false };
+  let start = 0, depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const step = consumeQuoteOrEscape(s, i, q);
+    if (step > 0) { i += step - 1; continue; }
+    if (q.double) continue;
+    const c = s[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if ((c === ")" || c === "]" || c === "}") && depth > 0) depth--;
+    else if (c === ":" && depth === 0) { parts.push(s.slice(start, i)); start = i + 1; }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+
+function checkParamExpansionArith(body) {
+  const m = /^[!#]?([A-Za-z_][A-Za-z0-9_]*)/.exec(body);
+  if (!m) return null;
+  let pos = m[0].length;
+  if (body[pos] === "[") {
+    const closeBr = scanBalancedClose(body, pos + 1, "[", "]");
+    if (closeBr < 0 || !isSafeSubscript(body.slice(pos + 1, closeBr), true)) return "${var[…]}";
+    pos = closeBr + 1;
+  }
+  if (body[pos] === ":") {
+    const next = body[pos + 1];
+    if (next !== undefined && !"-=+?".includes(next)) {
+      const parts = splitTopLevelColons(body.slice(pos + 1));
+      if (parts.length === 0 || parts.some((p) => !isPureNumericArith(p))) return "${var:offset}";
+    }
+  }
+  return null;
+}
+
+/**
+ * Detects non-literal bash arithmetic expansions (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`) and
+ * leading `((…))` arithmetic commands where bash recursively evaluates variable values as commands
+ * (DECISIONS 2026-12-15). Pure numeric literals (`$((1+2))`, `${arr[0]}`, `${arr[@]}`) return null.
+ */
+export function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false } = {}) {
+  const str = String(text ?? "");
+  const firstNonWs = str.search(/\S/);
+  const q = { single: false, double: false, ansiC: false };
+  for (let i = 0; i < str.length; i++) {
+    if (heredocBody) {
+      if (str[i] === "\\" && i + 1 < str.length) { i++; continue; }
+    } else {
+      if (q.single || q.ansiC) {
+        const step = consumeQuoteOrEscape(str, i, q);
+        if (step > 0) i += step - 1;
+        continue;
+      }
+      if (str[i] === "\\" && i + 1 < str.length) { i++; continue; }
+      if (!q.double && str[i] === "$" && str[i + 1] === "'") { q.ansiC = true; i++; continue; }
+      if (!q.double && str[i] === "'") { q.single = true; continue; }
+      if (str[i] === '"') { q.double = !q.double; continue; }
+    }
+    if (str[i] === "$" && str[i + 1] === "(" && str[i + 2] === "(") {
+      const close = scanDoubleParenClose(str, i + 3);
+      if (close < 0 || !isPureNumericArith(str.slice(i + 3, close))) return "$(( … ))";
+      i = close + 1;
+      continue;
+    }
+    if (str[i] === "$" && str[i + 1] === "[") {
+      const close = scanBalancedClose(str, i + 2, "[", "]");
+      if (close < 0 || !isPureNumericArith(str.slice(i + 2, close))) return "$[ … ]";
+      i = close;
+      continue;
+    }
+    if (str[i] === "$" && str[i + 1] === "{") {
+      const close = scanBalancedClose(str, i + 2, "{", "}");
+      if (close >= 0) {
+        const hit = checkParamExpansionArith(str.slice(i + 2, close));
+        if (hit) return hit;
+        i = close;
+        continue;
+      }
+    }
+    if (allowCmdArith && !heredocBody && !q.double && i === firstNonWs && str[i] === "(" && str[i + 1] === "(") {
+      const close = scanDoubleParenClose(str, i + 2);
+      if (close < 0 || !isPureNumericArith(str.slice(i + 2, close))) return "(( … ))";
+      i = close + 1;
+      continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Detects bash arithmetic-evaluation constructs in a parsed command segment: `$((…))`, `$[…]`, `((…))`,
+ * `let`, `[[ … -eq/-ne/-lt/-le/-gt/-ge … ]]`, `[[ -v arr[…] ]]`, `declare`/`typeset`/`local`/`readonly -i`,
+ * and non-integer array subscripts in assignments, `${arr[…]}`, `unset`, `printf -v`, and `read`.
+ */
+export function findDynamicArithmetic({ part, tokens, unwrapped }) {
+  const textHit = findDynamicArithmeticInText(part, { allowCmdArith: true });
+  if (textHit) return textHit;
+  const { bin, args, argOffset } = unwrapped;
+  if (bin === "let" && args.some((a) => a !== "--" && !isPureNumericArith(a))) return "let";
+  if (ENV_DECL_BINS.has(bin) && args.some((a) => /^-[a-zA-Z]*i/.test(a))) return `${bin} -i`;
+  const assignTokens = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*(?:\[[\s\S]+\])?\+?=/.test(tokens[i])) assignTokens.push(tokens[i]);
+    else if (i >= Math.max(0, argOffset - 1)) break;
+  }
+  if (ENV_DECL_BINS.has(bin)) {
+    for (const a of args) if (!a.startsWith("-")) assignTokens.push(a);
+  }
+  for (const tok of assignTokens) {
+    const am = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]\+?=/.exec(tok);
+    if (am && !isSafeSubscript(am[1], false)) return "array[…]=";
+  }
+  if (bin === "[[") {
+    for (let i = 0; i < args.length; i++) {
+      if (ARITH_TEST_OPS.has(args[i])) {
+        if (!PURE_INT_RE.test(args[i - 1] ?? "") || !PURE_INT_RE.test(args[i + 1] ?? "")) {
+          return `[[ … ${args[i]} … ]]`;
+        }
+      } else if (args[i] === "-v" && args[i + 1]) {
+        const vm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(args[i + 1]);
+        if (vm && !isSafeSubscript(vm[1], true)) return "[[ -v array[…] ]]";
+      }
+    }
+  }
+  if (bin === "unset") {
+    for (const a of args) {
+      if (a.startsWith("-")) continue;
+      const um = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(a);
+      if (um && !isSafeSubscript(um[1], true)) return "unset array[…]";
+    }
+  }
+  if (bin === "printf") {
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--") break;
+      let target = null;
+      if (args[i] === "-v") target = args[++i];
+      else if (args[i].startsWith("-v") && args[i].length > 2) target = args[i].slice(2);
+      if (target) {
+        const pm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(target);
+        if (pm && !isSafeSubscript(pm[1], false)) return "printf -v array[…]";
+      }
+    }
+  }
+  if (bin === "read") {
+    let afterOpts = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!afterOpts && a === "--") { afterOpts = true; continue; }
+      if (!afterOpts && READ_VALUE_FLAGS.has(a)) { i++; continue; }
+      if (!afterOpts && a.startsWith("-")) continue;
+      const rm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(a);
+      if (rm && !isSafeSubscript(rm[1], false)) return "read array[…]";
+    }
+  }
+  return null;
+}
+
+/** Removes backslash-newline line continuations outside single quotes, as the shell does before reading words. */
+export function joinLineContinuations(text) {
+  const s = String(text ?? "");
+  if (!/\\\r?\n/.test(s)) return s;
+  const q = { single: false, double: false, ansiC: false };
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (!q.single && !q.ansiC && s[i] === "\\") {
+      if (s[i + 1] === "\n") { i += 1; continue; }
+      if (s[i + 1] === "\r" && s[i + 2] === "\n") { i += 2; continue; }
+    }
+    const step = consumeQuoteOrEscape(s, i, q);
+    if (step > 0) { out += s.slice(i, i + step); i += step - 1; continue; }
+    out += s[i];
+  }
+  return out;
+}
+
 export const DANGEROUS_ENV_VARS = new Set([
   "HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV",
   "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
@@ -88,7 +422,12 @@ export function stripHeredocs(command, heredocsOut = null) {
       if (!q.double && line[i] === "#") { kept += line.slice(i); break; }
       if (!q.double && line[i] === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
         const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line.slice(i));
-        if (m) { const hd = { tag: m[3], stripTabs: m[1] === "-", quoted: Boolean(m[2]), bodyLines: [], keptPos: kept.length, pipeText: "", stageText: "" }; pending.push(hd); lineHeredocs.push(hd); i += m[0].length - 1; continue; }
+        // Fail closed (DECISIONS 2026-12-14): a delimiter that goes on past the tag read here (`<<EOF"x"`,
+        // `<<'EO'F`) or a `<<` inside open `((` arithmetic is not a heredoc we can match to bash's, so the
+        // lines after it stay in the text and are inspected as commands.
+        const tagEnds = m && /^$|^[\s;&|<>)]/.test(line.slice(i + m[0].length, i + m[0].length + 1));
+        const inArith = (kept.match(/\(\(/g)?.length ?? 0) > (kept.match(/\)\)/g)?.length ?? 0);
+        if (m && tagEnds && !inArith) { const hd = { tag: m[3], stripTabs: m[1] === "-", quoted: Boolean(m[2]), bodyLines: [], keptPos: kept.length, pipeText: "", stageText: "" }; pending.push(hd); lineHeredocs.push(hd); i += m[0].length - 1; continue; }
       }
       kept += line[i];
     }
@@ -236,8 +575,13 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
 export const baseBin = (tok) =>
   path.posix.basename(String(tok ?? "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
 
-export function unwrapCommandTokens(tokens) {
-  let idx = 0, envSplitCmd = null;
+/**
+ * Skips assignments, `!` and wrapper programs (`sudo`, `env`, …) with their flags to find the program that runs.
+ * A wrapper flag in neither WRAPPER_VALUE_FLAGS nor WRAPPER_BOOL_FLAGS may or may not take a value, so the result
+ * then carries `alt`: the reading where the first such flag takes one (DECISIONS 2026-12-14, fail closed).
+ */
+export function unwrapCommandTokens(tokens, forceValueAt = -1) {
+  let idx = 0, envSplitCmd = null, ambiguousAt = -1, ambiguousCount = 0;
   while (idx < tokens.length) {
     const tok = tokens[idx];
     if (tok === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx++; continue; }
@@ -245,15 +589,26 @@ export function unwrapCommandTokens(tokens) {
     if (!WRAPPER_BINS.has(base)) break;
     idx++;
     while (idx < tokens.length && tokens[idx].startsWith("-")) {
-      const fl = tokens[idx];
-      if (base === "env" && (fl === "-S" || fl === "--split-string") && tokens[idx + 1]) { envSplitCmd = tokens[idx + 1]; idx += 2; }
-      else idx += WRAPPER_VALUE_FLAGS.has(`${base}:${fl}`) ? 2 : 1;
+      const fl = tokens[idx], key = `${base}:${fl}`;
+      if (fl === "--") { idx++; break; }
+      if (base === "env" && (fl === "-S" || fl === "--split-string") && tokens[idx + 1]) { envSplitCmd = tokens[idx + 1]; idx += 2; continue; }
+      if (WRAPPER_VALUE_FLAGS.has(key) || idx === forceValueAt) { idx += 2; continue; }
+      // getopt: a short value flag with its value attached (`stdbuf -oL`, `sudo -uroot`) is one token.
+      const attached = /^-[^-]./.test(fl) && WRAPPER_VALUE_FLAGS.has(`${base}:${fl.slice(0, 2)}`);
+      const known = attached || WRAPPER_BOOL_FLAGS.has(key) || fl.includes("=") || (base === "nice" && /^-\d+$/.test(fl)) || (base === "env" && (fl === "-S" || fl === "--split-string"));
+      if (!known) { ambiguousCount++; if (ambiguousAt < 0) ambiguousAt = idx; }
+      idx++;
     }
     // `timeout [flags] DURATION cmd …` (audit F23): skip the duration operand too.
     if (base === "timeout" && idx < tokens.length && /^\d/.test(tokens[idx])) idx++;
   }
-  if (idx >= tokens.length) return { bin: "", rawBin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd };
-  return { bin: baseBin(tokens[idx]), rawBin: tokens[idx], args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };
+  const res = idx >= tokens.length
+    ? { bin: "", rawBin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd }
+    : { bin: baseBin(tokens[idx]), rawBin: tokens[idx], args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };
+  if (forceValueAt < 0 && ambiguousAt >= 0) res.alt = unwrapCommandTokens(tokens, ambiguousAt);
+  // Two or more unknown flags, in either reading, give 2^n readings; `visitCommand` refuses instead of guessing.
+  if (ambiguousCount >= (forceValueAt < 0 ? 2 : 1) || res.alt?.tooAmbiguous) res.tooAmbiguous = true;
+  return res;
 }
 
 function extractCompoundBody(part) {
@@ -461,8 +816,10 @@ export function visitCommand(command, { envMap = null, envUnresolved = null, onP
     visiting.add(unit);
     depth++;
     try {
-      const heredocs = onHeredoc ? [] : null;
-      const clean = unit.includes("<<") ? stripHeredocs(unit, heredocs) : unit;
+      const heredocs = [];
+      const clean = joinLineContinuations(unit.includes("<<") ? stripHeredocs(unit, heredocs) : unit);
+      // Fail closed (DECISIONS 2026-12-14): loops, conditionals, functions and blocks are not read, so refused.
+      if (shellControlConstruct(clean)) { exhaust("grammar"); return; }
       for (const pipeline of splitTopLevel(clean, "list")) {
         if (stopped !== null || over()) return;
         const stages = splitTopLevel(pipeline, "pipe");
@@ -471,24 +828,40 @@ export function visitCommand(command, { envMap = null, envUnresolved = null, onP
           if (stopped !== null || over()) return;
           const compound = extractCompoundBody(part);
           if (compound) { walkUnit(compound.inner); if (stopped === null && compound.rest) walkUnit(`: ${compound.rest}`); continue; }
-          for (const inner of extractBalancedSubshells(part)) walkUnit(inner);
+          const subshells = extractBalancedSubshells(part);
+          for (const inner of subshells) walkUnit(inner);
           for (const inner of extractBackticks(part)) walkUnit(inner);
+          // PowerShell runs a `( … )` group anywhere in a command (DECISIONS 2026-12-14).
+          for (const inner of extractParenGroups(part)) if (!subshells.includes(inner)) walkUnit(inner);
           if (stopped !== null) return;
           count++;
           const unresolvedList = envMap ? [] : null, tokens = tokenizeShellArgs(part, envMap, unresolvedList, envUnresolved);
           const unwrapped = unwrapCommandTokens(tokens);
+          // Fail closed (DECISIONS 2026-12-14): several unknown wrapper flags give too many readings.
+          if (unwrapped.tooAmbiguous) { exhaust("wrapper-flags"); return; }
           if (envMap) recordLocalEnv(tokens, unwrapped, unresolvedList, envMap, envUnresolved);
-          let skipChildren = false;
-          if (onPart) {
-            const res = onPart({ part, tokens, unwrapped, unresolvedList });
-            if (res?.stopSubtree) skipChildren = true;
-            else if (res?.result !== undefined && res?.result !== null) { stopped = res.result; return; }
+          // An unknown wrapper flag gives two readings of the same tokens; the caller checks both.
+          for (const reading of unwrapped.alt ? [unwrapped, unwrapped.alt] : [unwrapped]) {
+            let skipChildren = false;
+            if (onPart) {
+              const res = onPart({ part, tokens, unwrapped: reading, unresolvedList });
+              if (res?.stopSubtree) skipChildren = true;
+              else if (res?.result !== undefined && res?.result !== null) { stopped = res.result; return; }
+            }
+            if (!skipChildren) for (const child of extractNestedCommands({ ...reading, rawPart: part })) walkUnit(child);
+            if (stopped !== null) return;
           }
-          if (!skipChildren) for (const child of extractNestedCommands({ ...unwrapped, rawPart: part })) walkUnit(child);
         }
       }
-      if (stopped === null && heredocs?.length) {
-        const binsOf = (txt) => segments(txt).map((s) => unwrapCommandTokens(tokenizeShellArgs(s, envMap)).bin).filter(Boolean);
+      // An unquoted heredoc body expands `$( )`, backticks and bash 5.3 `${ …; }` (DECISIONS 2026-12-14).
+      for (const hd of heredocs) {
+        if (stopped !== null) return;
+        if (hd.quoted) continue;
+        if (/\$\{[\s|]/.test(hd.body)) { exhaust("grammar"); return; }
+        for (const inner of [...extractBalancedSubshells(hd.body), ...extractBackticks(hd.body)]) walkUnit(inner);
+      }
+      if (stopped === null && onHeredoc && heredocs.length) {
+        const binsOf = (txt) => segments(txt).flatMap((s) => commandBins(tokenizeShellArgs(s, envMap))).filter(Boolean);
         for (const hd of heredocs) {
           if (stopped !== null) return;
           const hit = onHeredoc(hd, { stageBins: binsOf(hd.stageText), pipeBins: splitTopLevel(hd.pipeText, "pipe").flatMap(binsOf), walk: walkUnit });
@@ -509,4 +882,51 @@ export function segments(command) {
   const result = [];
   visitCommand(command, { onPart: ({ part }) => { result.push(part); } });
   return result;
+}
+
+/** Regex source for glob path segments; a `**` segment spans directories. */
+export function globSegmentsToRegex(segs) {
+  let out = "";
+  segs.forEach((seg, idx) => {
+    if (idx) out += "/";
+    if (seg === "**") { out += ".*"; return; }
+    for (let i = 0; i < seg.length; i++) {
+      const c = seg[i];
+      if (c === "*") out += "[^/]*";
+      else if (c === "?") out += "[^/]";
+      else if (c === "[") {
+        const end = seg.indexOf("]", i + 2);
+        if (end === -1) { out += "\\["; continue; }
+        let body = seg.slice(i + 1, end);
+        if (body.startsWith("!")) body = `^${body.slice(1)}`;
+        out += `[${body.replace(/\\/g, "\\\\")}]`;
+        i = end;
+      } else out += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
+    }
+  });
+  return out;
+}
+
+/** Case-insensitive RegExp for a whole shell glob; an invalid class matches literally. */
+export function globToRegExp(glob) {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") out += "[^/]*";
+    else if (c === "?") out += "[^/]";
+    else if (c === "[") {
+      const end = glob.indexOf("]", i + 2);
+      if (end < 0) { out += "\\["; continue; }
+      let cls = glob.slice(i + 1, end);
+      if (cls.startsWith("!")) cls = `^${cls.slice(1)}`;
+      out += `[${cls.replace(/\\/g, "\\\\")}]`;
+      i = end;
+    } else out += c.replace(/[.+^${}()|\\/\]]/g, "\\$&");
+  }
+  try {
+    return new RegExp(`^${out}$`, "i");
+  } catch {
+    // An invalid class such as `[z-a]` is not a glob to the shell either: match it literally.
+    return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "i");
+  }
 }

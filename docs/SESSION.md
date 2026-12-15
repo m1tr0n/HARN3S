@@ -1,16 +1,11 @@
 # Session State
 
-Updated: 2026-12-12
+Updated: 2026-12-15
 
 ## ✅ Done
-- Audit 2026-12-03 fixes 1–20, Opus 5.5 plan phases 1A, 1B and 2, article review steps 1–3, billed on/off evals: history in CHANGELOG, decisions in DECISIONS.
-- Guard smoke check removed 2026-12-06 (six rejected reviews); a self-locked guard is a known limit (BACKLOG).
-- External audit 2026-12-07: verified fixes in 281c080 (CI 47793889558 green on 3 OSes, `main` fast-forwarded); rejected and deferred items in BACKLOG.
-- Second wave (step A, DECISIONS "Second wave from the external audit", ad2242c): Codex patches, private `/proc`, Floor Guard approval by dated entry, zcode parity, v5.5, pinned adopt actions, `compat` CI job, lazy agy-adapter.
-- Step B (DECISIONS "Fallback write guard for a self-locked guard-docs"): the Write/Edit hook runs `guard-docs-entry.mjs`; a last-known-good `lkg-write-guard.mjs` outside the repository repairs only a named, parseable hook module when guard-docs cannot answer.
-- Optimizer round 2026-12-11 (DECISIONS of that date and two review entries; 4f7e547, da7f4ad, 46ec137): own budgets for `reviewer` (2) and `web-fetch` (8), precise sandbox note, tests off the live audit, held-out scan of `evals/hidden`.
-- Claude Code's user folder (DECISIONS of that title): the shell may not write what Claude Code loads in every project; relative paths follow `cd`; download, clone and unpack tools count as writes.
-- 2026-12-11 (DECISIONS "Sandbox path, foreign instructions, …", owner's /goal): sandbox wrapper works from any directory; note on third-party code inside the project; `claude mcp add`/`plugin install` refused; managed policy and bulk home writes refused; rule check 21 "agent setup"; F34 paired with a bare node start. No reviewer run (budget). CI 48809069608 green on 3 OSes; `main` at dd58e5a. Ideas from 12 external repositories in BACKLOG.
+- Audits 2026-12-03 and 2026-12-07, Opus 5.5 plan, second wave (step A), fallback write guard (step B), optimizer round 2026-12-11, Claude Code's user folder, sandbox path and agent-config work: history in CHANGELOG, decisions in DECISIONS.
+- A self-locked guard is a known limit (BACKLOG).
+- 2026-12-15 (DECISIONS "Close bash arithmetic injection…" and six ported 2026-12-14 entries): guard refuses dynamic bash arithmetic (`DYNAMIC_COMMAND`), control constructs in one-line commands, .NET dynamic code; after-docs runs only a protected checker and a declared `tsx`. Guard files match `workshop-audit-ops4` 1d86175 except two glob helpers moved to `shell-parser.mjs` (growth budget). Branch `claude/arith-injection-trust-gate`, PR to `main`. No reviewer run (budget).
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).

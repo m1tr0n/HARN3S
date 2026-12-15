@@ -1112,7 +1112,8 @@ describe("Optimizer round 2026-12-11", () => {
       assert.match(note(command), NEW_FILES, command);
       assert.doesNotMatch(note(command), NETWORK, command);
     }
-    const net = note("while read l; do gh api x; done < <(echo a)");
+    assert.equal(evaluateBash({ tool_name: "Bash", tool_input: { command: "while read l; do gh api x; done < <(echo a)" } }, ROOT, { audit: false }).ruleId, "COMMAND_TOO_COMPLEX", "a loop is refused whole");
+    const net = note("gh api x < <(echo a)");
     assert.match(net, NETWORK);
     assert.doesNotMatch(net, NEW_FILES);
     assert.match(sandboxNote("r", "npm ci", "node scripts/sandbox-run.mjs --net-registry -- npm ci"), /; registry-only network\./);
@@ -1126,7 +1127,7 @@ describe("Optimizer round 2026-12-11", () => {
     assert.equal(createUniversalChecks(ROOT).find((c) => c.name === freshness)?.phase, "commit");
     const { dir } = tempRepo({
       "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
-      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\nscripts/rules-check.mjs\n",
       "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
     });
     try {
@@ -1589,7 +1590,8 @@ describe("Claude Code's user folder is not written from the shell 2026-12-11", (
     assert.equal(bash("printf x > CLAUDE.md", path.join(os.homedir(), ".claude")).ruleId, R, "the host's working directory");
     assert.equal(bash("printf x > global/core.mjs", path.join(ROOT, "harness")).ruleId, R, "the repository list from a subfolder");
     assert.notEqual(bash("printf x > docs/x.md", path.join(ROOT, "harness")).decision, "deny", "harness/docs/x.md is not protected");
-    assert.notEqual(bash("cd /tmp && printf x > CLAUDE.md").decision, "deny", "a file of the same name elsewhere");
+    assert.notEqual(bash("printf x > /tmp/CLAUDE.md").decision, "deny", "a file of the same name elsewhere");
+    assert.equal(bash("cd /tmp && printf x > CLAUDE.md").ruleId, "PROTECTED_SHELL_MUTATION", "judged from every directory the command passes through");
     assert.notEqual(bash("cd ~ && printf x > notes.txt").decision, "deny");
   });
 
@@ -2207,7 +2209,7 @@ describe("Hook messages said once per session 2026-12-11", () => {
   it("the after-docs hook stays quiet on the second edit while the same check fails", () => withHarnessHome(() => {
     const { dir } = tempRepo({
       "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
-      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\nscripts/rules-check.mjs\n",
       "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
     });
     try {
@@ -2362,7 +2364,7 @@ describe("after-docs runs the rule checks in its own process 2026-12-12", () => 
   it("evaluate reports the same failure in-process as through a child process", async () => {
     const { dir } = tempRepo({
       "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
-      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\nscripts/rules-check.mjs\n",
       "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
     });
     try {
@@ -2382,7 +2384,7 @@ describe("after-docs runs the rule checks in its own process 2026-12-12", () => 
   it("the hook process reports a failing check", () => withHarnessHome((home) => {
     const { dir } = tempRepo({
       "docs/SESSION.md": "# Session State\n\nUpdated: 2000-01-01\n",
-      "docs/PROTECTED.txt": "docs/SESSION.md\n",
+      "docs/PROTECTED.txt": "docs/SESSION.md\nscripts/rules-check.mjs\n",
       "scripts/rules-check.mjs": readFileSync(path.join(ROOT, "scripts", "rules-check.mjs"), "utf8"),
     });
     try {
