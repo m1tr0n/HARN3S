@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] - guard reads code bash runs from values, names and trap strings (2026-12-18)
+### Security
+- The action of `trap ACTION SIGNAL…` is read as a nested command, so `trap 'git reset --hard' EXIT` is refused as `GIT_RESET_HARD`.
+- A value the command set is split into words by `IFS`, as bash does, so `x='git reset --hard'; $x` is read as that command; a command name still held in an unknown variable (`$y`, `"$NODE"`, `$1`) is refused as `DYNAMIC_COMMAND`.
+- Also refused as `DYNAMIC_COMMAND`, each checked in bash 5.2 to run a hidden `$( )`: `${!x}` and `${!1}`, `${…@P}`, `${@:x}`, an expansion nested in `${x:+…}`, `[ -v 'a[x]' ]` / `test -v`, `declare -n r=$x`, `a=([x]=1)`, `PS0`–`PS4` with `$` or backticks, `PROMPT_COMMAND`, `printf -v` / `read` into those or `IFS`, and `enable -f`. `${!prefix*}`, `${!a[@]}`, `${!#}`, `$env:PATH` and a cleanup `trap` pass.
+- Red-team corpus: 220 attacks, 60 legitimate commands.
+
+## [Unreleased] - six-pillar harness hardening (2026-12-18)
+### Added
+- **Blind acceptance packet (`harness/global/critic-gate.mjs`):** `buildBlindAcceptancePacket()` and `--blind-packet` assemble a review packet containing only the owner's verbatim request/answers and a diff with retelling artifacts (specs, plans, `SESSION.md`, `DECISIONS.md`, `BACKLOG.md`, tickets) and lockfile/generated noise stripped and explicitly listed, plus optional requirement-manifest quote and cancellation-quote verification.
+- **Claimed-path evidence grounding (`harness/global/critic-gate.mjs`):** `verifyClaimedPaths()` checks backticked file paths and `path:line` citations in agent summaries against disk existence (`MISSING_FILE`), line bounds (`LINE_OUT_OF_RANGE`), and the session audit read/edit trail (`UNREAD_FILE`), escalating `evaluateCriticGate` on grounding failures.
+- **Modern-model instruction linter (`scripts/rules-check.mjs`):** `instructionBoosters()` adds 6 vendor-grounded checks (`forced-cot`, `effort-override`, `delegate-push`, `discourage-tools`, `hard-style-limit`, `absolute-anti-pattern`) with per-file `<!-- rules-check: ignore <id> -->` opt-outs.
+- **Antigravity multi-workspace root resolution (`.claude/hooks/agy-adapter.mjs`, `harness/global/agy-global.mjs`):** `resolveWorkspaceRoot()` and upgraded `workspaceOf()` walk upward from tool target paths, `Cwd`, `payload.cwd`, and `workspacePaths` to resolve the targeted repository root instead of defaulting to a parent folder.
+- **Verifier instrument self-test (`scripts/verify.mjs`):** `runPlantedFailureSelfTest()` and `--self-test` prove in an isolated temporary directory that the test runner catches a planted failure with a unique marker and passes when repaired, alongside an in-memory Floor Guard negative control.
+- **Machine-verified `docs/CLAIMS.md` (`scripts/rules-check.mjs`):** `claimsIntegrityProblems()` and universal rule 24 verify that every file path and `npm run <script>` cited in `docs/CLAIMS.md` exists and `package.json` holds zero runtime dependencies.
+
 ## [Unreleased] - bash arithmetic injection and after-docs trust gate (2026-12-15)
 ### Security
 - The command guard refuses, as `DYNAMIC_COMMAND`, non-numeric variables and array subscripts in bash arithmetic: `$((…))`, `$[…]`, `((…))`, `let`, `[[ … -eq … ]]`, `[[ -v a[…] ]]`, `declare -i` and its kin, `a[x]=1`, `${a[x]}`, `unset`/`printf -v`/`read` of `'a[x]'`, `${s:x}` and unquoted heredoc bodies. bash evaluates such values recursively, so `x='a[$(git reset --hard)]'; echo $((x))` ran a command. Numeric expressions, `${a[0]}`/`${a[@]}`, `${HOME:-/tmp}`, `${HOME:0:4}`, single quotes and quoted heredocs pass. A more specific refusal in the same command keeps priority.

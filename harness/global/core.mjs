@@ -1333,7 +1333,7 @@ export function classifyCommandRefusal(command, options = {}) {
     if (hit && !deferredRefusal) {
       deferredRefusal = {
         ruleId: REFUSAL_RULES.DYNAMIC_COMMAND,
-        reason: `bash arithmetic evaluation (\`${hit}\`) recursively expands variable values and array subscripts as commands; use pure numeric literals or put the logic in a script under .scratch/ run in the OS sandbox`,
+        reason: `\`${hit}\` makes bash run code taken from a value (arithmetic, array subscripts, indirect names, prompt strings, a trap action or a command held in a variable), which the harness cannot read; write the command out with literal values or put the logic in a script under .scratch/ run in the OS sandbox`,
       };
     }
   };
