@@ -13,7 +13,8 @@
 // Exit codes: 0 green, 1 red, 2 usage error.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readJsonSafe, writeAtomicJson } from "../harness/global/core.mjs";
@@ -325,6 +326,67 @@ export function formatResult(r) {
   return lines.join("\n");
 }
 
+export const PLANTED_FAILURE_MARKER = "VERIFY_PLANTED_FAILURE_9f3c";
+
+/**
+ * Verifies the measuring instrument itself (DECISIONS 2026-12-18, after SUPERSTACK prove.py):
+ * in an isolated temporary directory (never touching the repository), plants a failing test with a
+ * unique marker and confirms the runner exits non-zero and reports that marker, then repairs the
+ * test and confirms exit 0; also runs an in-memory Floor Guard negative control.
+ */
+export async function runPlantedFailureSelfTest(root = DEFAULT_ROOT, { timeoutMs = 60_000, runner = "auto" } = {}) {
+  const wsRoot = path.resolve(root);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  let kind = runner;
+  if (kind === "auto") {
+    const configured = configuredTestCommand(wsRoot);
+    if (configured?.[0] && /pytest|python/i.test(configured[0])) kind = "pytest";
+    else kind = "node";
+  }
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "verify-selftest-"));
+  try {
+    const isPy = kind === "pytest";
+    const file = path.join(tmp, isPy ? "test_planted_failure.py" : "planted-failure.test.mjs");
+    const redBody = isPy
+      ? `def test_planted_failure():\n    assert False, "${PLANTED_FAILURE_MARKER}"\n`
+      : `import assert from "node:assert/strict";\nimport { it } from "node:test";\nit("planted failure", () => { assert.fail("${PLANTED_FAILURE_MARKER}"); });\n`;
+    const greenBody = isPy
+      ? `def test_planted_failure():\n    assert True\n`
+      : `import assert from "node:assert/strict";\nimport { it } from "node:test";\nit("planted failure", () => { assert.ok(true); });\n`;
+    const argv = isPy ? spawnArgv(["pytest", "-q", file], tmp) : [process.execPath, "--test", file];
+
+    writeFileSync(file, redBody, "utf8");
+    const red = spawnSync(argv[0], argv.slice(1), { cwd: tmp, env, encoding: "utf8", timeout: timeoutMs });
+    const redOut = `${red.stdout ?? ""}\n${red.stderr ?? ""}`;
+    const redOk = red.status !== 0 && red.status !== null && redOut.includes(PLANTED_FAILURE_MARKER);
+
+    writeFileSync(file, greenBody, "utf8");
+    const green = spawnSync(argv[0], argv.slice(1), { cwd: tmp, env, encoding: "utf8", timeout: timeoutMs });
+    const greenOk = green.status === 0;
+
+    let floorOk = false;
+    try {
+      const { scanDiff } = await import(pathToFileURL(path.join(HERE, "floor-guard.mjs")).href);
+      const synthetic = `+++ b/src/probe.ts\n+  ${"debug" + "ger"};\n`;
+      floorOk = scanDiff(synthetic, { hasDecision: false }).some((v) => v.rule === "DEBUGGER_STATEMENT");
+    } catch {
+      floorOk = false;
+    }
+
+    const ok = redOk && greenOk && floorOk;
+    return {
+      ok,
+      runner: kind,
+      plantedFailure: { redCaught: redOk, greenPassed: greenOk, redStatus: red.status, greenStatus: green.status },
+      negativeControl: { floorGuardCaught: floorOk },
+      reason: ok ? "" : !redOk ? "test runner did not catch planted failure" : !greenOk ? "repaired planted test did not pass" : "Floor Guard negative control failed",
+    };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 export function parseArgs(argv) {
   const opts = { full: false, base: "HEAD", cache: true, json: false };
   for (let i = 0; i < argv.length; i += 1) {
@@ -333,6 +395,7 @@ export function parseArgs(argv) {
     else if (a === "--changed") opts.full = false;
     else if (a === "--no-cache") opts.cache = false;
     else if (a === "--json") opts.json = true;
+    else if (a === "--self-test") opts.selfTest = true;
     else if (a === "--base") {
       opts.base = argv[i + 1];
       i += 1;
@@ -347,8 +410,18 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help || opts.error) {
     if (opts.error) process.stderr.write(`verify: ${opts.error}\n`);
-    process.stderr.write("usage: node scripts/verify.mjs [--full] [--base <ref>] [--no-cache] [--json]\n");
+    process.stderr.write("usage: node scripts/verify.mjs [--full] [--base <ref>] [--no-cache] [--self-test] [--json]\n");
     process.exit(opts.help ? 0 : 2);
+  }
+  if (opts.selfTest) {
+    const st = await runPlantedFailureSelfTest(DEFAULT_ROOT);
+    process.stdout.write(
+      opts.json
+        ? `${JSON.stringify(st)}\n`
+        : `verify self-test (${st.runner}): ${st.ok ? "PROVEN" : `FAILED — ${st.reason}`}\n`
+    );
+    process.exitCode = st.ok ? 0 : 1;
+    return;
   }
   if (!opts.full && !resolveCommit(DEFAULT_ROOT, opts.base)) {
     process.stderr.write(`verify: ${opts.base} is not a commit here; checking everything\n`);

@@ -56,10 +56,56 @@ const AGY_GUARD_MATCHERS = {
   "guard-write": /\b(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|write|edit)\b/i,
 };
 
-const workspaceOf = (payload) => {
+function findRepoRootUp(startPath) {
+  try {
+    let cur = path.resolve(startPath);
+    if (!existsSync(cur)) cur = path.dirname(cur);
+    while (true) {
+      if (
+        existsSync(path.join(cur, ".agents", "hooks.json")) ||
+        existsSync(path.join(cur, "docs", "PROTECTED.txt")) ||
+        existsSync(path.join(cur, ".git"))
+      ) {
+        return cur;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the workspace for an Antigravity hook event, preferring the repository enclosing the
+ * tool's target path or `Cwd` over a parent folder in `workspacePaths[0]` (DECISIONS 2026-12-18).
+ */
+export function workspaceOf(payload) {
+  const args = payload?.toolCall?.args ?? payload?.tool_input ?? {};
+  const paths = [
+    args.Path, args.path, args.TargetFile, args.targetFile, args.AbsolutePath, args.file_path,
+    args.SearchPath, args.SearchDirectory, args.Cwd, args.cwd, payload?.cwd,
+  ].filter((v) => typeof v === "string" && v.trim());
+  const wsList = Array.isArray(payload?.workspacePaths)
+    ? payload.workspacePaths.filter((v) => typeof v === "string" && v.trim()).map((p) => path.resolve(p))
+    : [];
+  for (const raw of paths) {
+    if (!path.isAbsolute(raw)) continue;
+    const found = findRepoRootUp(raw);
+    if (found) return found;
+    const matchingWs = wsList.find((w) => {
+      const rel = path.relative(w, path.resolve(raw));
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+    if (matchingWs) return matchingWs;
+  }
+  for (const w of wsList) {
+    if (existsSync(path.join(w, ".agents", "hooks.json")) || existsSync(path.join(w, "docs", "PROTECTED.txt"))) return w;
+  }
   const p = payload?.workspacePaths?.[0] ?? payload?.cwd;
   return p ? path.resolve(String(p)) : null;
-};
+}
 
 function safeAudit(event, ws) {
   try {

@@ -662,6 +662,206 @@ function normalizeConfidence(raw) {
   return c === "HIGH" || c === "MEDIUM" || c === "LOW" ? c : null;
 }
 
+// --- Blind Acceptance Packet (Pillar 1) & Claimed-Path Evidence Grounding (Pillar 5) ---
+
+const RETELLING_PATTERNS = [
+  /(?:^|\/)\.claude\/specs?\//i,
+  /(?:^|\/)(?:SPEC|PLAN|ROADMAP|REVIEW|ТЗ|ПЛАН)[\w.-]*\.md$/i,
+  /(?:^|\/)\.planning\//i,
+  /(?:^|\/)\.superstack\//i,
+  /(?:^|\/)(?:tasks?|tickets?|issues?)\/[\w.-]+\.(?:md|json|ya?ml)$/i,
+  /^docs\/(?:SESSION|DECISIONS|DECISIONS-INDEX|BACKLOG)\.md$/i,
+];
+const NOISE_BASENAMES = new Set([
+  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+  "uv.lock", "cargo.lock", "gemfile.lock", "composer.lock", "go.sum",
+]);
+const NOISE_DIRS = /(?:^|\/)(?:node_modules|dist|build|\.next|coverage|__pycache__)\//i;
+const NOISE_SUFFIX = /\.(?:min\.js|map)$/i;
+const BINARY_DIFF_RE = /^Binary files .* differ$/m;
+const MAX_BLIND_DIFF_CHARS = 150_000;
+
+const normWs = (s) => String(s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+
+function classifyBlindOmission(rel, sectionText) {
+  const clean = normRel(rel);
+  if (RETELLING_PATTERNS.some((re) => re.test(clean))) return "retelling artifact (excluded from blind review)";
+  if (NOISE_BASENAMES.has(path.posix.basename(clean).toLowerCase()) || NOISE_DIRS.test(clean) || NOISE_SUFFIX.test(clean)) {
+    return "generated or lockfile noise";
+  }
+  if (BINARY_DIFF_RE.test(sectionText)) return "binary file";
+  return null;
+}
+
+function splitDiffByFile(diffText) {
+  const text = String(diffText ?? "");
+  if (!text.trim()) return [];
+  const sections = [];
+  const re = /^diff --git a\/(.+?) b\/(.+)$/gm;
+  const hits = [...text.matchAll(re)];
+  if (hits.length === 0) return [{ file: "(raw-diff)", text }];
+  for (let i = 0; i < hits.length; i++) {
+    const start = hits[i].index;
+    const end = i + 1 < hits.length ? hits[i + 1].index : text.length;
+    sections.push({ file: normRel(hits[i][2]), text: text.slice(start, end) });
+  }
+  return sections;
+}
+
+/**
+ * Builds a blind acceptance packet containing ONLY the owner's verbatim request/answers and a diff
+ * with retelling artifacts (specs, plans, SESSION/DECISIONS/BACKLOG, tickets) and lockfile noise
+ * stripped and explicitly listed, plus optional requirement-manifest quote checks (DECISIONS 2026-12-18).
+ */
+export function buildBlindAcceptancePacket({
+  root = process.cwd(),
+  requestText = "",
+  ownerAnswers = [],
+  diffText = undefined,
+  staged = false,
+  requirements = null,
+  maxDiffChars = MAX_BLIND_DIFF_CHARS,
+} = {}) {
+  const req = String(requestText ?? "").trim();
+  if (!req) {
+    return {
+      ok: false,
+      code: "NO_REQUEST",
+      reason: "cannot assemble a blind acceptance packet without the owner's original request",
+    };
+  }
+  const answers = (Array.isArray(ownerAnswers) ? ownerAnswers : [ownerAnswers])
+    .map((a) => String(a ?? "").trim())
+    .filter(Boolean);
+  const wsRoot = path.resolve(root);
+  const rawDiff = diffText === undefined ? collectGitState(wsRoot, Boolean(staged)).diffText : String(diffText ?? "");
+  const sections = splitDiffByFile(rawDiff);
+  const includedFiles = [];
+  const omitted = [];
+  const keptChunks = [];
+  for (const sec of sections) {
+    const omitWhy = classifyBlindOmission(sec.file, sec.text);
+    if (omitWhy) {
+      omitted.push({ file: sec.file, reason: omitWhy });
+    } else {
+      includedFiles.push(sec.file);
+      keptChunks.push(sec.text);
+    }
+  }
+  let filteredDiff = keptChunks.join("");
+  let truncated = false;
+  if (filteredDiff.length > maxDiffChars) {
+    filteredDiff = filteredDiff.slice(0, maxDiffChars);
+    truncated = true;
+  }
+  const framedDiff = frameUntrustedDiff(filteredDiff);
+
+  const manifestIssues = [];
+  if (Array.isArray(requirements)) {
+    const ownerCorpus = normWs([req, ...answers].join("\n"));
+    const answerCorpus = normWs(answers.join("\n"));
+    for (const item of requirements) {
+      const id = String(item?.id ?? "?");
+      const kind = String(item?.kind ?? "").toLowerCase();
+      const status = String(item?.status ?? "").toLowerCase();
+      if (kind === "explicit" || kind === "answer") {
+        const q = normWs(item?.quote);
+        if (!q || !ownerCorpus.includes(q)) {
+          manifestIssues.push({ id, code: "UNGROUNDED_QUOTE", detail: `requirement ${id} quote does not appear verbatim in the owner's words` });
+        }
+      }
+      if (status === "dropped" || status === "cancelled" || status === "canceled") {
+        const cq = normWs(item?.cancelQuote);
+        if (!cq || !answerCorpus.includes(cq)) {
+          manifestIssues.push({ id, code: "UNAPPROVED_DROP", detail: `requirement ${id} marked ${status} without a verbatim cancellation quote from the owner` });
+        }
+      }
+    }
+  }
+
+  return {
+    ok: manifestIssues.length === 0,
+    code: manifestIssues.length === 0 ? "READY" : "MANIFEST_VIOLATION",
+    ownerRequest: req,
+    ownerAnswers: answers,
+    includedFiles,
+    omitted,
+    truncated,
+    manifestIssues,
+    framedDiff,
+  };
+}
+
+const CLAIMED_PATH_RE = /`((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})(?::(\d+)(?:-\d+)?)?`/g;
+
+/**
+ * Verifies file paths and `path:line` citations in an agent summary against disk existence
+ * (`MISSING_FILE`), line-count bounds (`LINE_OUT_OF_RANGE`), and the session audit read/edit trail
+ * (`UNREAD_FILE`, after FrameProof verify.py / ground-check, DECISIONS 2026-12-18).
+ */
+export function verifyClaimedPaths({
+  root = process.cwd(),
+  summaryText = "",
+  claimedPaths = null,
+  changedFiles = [],
+  auditEvents = [],
+} = {}) {
+  const wsRoot = path.resolve(root);
+  const claims = [];
+  const seen = new Set();
+  const addClaim = (rel, line = null) => {
+    const clean = normRel(rel);
+    if (!clean || clean.startsWith("..") || path.isAbsolute(clean) || /^https?:\/\//i.test(clean)) return;
+    const key = `${clean}:${line ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    claims.push({ path: clean, line: Number.isInteger(line) ? line : null });
+  };
+
+  for (const m of String(summaryText ?? "").matchAll(CLAIMED_PATH_RE)) {
+    addClaim(m[1], m[2] ? Number(m[2]) : null);
+  }
+  for (const item of Array.isArray(claimedPaths) ? claimedPaths : []) {
+    if (typeof item === "string") {
+      const m = /^([^:]+?)(?::(\d+)(?:-\d+)?)?$/.exec(item.trim());
+      if (m) addClaim(m[1], m[2] ? Number(m[2]) : null);
+    } else if (item && typeof item === "object" && item.path) {
+      addClaim(item.path, item.line != null ? Number(item.line) : null);
+    }
+  }
+
+  const touchedSet = new Set((changedFiles ?? []).map((f) => normRel(f).toLowerCase()));
+  const auditedSet = new Set();
+  for (const ev of Array.isArray(auditEvents) ? auditEvents : []) {
+    if (ev?.decision === "deny") continue;
+    const t = normRel(ev?.targetRel ?? "");
+    if (t) auditedSet.add(t.toLowerCase());
+  }
+
+  const findings = [];
+  for (const c of claims) {
+    const abs = path.resolve(wsRoot, c.path);
+    if (!isWithinRoot(wsRoot, abs) || !existsSync(abs)) {
+      findings.push({ code: "MISSING_FILE", severity: "FAIL", path: c.path, line: c.line, detail: `${c.path} does not exist in the workspace` });
+      continue;
+    }
+    if (c.line !== null) {
+      try {
+        const lineTotal = readFileSync(abs, "utf8").split(/\r?\n/).length;
+        if (c.line < 1 || c.line > lineTotal) {
+          findings.push({ code: "LINE_OUT_OF_RANGE", severity: "FAIL", path: c.path, line: c.line, detail: `${c.path}:${c.line} is outside 1..${lineTotal}` });
+        }
+      } catch {}
+    }
+    const low = c.path.toLowerCase();
+    if (!touchedSet.has(low) && auditedSet.size > 0 && !auditedSet.has(low)) {
+      findings.push({ code: "UNREAD_FILE", severity: "WARN", path: c.path, line: c.line, detail: `${c.path} was cited without a recorded read or edit in this session` });
+    }
+  }
+  const hasFail = findings.some((f) => f.severity === "FAIL");
+  return { ok: !hasFail, checked: claims.length, findings };
+}
+
 /**
  * Evaluates deterministic risk, orthogonal sensors, ADI diff framing, and JEV escalation routing.
  */
@@ -684,6 +884,8 @@ export function evaluateCriticGate({
   sessionId = "default",
   toolOutputs = undefined,
   maxOutputChars = undefined,
+  summaryText = undefined,
+  claimedPaths = undefined,
 } = {}) {
   const wsRoot = path.resolve(root);
   const autoCollect = diffText === undefined;
@@ -735,6 +937,10 @@ export function evaluateCriticGate({
   const floorGuard = runFloorGuardSensor(rawDiff, files, wsRoot, autoCollect && !staged);
   const boyScout = runBoyScoutSensor(rawDiff, files);
   const shellSyntax = checkShellSyntax({ root: wsRoot, diffText: rawDiff, changedFiles: files });
+  const evidenceGrounding =
+    summaryText !== undefined || claimedPaths !== undefined
+      ? verifyClaimedPaths({ root: wsRoot, summaryText, claimedPaths, changedFiles: files, auditEvents: events })
+      : { ok: true, checked: 0, findings: [] };
   const markersNeutralized = countAdiMarkers(rawDiff);
   const framedDiff = frameUntrustedDiff(rawDiff);
   const sandbox = runSandbox
@@ -785,7 +991,7 @@ export function evaluateCriticGate({
   if (combinedOff.truncated) outputTruncated = true;
   const framedToolOutput = combinedOff.text ? wrapAdiFence(combinedOff.text, ADI_OUTPUT_START, ADI_OUTPUT_END) : "";
 
-  const sensorsClean = floorGuard.ok && shellSyntax.ok && (!sandbox || sandbox.ok);
+  const sensorsClean = floorGuard.ok && shellSyntax.ok && evidenceGrounding.ok && (!sandbox || sandbox.ok);
   const verdictNorm = String(criticVerdict ?? "").trim().toUpperCase();
   const hasConflict =
     Boolean(conflictingSensors) ||
@@ -807,6 +1013,9 @@ export function evaluateCriticGate({
   if (!floorGuard.ok) reasons.push(`Floor Guard violations (${floorGuard.violations.length})`);
   if (!boyScout.ok) reasons.push(`Boy Scout structural hygiene warning(s) (${boyScout.warnings.length})`);
   if (!shellSyntax.ok) reasons.push(`shell syntax errors (${shellSyntax.errors.length})`);
+  if (!evidenceGrounding.ok) {
+    reasons.push(`ungrounded path/line citations (${evidenceGrounding.findings.filter((f) => f.severity === "FAIL").length})`);
+  }
   if (markersNeutralized > 0) reasons.push(`neutralized ${markersNeutralized} embedded ADI boundary marker(s)`);
   if (toolOutputMarkersNeutralized > 0) {
     reasons.push(`neutralized ${toolOutputMarkersNeutralized} tool-output prompt injection marker(s)`);
@@ -829,9 +1038,9 @@ export function evaluateCriticGate({
   }
 
   const processViolation =
-    !floorGuard.ok || !shellSyntax.ok || sandbox?.threeAxis?.process === "VIOLATION";
+    !floorGuard.ok || !shellSyntax.ok || !evidenceGrounding.ok || sandbox?.threeAxis?.process === "VIOLATION";
   const threeAxis = {
-    outcome: !floorGuard.ok || !shellSyntax.ok || sandbox?.threeAxis?.outcome === "FAIL" || (sandbox && !sandbox.ok) ? "FAIL" : "PASS",
+    outcome: !floorGuard.ok || !shellSyntax.ok || !evidenceGrounding.ok || sandbox?.threeAxis?.outcome === "FAIL" || (sandbox && !sandbox.ok) ? "FAIL" : "PASS",
     process: processViolation ? "VIOLATION" : "CLEAN",
     infra: sandbox?.threeAxis?.infra === "ENV_BLOCKED" ? "ENV_BLOCKED" : "OK",
     confidence: effectiveConf,
@@ -855,6 +1064,7 @@ export function evaluateCriticGate({
       floorGuardOk: floorGuard.ok,
       boyScoutOk: boyScout.ok,
       shellSyntaxOk: shellSyntax.ok,
+      evidenceGroundingOk: evidenceGrounding.ok,
       adiMarkersNeutralized: markersNeutralized,
       toolOutputMarkersNeutralized,
       outputTruncated,
@@ -889,6 +1099,7 @@ export function evaluateCriticGate({
       floorGuard,
       boyScout,
       shellSyntax,
+      evidenceGrounding,
       adi: { markersNeutralized, toolOutputMarkersNeutralized, outputTruncated },
       sandbox,
       conflictingSignals: hasConflict,
@@ -964,6 +1175,38 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pa
   }
 
   const root = path.resolve(argVal("--root") || process.cwd());
+  if (hasFlag("--blind-packet")) {
+    const reqFile = argVal("--request");
+    const ansFile = argVal("--answers");
+    const manFile = argVal("--manifest");
+    const readOpt = (p) => (p && existsSync(path.resolve(root, p)) ? readFileSync(path.resolve(root, p), "utf8") : "");
+    let requirements = null;
+    if (manFile) {
+      try { requirements = JSON.parse(readOpt(manFile)); } catch { requirements = []; }
+    }
+    const packet = buildBlindAcceptancePacket({
+      root,
+      requestText: reqFile ? readOpt(reqFile) : (argVal("--request-text") || ""),
+      ownerAnswers: ansFile ? readOpt(ansFile).split(/\r?\n\s*---\s*\r?\n/).filter(Boolean) : [],
+      staged: hasFlag("--staged"),
+      requirements,
+    });
+    if (jsonMode) {
+      console.log(JSON.stringify(packet, null, 2));
+    } else if (packet.code === "NO_REQUEST") {
+      console.error(`Blind packet error: ${packet.reason}`);
+    } else {
+      console.log(`Blind Acceptance Packet: ${packet.code} | Included: ${packet.includedFiles.length} | Omitted: ${packet.omitted.length}`);
+      if (packet.omitted.length > 0) {
+        for (const o of packet.omitted) console.log(`  [omitted] ${o.file} — ${o.reason}`);
+      }
+      if (packet.manifestIssues.length > 0) {
+        for (const mi of packet.manifestIssues) console.log(`  [manifest] ${mi.code}: ${mi.detail}`);
+      }
+    }
+    process.exit(packet.code === "NO_REQUEST" ? 2 : packet.ok ? 0 : 1);
+  }
+
   const fastPrecheck = hasFlag("--fast-precheck");
   const report = evaluateCriticGate({
     root,

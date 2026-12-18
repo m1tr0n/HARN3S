@@ -66,6 +66,50 @@ export function targetOf(payload) {
   return String(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.AbsolutePath ?? args.file_path ?? "");
 }
 
+/**
+ * Resolves the active repository root for a multi-workspace Antigravity session by walking upward
+ * from the tool's target path, `Cwd`, `payload.cwd`, or `workspacePaths` until `.agents/hooks.json`,
+ * `docs/PROTECTED.txt`, or `.git` is found; falls back to `fallbackRoot` (DECISIONS 2026-12-18).
+ */
+export function resolveWorkspaceRoot(payload, fallbackRoot = ROOT) {
+  const args = payload?.toolCall?.args ?? {};
+  const rawCandidates = [
+    targetOf(payload),
+    args.SearchPath,
+    args.SearchDirectory,
+    args.Cwd,
+    args.cwd,
+    payload?.cwd,
+    ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+  ].filter((v) => typeof v === "string" && v.trim());
+
+  const findRepoUp = (startDir) => {
+    let cur = path.resolve(startDir);
+    while (true) {
+      if (
+        existsSync(path.join(cur, ".agents", "hooks.json")) ||
+        existsSync(path.join(cur, "docs", "PROTECTED.txt")) ||
+        existsSync(path.join(cur, ".git"))
+      ) {
+        return cur;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    }
+  };
+
+  for (const raw of rawCandidates) {
+    try {
+      const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(fallbackRoot, raw);
+      const start = existsSync(abs) ? abs : path.dirname(abs);
+      const found = findRepoUp(start);
+      if (found) return found;
+    } catch {}
+  }
+  return fallbackRoot;
+}
+
 /** Rules of one kind from `permissions.deny`: `Bash(git push -f:*)` → `git push -f:*`. */
 export function denyRules(settingsObj, kind) {
   const denyList = settingsObj?.permissions?.deny ?? [];
@@ -184,9 +228,9 @@ export function toAgyOutput(hook, child) {
 }
 
 /** Per-hook atomic seen tracker — isolates parallel PreInvocation hooks in out-of-workspace stateDir. */
-function firstCallOf(conversationId, hook) {
+function firstCallOf(conversationId, hook, root = ROOT) {
   if (!conversationId) return true;
-  const stateFile = path.join(resolveStateDir(ROOT), `agy-state-${hook}.json`);
+  const stateFile = path.join(resolveStateDir(root), `agy-state-${hook}.json`);
   const key = `${hook}:${conversationId}`;
   const state = readJsonSafe(stateFile, {});
   const seen = Array.isArray(state.conversations) ? state.conversations : [];
@@ -217,12 +261,12 @@ function keepSample(hook, raw) {
  * Dispatches hook evaluation in-process when an ESM `evaluate` export exists (<2ms),
  * falling back to `spawnSync` only for external scripts.
  */
-function runHook(hook, input) {
+function runHook(hook, input, root = ROOT) {
   const isPre = PRE_TOOL.has(hook);
   const evaluator = IN_PROCESS_EVALUATORS[hook];
   if (evaluator) {
     try {
-      const res = evaluator(input, ROOT, { audit: false });
+      const res = evaluator(input, root, { audit: false });
       return {
         status: res.status ?? 0,
         output: res.output ?? {},
@@ -248,10 +292,10 @@ function runHook(hook, input) {
       : { status: 0, output: {}, stdout: "", stderr: "" };
   }
   const child = spawnSync(process.execPath, [file], {
-    cwd: ROOT,
+    cwd: root,
     input: JSON.stringify(input),
     encoding: "utf8",
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ROOT },
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: root },
     timeout: 12_000,
   });
   if (isPre && (child.error || (child.status !== 0 && child.status !== 2))) {
@@ -260,9 +304,9 @@ function runHook(hook, input) {
   return { status: child.status, stdout: child.stdout ?? "", stderr: child.stderr ?? "" };
 }
 
-function settings() {
+function settings(root = ROOT) {
   try {
-    return JSON.parse(readFileSync(path.join(ROOT, ".claude", "settings.json"), "utf8"));
+    return JSON.parse(readFileSync(path.join(root, ".claude", "settings.json"), "utf8"));
   } catch {
     return {};
   }
@@ -303,6 +347,7 @@ export function handle(hook, raw) {
     }
   }
 
+  const activeRoot = resolveWorkspaceRoot(payload, ROOT);
   const isSub = Boolean(
     payload?.parentConversationId ||
     payload?.isSubagent ||
@@ -318,13 +363,13 @@ export function handle(hook, raw) {
 
   try {
     if (hook === "guard-bash") {
-      const rule = bashDenyHit(command, denyRules(settings(), "Bash"));
+      const rule = bashDenyHit(command, denyRules(settings(activeRoot), "Bash"));
       if (rule) {
         const classifiedRuleId =
-          classifyCommandRefusal(command, { protectedPaths: loadProtectedPaths(ROOT), root: ROOT })?.ruleId ||
+          classifyCommandRefusal(command, { protectedPaths: loadProtectedPaths(activeRoot), root: activeRoot })?.ruleId ||
           "SETTINGS_BASH_DENY";
-        const anomaly = safeAnomaly(ROOT, sessionId, { hook, tool, decision: "deny", command });
-        safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision: "deny", ruleId: classifiedRuleId, ...actorPatch, reason: `Bash(${rule})`, command, durationMs: performance.now() - t0 }, ROOT);
+        const anomaly = safeAnomaly(activeRoot, sessionId, { hook, tool, decision: "deny", command });
+        safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision: "deny", ruleId: classifiedRuleId, ...actorPatch, reason: `Bash(${rule})`, command, durationMs: performance.now() - t0 }, activeRoot);
         let msg =
           `Refused: matches the deny rule Bash(${rule}) in .claude/settings.json. ` +
           "It is denied to every agent here. Do not ask the owner to run it by hand (AGENTS.md): " +
@@ -334,10 +379,10 @@ export function handle(hook, raw) {
       }
     }
 
-    if (hook === "session-start" && !firstCallOf(payload?.conversationId, hook)) return {};
-    if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook)) return {};
+    if (hook === "session-start" && !firstCallOf(payload?.conversationId, hook, activeRoot)) return {};
+    if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook, activeRoot)) return {};
 
-    const child = runHook(hook, toClaudeInput(hook, payload));
+    const child = runHook(hook, toClaudeInput(hook, payload), activeRoot);
     let agyOut = toAgyOutput(hook, child);
 
     let decision = "allow";
@@ -351,7 +396,7 @@ export function handle(hook, raw) {
         decision = "deny";
         reason = agyOut.reason ?? "";
       }
-      const anomaly = safeAnomaly(ROOT, sessionId, { hook, tool, decision, targetRel, command });
+      const anomaly = safeAnomaly(activeRoot, sessionId, { hook, tool, decision, targetRel, command });
       if (decision === "deny" && anomaly?.warning && agyOut.reason !== FAIL_CLOSED_REASON) {
         agyOut = deny(`${agyOut.reason}\n${anomaly.warning}`);
       } else if (decision === "allow" && anomaly?.warning && !agyOut.systemMessage) {
@@ -373,11 +418,11 @@ export function handle(hook, raw) {
     }
 
     const auditRuleId = child.ruleId || (hook === "guard-read" && decision === "deny" ? REFUSAL_RULES.SECRET_FILE_READ : undefined);
-    safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision, ...(auditRuleId ? { ruleId: auditRuleId } : {}), ...actorPatch, reason, targetRel, command, durationMs: performance.now() - t0 }, ROOT);
+    safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision, ...(auditRuleId ? { ruleId: auditRuleId } : {}), ...actorPatch, reason, targetRel, command, durationMs: performance.now() - t0 }, activeRoot);
     return agyOut;
   } catch {
     if (isPre) {
-      safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision: "deny", ...actorPatch, reason: FAIL_CLOSED_REASON, targetRel, command, durationMs: performance.now() - t0 }, ROOT);
+      safeAudit({ session: sessionId, shell: "antigravity", hook, tool, decision: "deny", ...actorPatch, reason: FAIL_CLOSED_REASON, targetRel, command, durationMs: performance.now() - t0 }, activeRoot);
       return deny(FAIL_CLOSED_REASON);
     }
     return {};
