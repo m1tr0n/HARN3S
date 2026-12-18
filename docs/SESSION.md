@@ -18,10 +18,10 @@ Updated: 2026-12-18
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
 
 ## ⏸ Blocker
-- None.
+- PR #5 conflicts with `main` in CHANGELOG, DECISIONS, DECISIONS-INDEX and SESSION (both appended). Owner: resolve on GitHub keeping both sides (the branch already holds `main`'s text), or allow a local `git merge origin/main`.
 
 ## ❌ Problem
-- No open critical finding.
+- `compat (26)` red: Node 26.15 update, not PR #4 (BACKLOG).
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
