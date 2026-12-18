@@ -43,15 +43,34 @@ const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)
 const SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/i;
 const LOCAL_URL_RE = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i;
 
-// Pressure words and generic boosters (DECISIONS "Rule check for pressure words in agent instructions"):
-// text written for older models that makes current ones over-apply a rule or re-check without a target.
+// Pressure words, generic boosters and vendor-grounded modern-model anti-patterns
+// (DECISIONS "Rule check for pressure words..." & 2026-12-18 "Six-pillar harness hardening"):
+// text written for older models that makes current ones over-apply rules, fight native thinking/effort,
+// or waste quota on unnecessary subagents. Per-file opt-out: `<!-- rules-check: ignore <id> -->`.
 const PRESSURE_RE = /\b(?:MUST|NEVER|ALWAYS|CRITICAL|IMPORTANT|MANDATORY)\b/g;
 const PRESSURE_LIMIT = 3;
 const BOOSTER_RE = /\bdouble-?check(?:ing)? (?:your|all|every)\w*\b|\bre-?verify (?:before|your|everything)\b|\bthink step[- ]by[- ]step\b|\btake a deep breath\b|\b(?:do not|don't) be lazy\b/gi;
+const RULES_IGNORE_RE = /rules-check:[^\S\n]*ignore[^\S\n]+([\w.,-]+(?:[^\S\n]*,?[^\S\n]*[\w.-]+)*)/gi;
+const MODERN_INSTRUCTION_RULES = [
+  ["forced-cot", /\b(?:show your chain of thought|output your reasoning steps|reveal your thinking)\b/i, "conflicts with native thinking models"],
+  ["effort-override", /\b(?:think extra hard|ultrathink|think as hard as possible|(?:do not|don't) (?:think too much|overthink))\b/i, "conflicts with host effort controls"],
+  ["delegate-push", /\b(?:always spawn a subagent|always delegate to subagents|never do it yourself,?\s*always spawn)\b/i, "burns quota on trivial single-file edits"],
+  ["discourage-tools", /\b(?:do not read the codebase|answer without reading files|(?:do not|don't) use tools unless)\b/i, "causes ungrounded code claims"],
+  ["hard-style-limit", /\b(?:reply in under \d+ words|strictly under \d+ words|never exceed \d+ sentences)\b/i, "degrades complex debugging answers"],
+  ["absolute-anti-pattern", /\b(?:under no circumstances ever|no exceptions whatsoever)\b/i, "causes over-refusal on modern models"],
+];
+
+function ignoredRuleIds(text) {
+  const ids = new Set();
+  for (const m of String(text ?? "").matchAll(RULES_IGNORE_RE)) {
+    for (const part of m[1].split(/[,\s]+/)) if (part.trim()) ids.add(part.trim().toLowerCase());
+  }
+  return ids;
+}
 
 /**
- * Agent instruction files under `root` (Markdown an agent loads) that shout or carry a generic
- * booster, one line each; code blocks and inline code are left out. Empty when every file is plain.
+ * Agent instruction files under `root` (Markdown an agent loads) that shout, carry a generic booster,
+ * or include modern-model anti-patterns, one line each; code blocks and inline code are left out.
  */
 export function instructionBoosters(root = ROOT) {
   const files = [];
@@ -70,13 +89,54 @@ export function instructionBoosters(root = ROOT) {
   for (const abs of files) {
     let text = "";
     try { text = readFileSync(abs, "utf8"); } catch { continue; }
-    const prose = text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
+    const ignored = ignoredRuleIds(text);
+    const prose = text.replace(/<!--[\s\S]*?-->/g, "").replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
     const rel = path.relative(root, abs).split(path.sep).join("/");
     const caps = prose.match(PRESSURE_RE) ?? [];
-    if (caps.length >= PRESSURE_LIMIT) problems.push(`${rel} has ${caps.length} all-caps pressure words (${[...new Set(caps)].join(", ")}): state each rule once at normal volume with its reason`);
-    for (const m of new Set((prose.match(BOOSTER_RE) ?? []).map((s) => s.toLowerCase()))) problems.push(`${rel} says "${m}": name the specific check instead`);
+    if (caps.length >= PRESSURE_LIMIT && !ignored.has("pressure-caps")) {
+      problems.push(`${rel} has ${caps.length} all-caps pressure words (${[...new Set(caps)].join(", ")}): state each rule once at normal volume with its reason`);
+    }
+    if (!ignored.has("legacy-booster")) {
+      for (const m of new Set((prose.match(BOOSTER_RE) ?? []).map((s) => s.toLowerCase()))) problems.push(`${rel} says "${m}": name the specific check instead`);
+    }
+    for (const [id, re, why] of MODERN_INSTRUCTION_RULES) {
+      if (ignored.has(id)) continue;
+      const hit = re.exec(prose);
+      if (hit) problems.push(`${rel} [${id}] says "${hit[0]}": ${why}`);
+    }
   }
   return problems;
+}
+
+/**
+ * Verifies `docs/CLAIMS.md` when present: every cited repo path (`scripts/`, `harness/`, `tests/`,
+ * `.claude/hooks/`, `docs/`) exists, every cited `npm run <script>` exists in `package.json`, and
+ * the harness package itself keeps zero runtime `dependencies` (DECISIONS 2026-12-18).
+ */
+export function claimsIntegrityProblems(root = ROOT) {
+  const claimsPath = path.join(root, "docs", "CLAIMS.md");
+  if (!existsSync(claimsPath)) return [];
+  const text = readFileSync(claimsPath, "utf8");
+  const problems = [];
+  const pkgPath = path.join(root, "package.json");
+  let pkg = null;
+  if (existsSync(pkgPath)) {
+    try { pkg = JSON.parse(readFileSync(pkgPath, "utf8")); } catch { return ["invalid package.json"]; }
+  }
+  if (pkg?.name === "universal-oo-harness" && pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+    problems.push(`docs/CLAIMS.md claims zero runtime dependencies, but package.json has ${Object.keys(pkg.dependencies).length}`);
+  }
+  const pathRe = /`((?:scripts|harness|tests|docs|\.claude\/hooks)\/[A-Za-z0-9._/-]+\.(?:mjs|ts|md|txt|json))`/g;
+  for (const m of text.matchAll(pathRe)) {
+    if (!existsSync(path.join(root, m[1]))) problems.push(`docs/CLAIMS.md cites missing path ${m[1]}`);
+  }
+  if (pkg?.scripts) {
+    const npmRe = /`npm run ([a-zA-Z0-9:_-]+)`/g;
+    for (const m of text.matchAll(npmRe)) {
+      if (!(m[1] in pkg.scripts)) problems.push(`docs/CLAIMS.md cites missing npm script '${m[1]}'`);
+    }
+  }
+  return [...new Set(problems)];
 }
 
 /** Problems in the agent configuration under `root`, one line each; empty when it is clean. */
@@ -484,6 +544,13 @@ export function createUniversalChecks(root = ROOT) {
         const pkgVersion = pkg.version;
         const harnessVersion = read("harness/global/VERSION").trim();
         return pkgVersion === harnessVersion ? null : `package.json says ${pkgVersion}, harness/global/VERSION says ${harnessVersion}`;
+      },
+    },
+    {
+      name: "CLAIMS.md references only existing files and npm scripts, with zero runtime dependencies",
+      run: () => {
+        const problems = claimsIntegrityProblems(root);
+        return problems.length > 0 ? problems.slice(0, 8).join("; ") : null;
       },
     },
   ];
