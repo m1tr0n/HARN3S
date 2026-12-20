@@ -152,8 +152,7 @@ export function updateJsonState(filePath, mutator, fallback = {}) {
   });
 }
 
-/** Reads non-comment repository-relative paths listed in `docs/PROTECTED.txt`. */
-/** Harness control files that stay protected when `docs/PROTECTED.txt` is missing or unreadable (audit F32). */
+/** Reads non-comment paths in `docs/PROTECTED.txt`, falling back to built-in control files (audit F32). */
 export const BUILTIN_PROTECTED = Object.freeze([
   "AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/PROTECTED.txt", "docs/MODEL-RULES.md",
   ".claude/settings.json", ".claude/settings.local.json", "zcode.json", ".agents/hooks.json",
@@ -161,7 +160,7 @@ export const BUILTIN_PROTECTED = Object.freeze([
   ...["guard-bash", "guard-docs", "guard-read", "guard-agent", "agy-adapter", "host-adapter", "session-start", "stop-checks", "after-bash", "after-docs", "handoff"].map((h) => `.claude/hooks/${h}.mjs`),
   ...["core", "shell-parser", "audit", "claude-global", "agy-global", "critic-gate", "version"].map((m) => `harness/global/${m}.mjs`),
   "harness/global/VERSION",
-  ...["rules-check", "project-rules", "floor-guard", "sandbox-run", "adopt", "harness-sync", "install-global-harness"].map((s) => `scripts/${s}.mjs`),
+  ...["rules-check", "project-rules", "floor-guard", "sandbox-run", "adopt", "harness-sync", "install-global-harness", "verify", "decisions-index", "harness-metrics", "session-compact", "ab-benchmark", "link-agent-skills", "bootstrap", "harness-incident", "rlm-slice"].map((s) => `scripts/${s}.mjs`),
   ".githooks/pre-commit", ".github/workflows/ci.yml",
 ]);
 
@@ -1896,8 +1895,8 @@ export function isTrustedRepoScript(scriptPath, root, cwd = root) {
   try { real = realpathSync(path.resolve(cwd || root, raw)); realRoot = realpathSync(root); } catch { return false; }
   let rel = path.relative(realRoot, real).split(path.sep).join("/");
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
-  if (process.platform === "win32") rel = rel.toLowerCase();
-  return TRUSTED_REPO_SCRIPTS.has(rel);
+  const low = rel.toLowerCase();
+  return TRUSTED_REPO_SCRIPTS.has(low) && loadProtectedPaths(realRoot).some((p) => p.replace(/^\.\//, "").toLowerCase() === low);
 }
 
 /** Directory after a `cd`/`pushd`/`popd` part, or `null` when it cannot be known statically. */

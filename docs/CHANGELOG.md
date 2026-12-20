@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased] - harness optimizer round (2026-12-20)
+### Security
+- `resolveWorkspaceRoot` (`.claude/hooks/agy-adapter.mjs`) and `findRepoRootUp` / `workspaceOf` (`harness/global/agy-global.mjs`) select the outermost harness root (falling back to outermost `.git`, excluding `/` and home unless start dir is home) so a planted nested `.git` or `docs/PROTECTED.txt` cannot swap the protected list.
+- `isTrustedRepoScript` (`harness/global/core.mjs`) requires any script run unsandboxed to appear in both `TRUSTED_REPO_SCRIPTS` and `loadProtectedPaths(realRoot)`. Removed legacy `scripts/docs-index.ts` and `scripts/setup-model-routing.mjs` from `TRUSTED_REPO_SCRIPTS`; added `scripts/verify.mjs` and `scripts/decisions-index.mjs` (and added `scripts/decisions-index.mjs` to `docs/PROTECTED.txt`, `harness/templates/docs/PROTECTED.txt`, and `.github/CODEOWNERS`).
+- `CONFIG_CHECK_DISABLED` (`scripts/floor-guard.mjs`) requires a file-naming dated entry via `decisionApproves(decisionText, file)` instead of a repo-wide boolean `hasDecision` (explicit boolean `options.hasDecision` overrides remain supported).
+### Fixed
+- `detectSecretInText` (`scripts/sandbox-run.mjs`) ignores non-shell `//` comments, template `${obj.prop}` interpolations without slashes, and JS regex literals containing metacharacters while keeping refusal of real secret paths/names (including `".agent-harness"` in executable code).
+- `failureExcerpt` (`scripts/verify.mjs`) extracts Node 24/26 `spec`-reporter `✖` failure blocks and error stacks alongside TAP `not ok` blocks.
+- `findLatestTranscript` (`scripts/harness-metrics.mjs`) is exported, scans both `~/.gemini/antigravity/brain` and `~/.gemini/jetski/brain` recursively up to depth 5, matches `AbsolutePath`/`Cwd`, and recognizes `Showing lines X to Y` view headers.
+- Logged round `optimizer-round-2026-12-20` in `benchmarks/sim-memory.json` (accepted, zero held-out regressions, latency within A/A noise band).
+
 ## [Unreleased] - guard reads code bash runs from values, names and trap strings (2026-12-18)
 ### Security
 - The action of `trap ACTION SIGNAL…` is read as a nested command, so `trap 'git reset --hard' EXIT` is refused as `GIT_RESET_HARD`.

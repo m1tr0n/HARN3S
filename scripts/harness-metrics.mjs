@@ -304,7 +304,7 @@ function transcriptMatchesWorkspace(filePath, resolvedRoot) {
     const calls = step.tool_calls || step.message?.content?.filter?.((c) => c.type === "tool_use") || [];
     for (const c of calls) {
       const args = c.arguments || c.input || c.args || {};
-      for (const k of ["Path", "file_path", "TargetFile", "path", "SearchPath", "DirectoryPath", "TargetDirectory"]) {
+      for (const k of ["Path", "AbsolutePath", "file_path", "TargetFile", "path", "SearchPath", "DirectoryPath", "TargetDirectory", "Cwd"]) {
         const cleaned = unquotePath(args[k]);
         if (cleaned && path.isAbsolute(cleaned) && pathMatchesRoot(cleaned, resolvedRoot)) {
           implicitMatch = true;
@@ -339,30 +339,37 @@ function findAuditLogs(root) {
   }
 }
 
-function findLatestTranscript(root) {
+export function findLatestTranscript(root, homeDir = process.env.HOME || os.homedir()) {
   const resolvedRoot = path.resolve(root);
   const candidates = [];
-  const agyBrain = path.join(os.homedir(), ".gemini", "antigravity", "brain");
-  if (existsSync(agyBrain)) {
+  const walkBrain = (dir, depth) => {
+    const logsDir = path.join(dir, ".system_generated", "logs");
+    const full = path.join(logsDir, "transcript_full.jsonl");
+    const compact = path.join(logsDir, "transcript.jsonl");
+    const found = existsSync(full) ? full : existsSync(compact) ? compact : null;
+    if (found) {
+      try {
+        candidates.push({ shell: "antigravity", path: found, mtime: statSync(found).mtimeMs });
+      } catch {
+        /* Best-effort telemetry discovery when sandboxed or rotating logs */
+      }
+      return;
+    }
+    if (depth >= 5) return;
     try {
-      for (const conv of readdirSync(agyBrain)) {
-        const logsDir = path.join(agyBrain, conv, ".system_generated", "logs");
-        const full = path.join(logsDir, "transcript_full.jsonl");
-        const compact = path.join(logsDir, "transcript.jsonl");
-        const p = existsSync(full) ? full : existsSync(compact) ? compact : null;
-        if (p) {
-          try {
-            candidates.push({ shell: "antigravity", path: p, mtime: statSync(p).mtimeMs });
-          } catch {
-            /* Best-effort telemetry discovery when sandboxed or rotating logs */
-          }
-        }
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === ".system_generated" || entry.name.startsWith(".") || !entry.isDirectory()) continue;
+        walkBrain(path.join(dir, entry.name), depth + 1);
       }
     } catch {
       /* Best-effort telemetry discovery: sandboxed environments may deny external transcript dirs */
     }
+  };
+  for (const app of ["antigravity", "jetski"]) {
+    const brainDir = path.join(homeDir, ".gemini", app, "brain");
+    if (existsSync(brainDir)) walkBrain(brainDir, 0);
   }
-  const claudeProjects = path.join(os.homedir(), ".claude", "projects");
+  const claudeProjects = path.join(homeDir, ".claude", "projects");
   if (existsSync(claudeProjects)) {
     try {
       for (const proj of readdirSync(claudeProjects)) {
@@ -541,7 +548,7 @@ export function mineTrajectory(root = ROOT, { quiet = false } = {}) {
         }
       }
       const contentStr = typeof step.content === "string" ? step.content : "";
-      const isReadOutput = /^Created At:[\s\S]*?\nShowing lines \d+-\d+ of \d+/m.test(contentStr);
+      const isReadOutput = /^Created At:[\s\S]*?\nShowing lines \d+(?:-| to )\d+/m.test(contentStr);
       const isHookDeniedErr =
         step.status === "ERROR" && /tool call denied by pre-tool hook:/i.test(contentStr);
       if (isHookDeniedErr) {

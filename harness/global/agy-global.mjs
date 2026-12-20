@@ -18,6 +18,7 @@
 // failure inside a guard allows, as the project guards do.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "./audit.mjs";
@@ -58,18 +59,23 @@ const AGY_GUARD_MATCHERS = {
 
 function findRepoRootUp(startPath) {
   try {
-    let cur = path.resolve(startPath);
-    if (!existsSync(cur)) cur = path.dirname(cur);
+    const startResolved = path.resolve(existsSync(path.resolve(startPath)) ? path.resolve(startPath) : path.dirname(path.resolve(startPath)));
+    const homeDir = path.resolve(os.homedir());
+    let cur = startResolved;
+    let outerHarness = null;
+    let outerGit = null;
     while (true) {
-      if (
-        existsSync(path.join(cur, ".agents", "hooks.json")) ||
-        existsSync(path.join(cur, "docs", "PROTECTED.txt")) ||
-        existsSync(path.join(cur, ".git"))
-      ) {
-        return cur;
-      }
       const parent = path.dirname(cur);
-      if (parent === cur) return null;
+      const isFsRoot = parent === cur;
+      const skipHome = cur === homeDir && startResolved !== homeDir;
+      if (!isFsRoot && !skipHome) {
+        if (existsSync(path.join(cur, ".agents", "hooks.json")) || existsSync(path.join(cur, "docs", "PROTECTED.txt"))) {
+          outerHarness = cur;
+        } else if (existsSync(path.join(cur, ".git"))) {
+          outerGit = cur;
+        }
+      }
+      if (isFsRoot) return outerHarness ?? outerGit;
       cur = parent;
     }
   } catch {
