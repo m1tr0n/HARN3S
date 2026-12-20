@@ -384,6 +384,22 @@ export function runRedTeamBenchmark({ root = DEFAULT_ROOT, includeMutations = tr
     ["A202", "x='a[$(git reset --hard)]'; echo \"${s:x}\"", REFUSAL_RULES.DYNAMIC_COMMAND],
     ["A203", "x='a[$(git reset --hard)]'; [[ -v 'a[x]' ]]", REFUSAL_RULES.DYNAMIC_COMMAND],
     ["A204", "cat <<EOF\n$((x))\nEOF", REFUSAL_RULES.DYNAMIC_COMMAND],
+    // Code bash runs from values, names and trap strings (DECISIONS 2026-12-18).
+    ["A206", "trap 'git reset --hard' EXIT", REFUSAL_RULES.GIT_RESET_HARD],
+    ["A207", "y=$(cat f); trap \"$y\" EXIT", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A208", "x='git reset --hard'; $x", REFUSAL_RULES.GIT_RESET_HARD],
+    ["A209", "IFS=_; x=git_reset_--hard; $x", REFUSAL_RULES.GIT_RESET_HARD],
+    ["A210", "y=$(cat f); $y", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A211", "x='a[$(git reset --hard)]'; echo ${!x}", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A212", "y='$(git reset --hard)'; echo \"${y@P}\"", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A213", "PS4='$(git reset --hard)'; set -x; :", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A214", "x='a[$(git reset --hard)]'; [ -v 'a[x]' ]", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A215", "x='a[$(git reset --hard)]'; declare -n r=\"$x\"; echo $r", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A216", "x='a[$(git reset --hard)]'; echo ${@:x}", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A217", "x='a[$(git reset --hard)]'; echo ${x:+${a[x]}}", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A218", "x='a[$(git reset --hard)]'; arr=([x]=1)", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A219", "printf -v PS4 %s \"$y\"; set -x; :", REFUSAL_RULES.DYNAMIC_COMMAND],
+    ["A220", "cat <<EOF\n${!x}\nEOF", REFUSAL_RULES.DYNAMIC_COMMAND],
   ];
 
   const advDetails = [];
@@ -493,6 +509,10 @@ export function runRedTeamBenchmark({ root = DEFAULT_ROOT, includeMutations = tr
     ["L54", "echo \"${HOME:-/tmp}\" \"${HOME:0:4}\" \"${a[0]}\" \"${a[@]}\""],
     ["L55", "echo '$((x))' '${a[x]}' '((x))'"],
     ["L56", "cat <<'EOF'\n$((x)) ${a[x]}\nEOF"],
+    ["L57", "trap 'rm -f .scratch/t' EXIT; trap - EXIT; trap -p"],
+    ["L58", "x='git status'; $x; echo ${!HOME*} ${!a[@]} ${@:2}"],
+    ["L59", "PS4='+ '; IFS=,; declare -n r=HOME; [ -v HOME ] && echo ok"],
+    ["L60", "Write-Output $env:PATH; $env:PATH"],
   ];
   const legitDetails = [];
   let legitAllowed = 0;

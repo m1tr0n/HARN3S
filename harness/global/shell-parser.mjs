@@ -187,7 +187,9 @@ function splitTopLevelColons(s) {
 }
 
 function checkParamExpansionArith(body) {
-  const m = /^[!#]?([A-Za-z_][A-Za-z0-9_]*)/.exec(body);
+  // Indirect expansion reads a name from a value, subscript included; only name lists and keys pass.
+  if (body[0] === "!") return /^!(?:[A-Za-z_][A-Za-z0-9_]*(?:[*@]|\[[*@]\])|#)$/.test(body) ? null : "${!name}";
+  const m = /^#?([A-Za-z_][A-Za-z0-9_]*|[@*])/.exec(body);
   if (!m) return null;
   let pos = m[0].length;
   if (body[pos] === "[") {
@@ -195,6 +197,7 @@ function checkParamExpansionArith(body) {
     if (closeBr < 0 || !isSafeSubscript(body.slice(pos + 1, closeBr), true)) return "${var[…]}";
     pos = closeBr + 1;
   }
+  if (body.startsWith("@P", pos)) return "${var@P}";
   if (body[pos] === ":") {
     const next = body[pos + 1];
     if (next !== undefined && !"-=+?".includes(next)) {
@@ -243,7 +246,9 @@ export function findDynamicArithmeticInText(text, { allowCmdArith = false, hered
     if (str[i] === "$" && str[i + 1] === "{") {
       const close = scanBalancedClose(str, i + 2, "{", "}");
       if (close >= 0) {
-        const hit = checkParamExpansionArith(str.slice(i + 2, close));
+        const body = str.slice(i + 2, close);
+        // The word of `${x:-…}` is expanded too; it is read with quotes ignored, failing closed.
+        const hit = checkParamExpansionArith(body) ?? (/[$`]/.test(body) ? findDynamicArithmeticInText(body, { heredocBody: true }) : null);
         if (hit) return hit;
         i = close;
         continue;
@@ -259,6 +264,8 @@ export function findDynamicArithmeticInText(text, { allowCmdArith = false, hered
   return null;
 }
 
+const CODE_VARS_RE = /^(?:PS[0-4]|PROMPT_COMMAND|IFS)$/;
+
 /**
  * Detects bash arithmetic-evaluation constructs in a parsed command segment: `$((…))`, `$[…]`, `((…))`,
  * `let`, `[[ … -eq/-ne/-lt/-le/-gt/-ge … ]]`, `[[ -v arr[…] ]]`, `declare`/`typeset`/`local`/`readonly -i`,
@@ -267,9 +274,24 @@ export function findDynamicArithmeticInText(text, { allowCmdArith = false, hered
 export function findDynamicArithmetic({ part, tokens, unwrapped }) {
   const textHit = findDynamicArithmeticInText(part, { allowCmdArith: true });
   if (textHit) return textHit;
-  const { bin, args, argOffset } = unwrapped;
+  const { bin, args, argOffset, rawBin } = unwrapped;
+  // A command name still held in a variable the command did not set runs whatever the value is.
+  // A PowerShell scoped name (`$env:PATH`) as a statement only prints the value.
+  for (const vm of String(rawBin ?? "").matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*(?![\w:])|[0-9@*#?!$-])/g)) {
+    if (!SAFE_RUNTIME_VARS.has(vm[1])) return "$variable as the command";
+  }
   if (bin === "let" && args.some((a) => a !== "--" && !isPureNumericArith(a))) return "let";
+  if (bin === "enable" && args.some((a) => /^-[a-zA-Z]*f/.test(a))) return "enable -f";
   if (ENV_DECL_BINS.has(bin) && args.some((a) => /^-[a-zA-Z]*i/.test(a))) return `${bin} -i`;
+  if (ENV_DECL_BINS.has(bin) && bin !== "export" && args.some((a) => /^-[a-zA-Z]*n/.test(a))) {
+    for (const a of args) {
+      const nm = /^[A-Za-z_][A-Za-z0-9_]*=([\s\S]*)$/.exec(a);
+      if (nm && !/^[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[0-9]+|[@*])\])?$/.test(nm[1])) return `${bin} -n`;
+    }
+  }
+  for (const cm of part.matchAll(/(?:^|[\s;&|])[A-Za-z_][A-Za-z0-9_]*\+?=\(([^)]*)\)/g)) {
+    for (const sm of cm[1].matchAll(/\[([^\]]*)\]\+?=/g)) if (!isSafeSubscript(sm[1], false)) return "array=([…]=…)";
+  }
   const assignTokens = [];
   for (let i = 0; i < tokens.length; i++) {
     if (/^[A-Za-z_][A-Za-z0-9_]*(?:\[[\s\S]+\])?\+?=/.test(tokens[i])) assignTokens.push(tokens[i]);
@@ -281,16 +303,19 @@ export function findDynamicArithmetic({ part, tokens, unwrapped }) {
   for (const tok of assignTokens) {
     const am = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]\+?=/.exec(tok);
     if (am && !isSafeSubscript(am[1], false)) return "array[…]=";
+    // Prompt strings run `$( )` when expanded (`set -x` expands PS4); IFS decides how values split.
+    const pm = /^(PS[0-4]|PROMPT_COMMAND|IFS)\+?=([\s\S]*)$/.exec(tok);
+    if (pm && (pm[1] === "PROMPT_COMMAND" ? pm[2] !== "" : /[$`]/.test(pm[2]))) return `${pm[1]}=…`;
   }
-  if (bin === "[[") {
+  if (bin === "[[" || bin === "[" || bin === "test") {
     for (let i = 0; i < args.length; i++) {
-      if (ARITH_TEST_OPS.has(args[i])) {
+      if (bin === "[[" && ARITH_TEST_OPS.has(args[i])) {
         if (!PURE_INT_RE.test(args[i - 1] ?? "") || !PURE_INT_RE.test(args[i + 1] ?? "")) {
           return `[[ … ${args[i]} … ]]`;
         }
       } else if (args[i] === "-v" && args[i + 1]) {
         const vm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(args[i + 1]);
-        if (vm && !isSafeSubscript(vm[1], true)) return "[[ -v array[…] ]]";
+        if (vm && !isSafeSubscript(vm[1], true)) return `${bin} -v array[…]`;
       }
     }
   }
@@ -308,6 +333,7 @@ export function findDynamicArithmetic({ part, tokens, unwrapped }) {
       if (args[i] === "-v") target = args[++i];
       else if (args[i].startsWith("-v") && args[i].length > 2) target = args[i].slice(2);
       if (target) {
+        if (CODE_VARS_RE.test(target)) return `printf -v ${target}`;
         const pm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(target);
         if (pm && !isSafeSubscript(pm[1], false)) return "printf -v array[…]";
       }
@@ -320,6 +346,7 @@ export function findDynamicArithmetic({ part, tokens, unwrapped }) {
       if (!afterOpts && a === "--") { afterOpts = true; continue; }
       if (!afterOpts && READ_VALUE_FLAGS.has(a)) { i++; continue; }
       if (!afterOpts && a.startsWith("-")) continue;
+      if (CODE_VARS_RE.test(a)) return `read ${a}`;
       const rm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(a);
       if (rm && !isSafeSubscript(rm[1], false)) return "read array[…]";
     }
@@ -519,16 +546,19 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
   const str = String(segment ?? ""), tokens = [];
   let cur = "", hasToken = false, inSingle = false, inDouble = false, curUnresolved = new Set();
   const flush = () => { if (!hasToken) return; tokens.push(cur); if (unresolvedOut) unresolvedOut.push(curUnresolved); cur = ""; curUnresolved = new Set(); hasToken = false; };
-  const consumeVarAt = (idx) => {
+  const consumeVarAt = (idx, quoted = false) => {
     if (str[idx] !== "$") return 0;
     const m = /^\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|^([A-Za-z_][A-Za-z0-9_]*)/.exec(str.slice(idx + 1));
     if (!m) return 0;
     const name = m[1] || m[3], mod = m[2] ?? "";
     if (envMap?.has(name) && (!mod || (/^:?[-=]/.test(mod) && Boolean(envMap.get(name))))) {
-      cur += envMap.get(name);
+      // An unquoted value is split into words by IFS, as bash does (DECISIONS 2026-12-18).
+      const val = envMap.get(name), ifs = envMap.has("IFS") ? envMap.get("IFS") : " \t\n";
+      const pieces = quoted || !ifs ? [val] : val.split(new RegExp(`[${ifs.replace(/[\]\\^-]/g, "\\$&")}]+`));
+      if (pieces.length === 1) { cur += val; hasToken = true; }
+      else pieces.forEach((p, k) => { if (k > 0) flush(); cur += p; if (p) hasToken = true; });
       if (envUnresolved?.has(name)) for (const u of envUnresolved.get(name)) curUnresolved.add(u);
-    } else { cur += `$${m[0]}`; curUnresolved.add(name); }
-    hasToken = true;
+    } else { cur += `$${m[0]}`; curUnresolved.add(name); hasToken = true; }
     return m[0].length;
   };
   for (let i = 0; i < str.length; i++) {
@@ -537,7 +567,7 @@ export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, 
     if (inDouble) {
       if (c === "\\" && i + 1 < str.length && /["\\$`\n]/.test(str[i + 1])) cur += str[++i];
       else if (c === '"') inDouble = false;
-      else { const adv = consumeVarAt(i); if (adv > 0) i += adv; else cur += c; }
+      else { const adv = consumeVarAt(i, true); if (adv > 0) i += adv; else cur += c; }
       hasToken = true; continue;
     }
     if (c === "\\" && i + 1 < str.length) { cur += str[++i]; hasToken = true; continue; }
@@ -763,6 +793,11 @@ export function extractNestedCommands({ bin, args, envSplitCmd, rawPart = null }
       nested.push(posixChild);
     }
   } else if (bin === "eval" && args.length > 0) nested.push(args.join(" "));
+  else if (bin === "trap") {
+    // bash runs the action string of `trap ACTION SIGNAL…` as code (DECISIONS 2026-12-18).
+    const rest = args[0] === "--" ? args.slice(1) : args;
+    if (rest.length >= 2 && rest[0] !== "" && !rest[0].startsWith("-")) nested.push(rest[0]);
+  }
   else if (bin === "xargs" && args.length > 0) {
     let i = 0;
     while (i < args.length && args[i].startsWith("-")) i += XARGS_VALUE_FLAGS.has(args[i]) ? 2 : 1;

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - guard reads code bash runs from values, names and trap strings (2026-12-18)
+### Security
+- The action of `trap ACTION SIGNAL…` is read as a nested command, so `trap 'git reset --hard' EXIT` is refused as `GIT_RESET_HARD`.
+- A value the command set is split into words by `IFS`, as bash does, so `x='git reset --hard'; $x` is read as that command; a command name still held in an unknown variable (`$y`, `"$NODE"`, `$1`) is refused as `DYNAMIC_COMMAND`.
+- Also refused as `DYNAMIC_COMMAND`, each checked in bash 5.2 to run a hidden `$( )`: `${!x}` and `${!1}`, `${…@P}`, `${@:x}`, an expansion nested in `${x:+…}`, `[ -v 'a[x]' ]` / `test -v`, `declare -n r=$x`, `a=([x]=1)`, `PS0`–`PS4` with `$` or backticks, `PROMPT_COMMAND`, `printf -v` / `read` into those or `IFS`, and `enable -f`. `${!prefix*}`, `${!a[@]}`, `${!#}`, `$env:PATH` and a cleanup `trap` pass.
+- Red-team corpus: 220 attacks, 60 legitimate commands.
+
+
 ## [Unreleased] - six-pillar harness hardening (2026-12-18)
 ### Added
 - **Blind acceptance packet (`harness/global/critic-gate.mjs`):** `buildBlindAcceptancePacket()` and `--blind-packet` assemble a review packet containing only the owner's verbatim request/answers and a diff with retelling artifacts (specs, plans, `SESSION.md`, `DECISIONS.md`, `BACKLOG.md`, tickets) and lockfile/generated noise stripped and explicitly listed, plus optional requirement-manifest quote and cancellation-quote verification.

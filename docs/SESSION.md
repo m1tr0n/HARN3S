@@ -7,6 +7,7 @@ Updated: 2026-12-18
 - A self-locked guard is a known limit (BACKLOG).
 - 2026-12-15 (DECISIONS "Close bash arithmetic injection…"): guard refuses dynamic bash arithmetic (`DYNAMIC_COMMAND`), control constructs, .NET dynamic code; after-docs runs only protected checkers and declared `tsx`.
 - 2026-12-18 (DECISIONS "Six-pillar harness hardening…", branch `feat/six-pillars-hardening`): added `--blind-packet` retelling-stripped acceptance + `verifyClaimedPaths` grounding (`critic-gate.mjs`), 6 modern-model instruction rules + ignore opt-out + `CLAIMS.md` integrity check (`rules-check.mjs`), multi-workspace Antigravity root resolution (`agy-adapter.mjs`, `agy-global.mjs`), `--self-test` planted-failure verifier (`verify.mjs`), and `docs/CLAIMS.md` + `tests/six-pillars.test.mjs`.
+- 2026-12-18 (DECISIONS "Command guard reads code bash runs from values…", owner's "Fix guard bypasses"): `trap` actions walked, values split by `IFS`, `${!x}`, `${…@P}`, `declare -n`, `[ -v ]`, prompt strings, variable command names refused. Branch `claude/guard-dynamic-code-bypasses` from f2fbc01 (moving to `main` is refused while protected files differ). No reviewer run (budget).
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
@@ -20,7 +21,7 @@ Updated: 2026-12-18
 - None.
 
 ## ❌ Problem
-- No open critical finding.
+- `compat (26)` red: Node 26.15 update, not PR #4 (BACKLOG).
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
