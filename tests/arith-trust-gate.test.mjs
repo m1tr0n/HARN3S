@@ -146,3 +146,44 @@ describe("after-docs runs only a checker on the protected list", () => {
     }
   });
 });
+
+describe("bash runs code held in values, names and trap strings 2026-12-18", () => {
+  const P = "x='a[$(touch m)]'; ";
+  const dynamic = [
+    P + "echo ${!x}", P + 'echo "${!x}"', P + "echo ${!x:-d}", "cat <<EOF\n${!x}\nEOF", "set -- \"$x\"; echo ${!1}",
+    "y='$(touch m)'; echo ${y@P}", 'echo "${y@P}"', "echo ${a[@]@P}",
+    P + "[ -v 'a[x]' ]", P + "test -v 'a[x]'",
+    P + 'declare -n r="$x"; echo $r', P + "declare -n r=a[x]; echo $r", P + "local -n r=$x", P + "typeset -n r='a[$(touch m)]'",
+    P + "echo ${@:x}", P + "echo ${*:0:x}", P + "echo ${x:+${a[x]}}", P + 'echo "${x:-$((x))}"',
+    P + "arr=([x]=1)", P + "a+=([$x]=2)",
+    "PS4='$(touch m)'; set -x; :", "PS1='`touch m`'", "export PS0='$(touch m)'", "PROMPT_COMMAND='touch m'",
+    "printf -v PS4 %s x", "read -r PS4", "printf -v IFS %s _", "read IFS",
+    "y=$(cat f); trap \"$y\" EXIT", "trap -- \"$y\" ERR",
+    "$y", "\"$y\" x", "\"$NODE\" -v", "$1 x", "y=$(cat f); $y",
+    "enable -f ./x.so x",
+  ];
+  for (const command of dynamic) {
+    it(`refuses ${JSON.stringify(command)}`, () => {
+      const v = verdict(command);
+      assert.equal(v.decision, "deny", command);
+      assert.equal(v.ruleId, "DYNAMIC_COMMAND", command);
+    });
+  }
+
+  it("reads a literal trap action and a word-split value as the command they are", () => {
+    for (const command of ["trap 'git reset --hard' EXIT", "trap -- 'git reset --hard' EXIT; true", 'trap "git reset --hard" ERR; false',
+      "x='git reset --hard'; $x", "x='git  reset --hard '; $x", "IFS=_; x=git_reset_--hard; $x"]) {
+      assert.equal(verdict(command).ruleId, "GIT_RESET_HARD", command);
+    }
+  });
+
+  it("leaves ordinary forms alone", () => {
+    for (const command of ["echo ${!HOME*}", "echo ${!HOME@}", "echo ${!a[@]}", "echo ${!a[*]}", "echo ${!#}", "echo ${#HOME}",
+      "echo ${HOME:-/tmp}", "echo ${HOME:0:4}", "echo ${@:2}", "echo ${*:1:2}", "echo ${HOME:+${HOME}}", "[ -v HOME ]", "test -v HOME",
+      "[ \"$HOME\" -eq 1 ]", "declare -n r=HOME", "local -n r=a[0]", "arr=([0]=1 [2]=3)", "arr=(a b c)", "PS4='+ '", "IFS=,",
+      "trap - EXIT", "trap '' INT", "trap -p", "trap -l", "trap 'rm -f .scratch/t' EXIT", "x='git status'; $x",
+      "$HOME/.scratch/ok.sh", "echo '$y' '${!x}'", "cat <<'EOF'\n${!x} ${y@P}\nEOF", "export -n FOO"]) {
+      assert.notEqual(verdict(command).decision, "deny", command);
+    }
+  });
+});
