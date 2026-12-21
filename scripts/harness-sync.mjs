@@ -17,6 +17,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { listIncidents, machineHash, recordIncident, scanTextForPrivacyLeaks } from "./harness-incident.mjs";
 
 export const DEFAULT_REMOTE_URL = "https://github.com/m1tr0n/HARN3S.git";
 
@@ -24,17 +25,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const INCIDENT_URL = existsSync(new URL("./harness-incident.mjs", import.meta.url))
-  ? new URL("./harness-incident.mjs", import.meta.url)
-  : new URL("./harness-incident.mjs", import.meta.url);
-
 const VERSION_URL = existsSync(new URL("./version.mjs", import.meta.url))
   ? new URL("./version.mjs", import.meta.url)
   : new URL("../harness/global/version.mjs", import.meta.url);
 
 const { acquireLock, HOME, readJsonSafe, writeAtomicJson, writeAtomicText } = await import(CORE_URL);
 const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
-const { listIncidents, machineHash, recordIncident, scanTextForPrivacyLeaks } = await import(INCIDENT_URL);
 
 const GLOBAL_RUNTIME_FILES = [
   "shell-parser.mjs",

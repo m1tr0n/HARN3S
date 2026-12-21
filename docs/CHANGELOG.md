@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Node 26.15 TLA sibling import fix (2026-12-21)
+### Fixed
+- Replaced dynamic top-level `await import(SYNC_URL)` in `scripts/adopt.mjs` with static `import { CLAUDE_AGENT_FILES, PROJECT_SCRIPTS, UNIVERSAL_SKILLS, addMissingProtected, resolveRepoDir } from "./harness-sync.mjs"`, and dynamic top-level `await import(INCIDENT_URL)` in `scripts/harness-sync.mjs` with static `import { listIncidents, machineHash, recordIncident, scanTextForPrivacyLeaks } from "./harness-incident.mjs"`, eliminating the Node 26.15.0 TDZ crash `ReferenceError: Cannot access 'CLAUDE_AGENT_FILES' before initialization` in `tests/audit-fixes.test.mjs` (`compat (26)`).
+
 ## [Unreleased] - harness optimizer round (2026-12-20)
 ### Security
 - `resolveWorkspaceRoot` (`.claude/hooks/agy-adapter.mjs`) and `findRepoRootUp` / `workspaceOf` (`harness/global/agy-global.mjs`) select the outermost harness root (falling back to outermost `.git`, excluding `/` and home unless start dir is home) so a planted nested `.git` or `docs/PROTECTED.txt` cannot swap the protected list.

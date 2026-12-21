@@ -13,18 +13,17 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, re
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { CLAUDE_AGENT_FILES, PROJECT_SCRIPTS, UNIVERSAL_SKILLS, addMissingProtected, resolveRepoDir } from "./harness-sync.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const SYNC_URL = new URL("./harness-sync.mjs", import.meta.url);
 const VERSION_URL = existsSync(new URL("./version.mjs", import.meta.url))
   ? new URL("./version.mjs", import.meta.url)
   : new URL("../harness/global/version.mjs", import.meta.url);
 const { HOME, writeAtomicText } = await import(CORE_URL);
 const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
-const { CLAUDE_AGENT_FILES = [], addMissingProtected = () => [], PROJECT_SCRIPTS, UNIVERSAL_SKILLS, resolveRepoDir } = await import(SYNC_URL);
 
 const defaultHarnessHome = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
 
