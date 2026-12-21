@@ -1,13 +1,14 @@
 # Session State
 
-Updated: 2026-12-20
+Updated: 2026-12-21
 
 ## ✅ Done
 - Audits 2026-12-03 and 2026-12-07, Opus 5.5 plan, second wave (step A), fallback write guard (step B), optimizer round 2026-12-11, Claude Code's user folder, sandbox path and agent-config work: history in CHANGELOG, decisions in DECISIONS.
 - A self-locked guard is a known limit (BACKLOG).
 - 2026-12-15 (DECISIONS "Close bash arithmetic injection…"): guard refuses dynamic bash arithmetic (`DYNAMIC_COMMAND`), control constructs, .NET dynamic code; after-docs runs only protected checkers and declared `tsx`.
 - 2026-12-18 (DECISIONS "Six-pillar harness hardening…", "Command guard reads code bash runs…"): PR #4 and PR #5 merged (`fd5322b`).
-- 2026-12-20 (DECISIONS "Harness optimizer round…", branch `crsi/optimizer-round-2026-12-20`): outer-root `resolveWorkspaceRoot`/`workspaceOf`, protected-only `isTrustedRepoScript` (+`verify`/`decisions-index`), JS false-positive fixes in `sandbox-run`, file-scoped `CONFIG_CHECK_DISABLED`, spec `failureExcerpt`, nested `jetski` transcript mining; SIM logged.
+- 2026-12-20 (DECISIONS "Harness optimizer round…"): PR #6 merged (`004c135`); six deterministic fixes + SIM logged.
+- 2026-12-21 (DECISIONS "Static ESM links for sibling TLA scripts…", branch `fix/node26-tla-adopt-sync`): static sibling imports in `adopt.mjs` and `harness-sync.mjs` fix Node 26.15 `compat (26)` TDZ crash.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
@@ -21,7 +22,7 @@ Updated: 2026-12-20
 - None.
 
 ## ❌ Problem
-- `compat (26)` red: Node 26.15 update, not PR #4 (BACKLOG).
+- No open critical finding.
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
