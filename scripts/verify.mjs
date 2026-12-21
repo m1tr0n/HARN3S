@@ -205,15 +205,22 @@ function spawnArgv(argv, root) {
   return file && /\.(?:cmd|bat)$/i.test(file) ? ["cmd.exe", "/d", "/c", ...argv] : argv;
 }
 
-/** The failing part of a check's output: `not ok` blocks of a TAP run, otherwise the last lines. */
+/** The failing part of a check's output: TAP `not ok` / spec `✖` blocks and error stacks, otherwise the last lines. */
 export function failureExcerpt(text, maxLines = 40) {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").trimEnd().split("\n");
   const clip = (l) => (l.length > 300 ? `${l.slice(0, 300)}…` : l);
-  const picked = [];
+  const keep = new Set();
+  const addRange = (start, end) => {
+    for (let j = Math.max(0, start); j < Math.min(lines.length, end); j++) keep.add(j);
+  };
   lines.forEach((l, i) => {
-    if (/^\s*not ok \d+/.test(l)) picked.push(...lines.slice(i, i + 12));
+    if (/^\s*not ok \d+/.test(l)) addRange(i, i + 12);
+    else if (/^\s*[✖✗×]\s+failing tests:/.test(l)) addRange(i, i + 16);
+    else if (/^\s*[✖✗×]\s+/.test(l)) addRange(i, i + 14);
+    else if (/^\s*(?:Syntax|Type|Reference|Range|Assertion|System)?Error(?:\s*\[[^\]]+\])?:/.test(l)) addRange(i - 1, i + 12);
   });
-  return (picked.length > 0 ? picked : lines.slice(-maxLines)).slice(0, maxLines).map(clip).join("\n");
+  const picked = keep.size > 0 ? [...keep].sort((a, b) => a - b).map((i) => lines[i]) : lines.slice(-maxLines);
+  return picked.slice(0, maxLines).map(clip).join("\n");
 }
 
 async function runCheck(root, check, timeoutMs) {

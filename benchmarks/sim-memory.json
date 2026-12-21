@@ -156,6 +156,42 @@
           }
         }
       ]
+    },
+    {
+      "id": "optimizer-round-2026-12-20",
+      "name": "optimizer-round-2026-12-20",
+      "transferScope": "universal",
+      "attempts": [
+        {
+          "round": 1,
+          "accepted": true,
+          "what": "Harden resolveWorkspaceRoot against planted .git, require protected-list membership for trusted repo scripts, fix JS false positives in sandbox secret scan, scope CONFIG_CHECK_DISABLED to file-naming DECISIONS, extract spec-reporter failures in verify.mjs, and mine jetski nested transcripts",
+          "files": [
+            ".claude/hooks/agy-adapter.mjs",
+            "harness/global/agy-global.mjs",
+            "harness/global/core.mjs",
+            "harness/global/shell-parser.mjs",
+            "scripts/sandbox-run.mjs",
+            "scripts/floor-guard.mjs",
+            "scripts/verify.mjs",
+            "scripts/harness-metrics.mjs"
+          ],
+          "predicted": [],
+          "fixed": [
+            "REDTEAM"
+          ],
+          "missed": [],
+          "regressed": [],
+          "interventionType": "HOT",
+          "reverted": false,
+          "provenance": {
+            "runner": "scripts/ab-benchmark.mjs",
+            "decision": "2026-12-20 — Harness optimizer round",
+            "policyModel": "antigravity-pro",
+            "recordedAt": "2026-12-20T15:31:58.385Z"
+          }
+        }
+      ]
     }
   ]
 }

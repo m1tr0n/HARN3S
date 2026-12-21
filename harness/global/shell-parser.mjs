@@ -381,7 +381,7 @@ export const TRUSTED_REPO_SCRIPTS = new Set([
   "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs",
   "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs",
   "harness/global/critic-gate.mjs", "scripts/bootstrap.mjs",
-  "scripts/harness-incident.mjs", "scripts/docs-index.ts", "scripts/setup-model-routing.mjs",
+  "scripts/harness-incident.mjs", "scripts/verify.mjs", "scripts/decisions-index.mjs",
   "scripts/rlm-slice.mjs",
   // scripts/adopt.mjs and scripts/harness-sync.mjs overwrite harness files: sandboxed for agents (audit F18).
 ]);

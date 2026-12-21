@@ -1269,29 +1269,28 @@ function escapeRegex(s) {
 }
 
 function detectSecretInText(text, isShell) {
+  const src = isShell ? text : text.replace(/(^|[ \t])\/\/[^\r\n]*/gm, "$1");
   const hitSecret = (s) => isSecretPath(s) || isSecretName(s);
-  for (const m of text.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,512})\1/g)) {
-    const inner = m[2].trim();
+  for (const m of src.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,512})\1/g)) {
+    const raw = !isShell && m[1] === "`" ? m[2].replace(/\$\{[A-Za-z_$][\w$.?]*\}/g, "_") : m[2];
+    const inner = raw.trim();
     if (!inner) continue;
     if (hitSecret(inner)) return inner;
     for (const tok of inner.split(/[\s"'`();<>|&=,]+/)) {
-      if (tok && hitSecret(tok)) return tok;
+      if (tok && !(!isShell && tok.startsWith("${") && !/[\\/]/.test(tok)) && hitSecret(tok)) return tok;
     }
   }
-  const unquoted = text.replace(/(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, " ");
+  const rawUnquoted = src.replace(/(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1/g, " ");
+  const unquoted = isShell ? rawUnquoted : rawUnquoted.replace(/(^|[\s(=,;!&|?:[{])(\/(?![/*])(?:\\.|\[(?:\\.|[^\]\r\n])*\]|[^/\\\r\n])+\/[dgimsuvy]*)/g, (all, pre, re) => (/[*?+^$\\[\]()]/.test(re) ? `${pre} ` : all));
   for (const m of unquoted.matchAll(/[^\s"'`();<>|&{}[\],]+(?:\/|\\)[^\s"'`();<>|&{}[\],]+/g)) {
-    if (hitSecret(m[0])) return m[0];
+    if (!(!isShell && /^\/.+\/[dgimsuvy]*$/.test(m[0]) && /[*?+^$\\[\]()]/.test(m[0])) && hitSecret(m[0])) return m[0];
   }
   const envOrKeyRe = /(?:^|[\s(<,=;|&\[])(\.env(?:\.[A-Za-z0-9_.-]+)?|\.(?:npmrc|pypirc|netrc|git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc)|credentials\.json|service-account[^\s"'`();<>|&]*\.json|[^\s"'`();<>|&]+\.tfvars(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s)>.,;|&\]])/gi;
-  for (const m of unquoted.matchAll(envOrKeyRe)) {
-    if (hitSecret(m[1])) return m[1];
-  }
+  for (const m of unquoted.matchAll(envOrKeyRe)) if (hitSecret(m[1])) return m[1];
   const extRe = isShell
     ? /(?:^|[\s(<,=;|&])([^\s"'`();<>|&{}[\],]+\.(?:pem|p12|pfx|keystore|jks|key))(?=$|[\s)>.,;|&\]])/gi
     : /(?:^|[\s(<,=;|&])([^\s"'`();<>|&{}[\],]+\.(?:pem|p12|pfx|keystore|jks))(?=$|[\s)>.,;|&\]])/gi;
-  for (const m of unquoted.matchAll(extRe)) {
-    if (hitSecret(m[1])) return m[1];
-  }
+  for (const m of unquoted.matchAll(extRe)) if (hitSecret(m[1])) return m[1];
   return null;
 }
 

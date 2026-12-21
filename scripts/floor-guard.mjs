@@ -375,7 +375,7 @@ function stripTestLiteralsAndComments(line, ext) {
   return out;
 }
 
-function scanText(file, text, violations, { hasDecision = false } = {}) {
+function scanText(file, text, violations, opts = {}) {
   const norm = String(text ?? "").replace(/\r\n/g, "\n");
   const lines = norm.split("\n");
   const flaggedMap = new Map();
@@ -550,7 +550,8 @@ function scanText(file, text, violations, { hasDecision = false } = {}) {
     }
   }
 
-  if (isConfigOrLintFile(file) && !hasDecision) {
+  const configApproved = typeof opts.hasDecision === "boolean" ? opts.hasDecision : decisionApproves(opts.decisionText ?? "", file);
+  if (isConfigOrLintFile(file) && !configApproved) {
     const base = path.posix.basename(file).toLowerCase();
     const isTsConfig = base.startsWith("tsconfig");
     const hitRe = isTsConfig ? TSCONFIG_DISABLE_RE : LINT_DISABLE_RE;
@@ -559,7 +560,7 @@ function scanText(file, text, violations, { hasDecision = false } = {}) {
       violations.push({
         file,
         rule: "CONFIG_CHECK_DISABLED",
-        message: "Modified `tsconfig`/linter config to disable checks without a dated entry in `docs/DECISIONS.md`",
+        message: "Modified `tsconfig`/linter config to disable checks without a dated entry in `docs/DECISIONS.md` naming this file",
         snippet: hit[0].trim().replace(/\s+/g, " ").slice(0, 100),
       });
     }
@@ -591,33 +592,39 @@ export function scanUntrackedFiles(root = ROOT, options = {}) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Floor Guard failed closed: git ls-files failed (${msg})`);
   }
-  const hasDecision =
-    typeof options.hasDecision === "boolean" ? options.hasDecision : hasDatedDecisionInRepo(root, false);
+  const scanOpts = {
+    ...(typeof options.hasDecision === "boolean" ? { hasDecision: options.hasDecision } : {}),
+    decisionText: typeof options.decisionText === "string" ? options.decisionText : decisionsDiffText(root, false),
+  };
   const violations = [];
   for (const rel of out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
     if (!isCheckedCodeFile(rel) && !isConfigOrLintFile(rel)) continue;
     const abs = path.join(root, rel);
     if (!existsSync(abs)) continue;
-    scanText(rel, readFileSync(abs, "utf8"), violations, { hasDecision });
+    scanText(rel, readFileSync(abs, "utf8"), violations, scanOpts);
   }
   return violations;
 }
 
 export function scanDiff(diffText, options = {}) {
   const violations = [];
-  const hasDecision =
-    typeof options.hasDecision === "boolean"
-      ? options.hasDecision
-      : options.root
-        ? hasDatedDecisionInRepo(options.root, Boolean(options.staged)) || diffTextHasDatedDecision(diffText)
-        : diffTextHasDatedDecision(diffText);
+  const decisionText =
+    typeof options.decisionText === "string"
+      ? options.decisionText
+      : [options.root ? decisionsDiffText(options.root, Boolean(options.staged)) : "", addedDecisionText(diffText)]
+          .filter(Boolean)
+          .join("\n");
+  const scanOpts = {
+    ...(typeof options.hasDecision === "boolean" ? { hasDecision: options.hasDecision } : {}),
+    decisionText,
+  };
 
   let currentFile = "";
   let hunkLines = [];
 
   const flushHunk = () => {
     if (hunkLines.length > 0 && (isCheckedCodeFile(currentFile) || isConfigOrLintFile(currentFile))) {
-      scanText(currentFile, hunkLines.join("\n"), violations, { hasDecision });
+      scanText(currentFile, hunkLines.join("\n"), violations, scanOpts);
     }
     hunkLines = [];
   };
@@ -968,11 +975,11 @@ export function scanBoyScoutHygiene(diffText, options = {}) {
 if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)) {
   try {
     const diff = getDiff();
-    const hasDecision = hasDatedDecisionInRepo(ROOT, stagedOnly);
+    const decisionText = decisionsDiffText(ROOT, stagedOnly);
     const violations = [
-      ...scanDiff(diff, { root: ROOT, staged: stagedOnly, hasDecision }),
-      ...scanTestErosion(diff, { decisionText: decisionsDiffText(ROOT, stagedOnly) }),
-      ...(stagedOnly ? [] : scanUntrackedFiles(ROOT, { hasDecision })),
+      ...scanDiff(diff, { root: ROOT, staged: stagedOnly, decisionText }),
+      ...scanTestErosion(diff, { decisionText }),
+      ...(stagedOnly ? [] : scanUntrackedFiles(ROOT, { decisionText })),
     ];
 
     if (violations.length > 0) {

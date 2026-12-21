@@ -9,6 +9,7 @@
 // and `isSecretName` secret file protection across all Antigravity file tools.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir, trackSessionAnomaly } from "../../harness/global/audit.mjs";
@@ -83,25 +84,35 @@ export function resolveWorkspaceRoot(payload, fallbackRoot = ROOT) {
     ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
   ].filter((v) => typeof v === "string" && v.trim());
 
+  const hasHarness = (dir) => existsSync(path.join(dir, ".agents", "hooks.json")) || existsSync(path.join(dir, "docs", "PROTECTED.txt"));
+  const homeDir = path.resolve(os.homedir());
   const findRepoUp = (startDir) => {
-    let cur = path.resolve(startDir);
+    const startResolved = path.resolve(startDir);
+    let cur = startResolved;
+    let outerHarness = null;
+    let outerGit = null;
     while (true) {
-      if (
-        existsSync(path.join(cur, ".agents", "hooks.json")) ||
-        existsSync(path.join(cur, "docs", "PROTECTED.txt")) ||
-        existsSync(path.join(cur, ".git"))
-      ) {
-        return cur;
-      }
       const parent = path.dirname(cur);
-      if (parent === cur) return null;
+      const isFsRoot = parent === cur;
+      const skipHome = cur === homeDir && startResolved !== homeDir;
+      if (!isFsRoot && !skipHome) {
+        if (hasHarness(cur)) outerHarness = cur;
+        else if (existsSync(path.join(cur, ".git"))) outerGit = cur;
+      }
+      if (isFsRoot) return outerHarness ?? outerGit;
       cur = parent;
     }
   };
 
+  const fallbackResolved = path.resolve(fallbackRoot);
+  const fallbackHasHarness = hasHarness(fallbackResolved);
   for (const raw of rawCandidates) {
     try {
       const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(fallbackRoot, raw);
+      if (fallbackHasHarness) {
+        const rel = path.relative(fallbackResolved, abs);
+        if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return fallbackResolved;
+      }
       const start = existsSync(abs) ? abs : path.dirname(abs);
       const found = findRepoUp(start);
       if (found) return found;

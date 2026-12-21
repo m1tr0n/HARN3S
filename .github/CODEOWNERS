@@ -61,3 +61,4 @@
 /.cursor/hooks.json @m1tr0n
 /.codex/hooks.json @m1tr0n
 /scripts/verify.mjs @m1tr0n
+/scripts/decisions-index.mjs @m1tr0n
