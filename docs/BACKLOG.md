@@ -61,7 +61,7 @@
 - [x] F08: audit branch fast-forwarded into `main` (2026-12-04, owner-approved).
 - [x] F13: the owner made the repository public (renamed to `m1tr0n/HARN3S`; the old URL redirects) and added the ruleset `main` on the default branch, 2026-12-04: no deletion, no force-push, `verify` on Ubuntu, macOS and Windows required, active, no bypass (read back through the API). A history scan before publication found only fake test keys; one early commit carries the owner's personal email.
 - [x] F04: macOS and Windows CI jobs block (2026-12-04, fix 13, after run 47296638640 passed on all three).
-- [ ] F12 follow-up: run the Cursor and Codex hooks once on live hosts and record the result.
+- [ ] F12 follow-up: run the Cursor hooks once on a live host and record the result. Codex is done (2026-12-22, live 0.179.0 and 0.128.0 against a local mock model, DECISIONS "Codex: read the patch from the field Codex sends…"); an interactive session and macOS are not checked.
 - [x] F26: document a reference egress allowlist for containers running untrusted models (fix 17, `docs/EGRESS.md`; the Compose/squid example is not run here — no Docker).
 - [x] F29: opt-in `HARNESS_STRICT_EXEC=1` sandboxes test runners, builds and installs (fix 14; probe 8/155 through, project `npm test` 39/39 in the sandbox).
 - [x] F29 follow-up: let strict-exec installs reach the package registry only (fix 18, `sandbox-run --net-registry`: Linux netns + bridge, macOS Seatbelt; verified here: unlisted host 403, registry 200, direct `EACCES`).

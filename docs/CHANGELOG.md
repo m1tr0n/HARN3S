@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - Codex on a live host (2026-12-22)
+### Fixed
+- `apply_patch` edits in Codex work: the adapter reads the patch from `tool_input.command`, the field Codex sends. Before, every edit was refused.
+- From Codex 0.145 on Linux and macOS a command that needs the OS sandbox runs in it, with the usual note, instead of being refused with a rerun recipe. Older versions run the original command whatever a hook returns, so they keep the refusal; the version is read from the session file.
+- The front matter of the `agentic-tdd` skill is valid YAML again; Codex 0.128 did not load the skill.
+### Security
+- The names in a Codex patch are resolved from the folder Codex resolves them from, not from the repository root, and header lines are read as Codex reads them.
+- A shell command that runs `apply_patch` passes only as `apply_patch <<'EOF'` … `EOF`, alone or after `cd dir &&`, and by the files it changes; every other form is refused with that form as the advice.
+
 ## [Unreleased] - two test files join `npm test` (2026-12-22)
 ### Fixed
 - `tests/optimizer-round-2026-12-20.test.mjs` and `tests/node26-tla-compat.test.mjs` were missing from the `test` script in `package.json`, so neither `npm run verify` nor CI ran them (8 tests).

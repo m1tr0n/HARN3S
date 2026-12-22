@@ -9,12 +9,13 @@ Updated: 2026-12-22
 - 2026-12-18 (DECISIONS "Six-pillar harness hardening…", "Command guard reads code bash runs…"): PR #4 and PR #5 merged (`fd5322b`).
 - 2026-12-20 (DECISIONS "Harness optimizer round…"): PR #6 merged (`004c135`); six deterministic fixes + SIM logged.
 - 2026-12-21 (DECISIONS "Static ESM links for sibling TLA scripts…", branch `fix/node26-tla-adopt-sync`): static sibling imports in `adopt.mjs` and `harness-sync.mjs` fix Node 26.15 `compat (26)` TDZ crash.
-- 2026-12-22 (branch `claude/festive-noether-btxujb`): the two test files missing from `npm test` are listed. The list is manual: add each new test file to it.
+- 2026-12-22 (branch `claude/festive-noether-btxujb`, PR #8): the two test files missing from `npm test` are listed. The list is manual: add each new test file to it.
+- 2026-12-22, owner's "Одобряю пункты 1-3", one commit and one DECISIONS entry per point. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
-- Owner steps: live check of Cursor/Codex hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
+- Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
 - Owner decisions: a plan for the self-lock limit; billed evals.
 - Done 2026-12-11/12 (owner's picks, CHANGELOG): auto memory off … rule check 23; test first; then (/goal) faster after-docs, `ASSERTION_WEAKENED`, three small fixes, F37 remainder (merge/rebase/cherry-pick left as gap `f37-commit-import`).
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
@@ -27,7 +28,7 @@ Updated: 2026-12-22
 
 ## Assumptions
 - Claude Code hook semantics taken from code.claude.com/docs/en/hooks (quoted in the report).
-- No Windows/macOS/Antigravity/Cursor/Codex/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified.
+- No Windows/macOS/Antigravity/Cursor/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified. Codex runs here from npm against a local mock model.
 
 ## 🚫 Dead ends (ruled out)
 - `Permission denied` in `/tmp`: the sandbox (`node -e`, scripts outside the repo). Split calls.

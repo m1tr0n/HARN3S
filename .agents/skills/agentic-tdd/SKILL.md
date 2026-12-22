@@ -1,6 +1,6 @@
 ---
 name: agentic-tdd
-description: Test-first loop for any change to code behaviour: a failing test, the least code that passes it, then Floor Guard and the rule checks.
+description: "Test-first loop for any change to code behaviour: a failing test, the least code that passes it, then Floor Guard and the rule checks."
 ---
 
 # Agentic TDD (Vertical Slice Protocol)
