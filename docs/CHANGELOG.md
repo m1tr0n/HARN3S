@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - two test files join `npm test` (2026-12-22)
+### Fixed
+- `tests/optimizer-round-2026-12-20.test.mjs` and `tests/node26-tla-compat.test.mjs` were missing from the `test` script in `package.json`, so neither `npm run verify` nor CI ran them (8 tests).
+
 ## [Unreleased] - Node 26.15 TLA sibling import fix (2026-12-21)
 ### Fixed
 - Replaced dynamic top-level `await import(SYNC_URL)` in `scripts/adopt.mjs` with static `import { CLAUDE_AGENT_FILES, PROJECT_SCRIPTS, UNIVERSAL_SKILLS, addMissingProtected, resolveRepoDir } from "./harness-sync.mjs"`, and dynamic top-level `await import(INCIDENT_URL)` in `scripts/harness-sync.mjs` with static `import { listIncidents, machineHash, recordIncident, scanTextForPrivacyLeaks } from "./harness-incident.mjs"`, eliminating the Node 26.15.0 TDZ crash `ReferenceError: Cannot access 'CLAUDE_AGENT_FILES' before initialization` in `tests/audit-fixes.test.mjs` (`compat (26)`).
