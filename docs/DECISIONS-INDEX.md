@@ -97,3 +97,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-22 — Codex: read the patch from the field Codex sends, and sandbox a command instead of refusing it · active · `.claude/hooks/agy-adapter.mjs`, `.claude/hooks/host-adapter.mjs`, `docs/DECISIONS.md`, `package.json`
 - 2026-12-22 — Command guard: read a command as the shell that runs it does · active · `.claude/hooks/guard-bash.mjs`, `docs/DECISIONS.md`, `harness/global/core.mjs`, `harness/global/shell-parser.mjs`
 - 2026-12-23 — Sandbox: files the command names, a /tmp and a loopback of its own, a time limit that is said · active · `docs/DECISIONS.md`, `scripts/sandbox-run.mjs`
+- 2026-12-23 — Command guard on Windows: an unquoted path with backslashes is judged as the path it means · active · `.claude/hooks/guard-bash.mjs`, `docs/DECISIONS.md`

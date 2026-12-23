@@ -462,6 +462,19 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
     // A comment for PowerShell, an open quote for bash.
     assert.equal(ruleOf(`echo $x.e#"\n${RESET}`), "COMMAND_TOO_COMPLEX");
   });
+
+  it("judges an unquoted path with backslashes on Windows as the path it means", () => {
+    const expected = {
+      PROTECTED_SHELL_MUTATION: ["echo x > docs\\PROTECTED.txt", "cp a.txt .\\docs\\Папка\\..\\PROTECTED.txt", "cmd /c del docs\\PROTECTED.txt", "powershell -Command Remove-Item docs\\PROTECTED.txt"],
+      SECRET_FILE_READ: ["cat src\\.env", "head -c 5 < src\\.env.local", "cat D:\\My\\ Files\\keys\\id_rsa", "bash -c 'cat src\\.env'"],
+      allow: ["ls C:\\Users", "cat src\\a.txt", "grep -rn '\\.env' src/a.txt", "sed -n 's/\\.git/x/p' a.txt", "printf 'a\\nb\\n'", `echo "\\"; ${RESET}; echo \\""`],
+    };
+    for (const [rule, commands] of Object.entries(expected)) for (const command of commands) assert.equal(answer(command, "Bash", {}, { platform: "win32" }), rule, command);
+    assert.equal(answer("cat src\\.env", "Bash", {}, { platform: "linux" }), "allow", "bash reads src.env");
+    // This reading only refuses: what runs is the command as written.
+    const { decision, wrappedCommand } = decideBash({ tool_name: "Bash", tool_input: { command: "node src\\a.mjs" }, cwd: ROOT }, ROOT, { platform: "win32" });
+    assert.deepEqual([decision, wrappedCommand.includes("node src\\a.mjs")], ["sandbox", true], wrappedCommand);
+  });
 });
 
 describe("The sandbox gives a command the files it names, a /tmp and a loopback of its own (2026-12-23)", async () => {

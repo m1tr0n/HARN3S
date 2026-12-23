@@ -22,6 +22,7 @@
 - The rules about Docker volumes and database resets see the values of variables too (`x=down; docker compose $x -v`).
 - The commands that `xargs`, `find -exec` and `-ok`, `env -S` and `bash -c` start are read with their words as they stand.
 - Options of git are read as git reads them, shortened long options and `--config-env` included. A git subcommand computed at run time is refused.
+- On Windows an unquoted path with backslashes (`echo x > docs\PROTECTED.txt`) is judged as the path it means as well as the one bash makes of it (2026-12-23).
 ### Changed
 - The tables and glob helpers that only `core.mjs` uses moved there from `shell-parser.mjs`, which is now as long as a file here may be. The unused export `writeRefusalFor` of `core.mjs` is gone.
 ### Tests

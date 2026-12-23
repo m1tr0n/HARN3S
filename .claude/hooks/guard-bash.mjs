@@ -140,9 +140,12 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   // The host's working directory decides where relative write targets and script paths resolve (audit F20).
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
   // Claude Code's Bash tool is a POSIX shell on every system; another host may hand the text to PowerShell on Windows.
-  const ps = isPowerShell ? "only" : shell !== "claude-code" && (_opts.platform ?? process.platform) === "win32";
+  const onWindows = (_opts.platform ?? process.platform) === "win32";
+  const ps = isPowerShell ? "only" : shell !== "claude-code" && onWindows;
+  // bash drops the backslashes of an unquoted `C:\x`; on Windows the path that was meant is judged too (DECISIONS 2026-12-23).
+  const meant = isPowerShell || !onWindows ? psPlain : command.replace(/\\(?=[\p{L}\p{N}_.])/gu, "/");
   const refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd, ps }) ||
-    (psPlain !== command ? classifyCommandRefusal(psPlain, { protectedPaths, root, cwd, ps }) : null);
+    (meant !== command ? classifyCommandRefusal(meant, { protectedPaths, root, cwd, ps }) : null);
   if (refusal) {
     return {
       decision: "deny",
