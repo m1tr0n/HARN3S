@@ -8,11 +8,13 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { handle as handleAgy } from "../.claude/hooks/agy-adapter.mjs";
-import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
+import * as guardBash from "../.claude/hooks/guard-bash.mjs";
+import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
 import { decideHost, render, toChecks } from "../.claude/hooks/host-adapter.mjs";
 import { classifyCommandRefusal, decisionCoversPath, isSecretPath, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
+import { visitCommand } from "../harness/global/shell-parser.mjs";
 
-const ROOT = process.cwd();
+const ROOT = process.cwd(), decideBash = guardBash.decide;
 // A protected root document that no pending DECISIONS entry names (see tests/audit-fixes.test.mjs).
 const UNAPPROVED_DOC = loadProtectedPaths(ROOT).find((p) => /^[^/]+\.md$/.test(p) && existsSync(path.join(ROOT, p)) && !decisionCoversPath(pendingDecisionText(ROOT), p));
 const NEEDS_SANDBOX = "node /tmp/untrusted-host.mjs";
@@ -38,6 +40,15 @@ const codexPatch = (body) => codexPayload("apply_patch", { command: body }, {
   tool_target_is_remote: false,
 });
 const codex = (payload) => decideHost("codex", "pre-tool", JSON.stringify(payload));
+
+/** What the command guard answers, as on Linux and as on Windows unless `options` say: the rule that refuses, or its decision. */
+const answer = (command, tool_name = "Bash", extra = {}, options = null) => {
+  const [linux, windows = linux] = (options ? [options] : [{ platform: "linux" }, { platform: "win32" }]).map((opts) => {
+    const d = decideBash({ tool_name, tool_input: { command }, cwd: ROOT, ...extra }, ROOT, opts);
+    return d.ruleId ?? d.decision;
+  });
+  return linux === windows ? linux : `${linux}, on Windows ${windows}`;
+};
 
 describe("Codex on its real payloads (2026-12-22)", () => {
   const add = (file) => `*** Begin Patch\n*** Add File: ${file}\n+hello\n*** End Patch`;
@@ -360,14 +371,6 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
     }
   });
 
-  /** What the command guard answers, as on Linux and as on Windows unless `options` say: the rule that refuses, or its decision. */
-  const answer = (command, tool_name = "Bash", extra = {}, options = null) => {
-    const [linux, windows = linux] = (options ? [options] : [{ platform: "linux" }, { platform: "win32" }]).map((opts) => {
-      const d = decideBash({ tool_name, tool_input: { command }, cwd: ROOT, ...extra }, ROOT, opts);
-      return d.ruleId ?? d.decision;
-    });
-    return linux === windows ? linux : `${linux}, on Windows ${windows}`;
-  };
   const { posix, powershell } = JSON.parse(readFileSync(new URL("./fixtures/shell-reading.json", import.meta.url), "utf8"));
 
   it("refuses or confines every example that some shell runs as a destructive git command", () => {
@@ -433,7 +436,7 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
       ],
       RECURSIVE_ROOT_DELETE: ["rm -rf \"${x-}/\"", "x=; rm -rf \"$x\"/*", "x=; rm -rf \"$x/\""],
       COMMAND_TOO_COMPLEX: [
-        "echo \\${a,b}", "echo \"${x:-'}'; ls '}\"",
+        "echo \"${x:-'}'; ls '}\"",
         // The last quote opens a string in dash, and bash is behind one there.
         "echo \"${x#*$'\\''}\" a",
         // A zero byte ends the string in bash and the whole word in zsh.
@@ -583,6 +586,232 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
   });
 });
 
+describe("Loops run in the sandbox, and harmless commands pass (2026-12-23)", () => {
+  // What each text runs was checked in bash 5.2, zsh 5.9 and dash with stub programs.
+  const RESET = "git reset --hard", CONFINED = "sandbox, on Windows COMMAND_TOO_COMPLEX";
+  const check = (expected, suffix = "") => {
+    const wrong = Object.entries(expected).flatMap(([rule, commands]) => commands.map((command) => [answer(command), rule + suffix, command])).filter(([got, wanted]) => got !== wanted);
+    assert.equal(wrong.map(([got, wanted, command]) => `${got}, not ${wanted}: ${command}`).join("\n"), "");
+  };
+
+  it("confines loops, conditions, blocks and brace lists where the kernel has a sandbox", () => {
+    check({
+      [CONFINED]: [
+        "for f in src/*.js; do node --check \"$f\"; done", "for i in 1 2 3; do echo $i; done", "for i in 1 2 3\ndo\n  echo $i # it's one\ndone", "for i in {1..30}; do for j in {1..30}; do echo $i-$j; done; done",
+        "for ((i=0;i<3;i++)); do echo $i; done", "for f; do echo \"$f\"; done", "for f in $(git diff --name-only | head -3); do wc -l \"$f\"; done", "for b in node npm; do $b --version; done",
+        "while read -r l; do echo \"$l\"; done < a.txt", "cat a.txt | while IFS= read -r l; do echo \"$l\"; done", "i=0; while [ $i -lt 3 ]; do i=$((i+1)); done; echo $i", "until [ -f src/a.txt ]; do sleep 1; done",
+        "while read a; do cat <<EOF\n$a, don't; ${RESET}\nEOF\ndone < a.txt", "while read a; do echo \"$a\"; done <<'EOF'\nit's; ${RESET}\nEOF",
+        "if [ -f package.json ]; then npm test; else echo none; fi", "if [[ $a == b ]] then ls; elif (true) then ls; fi", "if ! grep -q x a.txt; then echo none; fi", "! grep -q x a.txt && echo none",
+        "npm test || { echo failed; exit 1; }", "{ echo a; echo b; } > src/out.txt", "{\n  echo a\n}", "time (npm test)", "time { npm test; }", "time -p { npm test; }", "npm test 2>&1 | { head -3; cat >/dev/null; }",
+        "mkdir -p src/{a,b}/c", "echo {1..3} {a,b}{c,d}", "cp a.txt{,.bak}", "echo \\${a,b}", "a=({x,y} z); echo \"${a[@]}\"", "echo x{a", "echo {a, b}", "echo x@{u},y}", "find . -name '*.js' | xargs -I{} cp {} src/{a,b}",
+        "bash -c 'for i in 1 2; do echo $i; done'", "x=$(for i in 1 2; do echo $i; done); echo \"$x\"", "(for i in 1 2; do echo $i; done)", "eval 'if true; then ls; fi'", "echo \"$(if true; then ls; fi)\"",
+        // Naming a protected or a secret file is not touching it.
+        "for f in AGENTS.md CLAUDE.md; do head -3 $f; done", "for f in .env a.txt; do [ -f \"$f\" ] && echo \"$f\"; done", "for f in AGENTS.md; do cp \"$f\" src/; done",
+        // In the sandbox arithmetic with variables may run what a value holds.
+        "for i in 1 2; do echo $((i+1)) ${a[$i]} ${x:$i}; [[ $i -lt 2 ]] && ((n++)); let n+=1; done", "if true; then declare -i n; n=1; fi",
+      ],
+      // These stay unread everywhere.
+      COMMAND_TOO_COMPLEX: [
+        "f() { ls; }; f", "f () { ls; }; f", "function f { ls; }; f", "function f() { ls; }; f", "() { ls; }", "case $x in a) ls;; esac", "for x in a; do case $x in a) ls;; esac; done", "select x in a b; do ls; done",
+        "coproc ls", "coproc { ls; }", "for x in 1 2; ls $x", "for x (1 2) ls $x", "for x y in 1 2; do ls $x; done", "for 1 in ls; do $1 a; done", "foreach x (1 2); ls; end", "repeat 3 ls", "repeat 3 { ls; }",
+        "if (true) ls", "if [[ a == a ]] ls", "while (( 0 )) { ls }", "for ((i=0;i<1;i++)) ls", "{ ls } always { ls }", "{ ls }", "{ls;}", "{ls\nls}", "for i in {a..C}; do ls; done", "echo {1..b}", "echo {-..-}", "echo > {a,b}", "ls $x{a,b}",
+        // Not whole, or not in order.
+        "if true; then ls", "if true; ls; fi; fi", "for x in a; do ls", "{ ls", "ls; }", "fi", "done", "do ls; done", "(ls) if true; then ls; fi", "for x in a; do ls; done ls",
+        // The variables that decide what the shell runs or how it splits words.
+        "for IFS in a; do ls; done", "for PATH in a; do ls; done", "for LD_PRELOAD in a; do ls; done", "while read x; do ls; done < {a,b}", "for f in " + Array.from({ length: 200 }, (_, i) => `a${i}`).join(" ") + "; do ls $f; done",
+      ],
+    });
+    // Braces that are no list.
+    check({ allow: ["find . -name '*.js' -exec cp {} {}.bak \\;", "ls | xargs -I{} cp {} x/{}", "git diff HEAD@{1}..HEAD@{0}", "echo x{}..{}", "echo {},{}", "git log @{u}.."] });
+    // The PowerShell tool has no such loops, and the global guards do not read them.
+    assert.equal(answer("for ($i=0; $i -lt 3; $i++) { ls }", "PowerShell"), "COMMAND_TOO_COMPLEX");
+    assert.equal(classifyCommandRefusal("for f in a; do ls $f; done", { root: ROOT }).ruleId, "COMMAND_TOO_COMPLEX");
+  });
+
+  it("refuses inside a loop, condition, block or brace list what it refuses anywhere", () => {
+    check({
+      GIT_RESET_HARD: [
+        ...[
+          "for i in 1; do R; done", "for i in 1\ndo R\ndone", "for ((;;)) do R; done", "for x do R; done", "for x\nin a b\ndo R; done", "for x in a b; do ls; done; R", "while true; do R; break; done", "while R; do ls; done",
+          "until R; do sleep 1; done", "if true; then R; fi", "if R; then ls; fi", "if ls\nthen R\nfi", "if false; then ls; elif R; then ls; fi", "if false; then ls; else R; fi", "if (true) then R; fi", "if [[ a == a ]] then R; fi",
+          "{ R; }", "{ { R; }; }", "{(R)}", "! R", "! ! R", "! { R; }", "time { R; }", "time -p { R; }", "time time { R; }", "time ! { R; }", "ls || { echo a; R; }", "ls | while read x; do R; done", "while read x; do ls; done < <(R)",
+          "(if true; then R; fi)", "x=$(if true; then R; fi)", "echo \"$(if true; then R; fi)\"", "echo `if true; then R; fi`", "eval 'if true; then R; fi'", "bash -c 'if true; then R; fi'", "bash -c \"for i in 1; do R; done\"",
+          "cat <<EOF\n$(if true; then R; fi)\nEOF", "if true; then bash <<'EOF'\nR\nEOF\nfi", "while true; do bash; done <<EOF\nR\nEOF", "if true; then # it's a note\nR; fi", "if true; then echo \"don't\"; R; fi",
+          "{ cat <<EOF\ndon't\nEOF\nR; }", "i\\\nf true; then R; fi", "if true; then ls &\nR; fi", "if true; then >a.txt R; fi", "if true; then if true; then R; fi fi", "for f in a; do for g in b; do R; done; done",
+          "ls & if true; then R; fi", "while read x; do ls; done <<'EOF' ; R\nEOF\n",
+          // Behind `]]`, `)`, `}` and `for x` a reserved word needs no separator, in an inner construct either.
+          "set -- a; for x do if [[ a == a ]] then R; fi; done", "if { true; } then if (true) then R; fi; fi", "if { true; } then if ((1)) then R; fi; fi", "if [[ a == a ]] then if [[ a < b ]] then R; fi; fi",
+        ].map((text) => text.replace("R", RESET)),
+        "{git,reset,--hard}", "git reset --{hard,x}", "git {reset,--hard}", "git r{eset,x} --hard", "{,git} reset --hard", "git reset {--hard,}", "git reset {a,{--hard,b}}", "echo {a,b} && git reset --hard",
+        "a=({git,reset,--hard}); \"${a[@]}\"", "a=(git {reset,--hard}); \"${a[@]}\"", "set -- {git,reset,--hard}; \"$@\"", "git {'reset',\"--hard\"}", "git reset -{-hard,x}", "git reset --har{c..e}", "git reset --har{},d}",
+        "for x in --soft --hard; do git reset $x; done", "for x in {--soft,--hard}; do git reset $x; done", "for x in 'reset --hard'; do git $x; done", "for x in \"reset --hard $(true)\"; do git $x; done",
+        "for c in 'git reset --hard'; do eval \"$c\"; done", "for c in 'git reset --hard'; do bash -c \"$c\"; done", "for c in 'git reset --hard'; do $c; done", "for c in git; do $c reset --hard; done", "for a in 1; do set -- --hard; git reset $1; done",
+        // The second pass of a loop sees what the first one set, and what stands behind a condition both branches.
+        "while true; do git reset $x; x=--hard; done", "if true; then x=--hard; else x=--soft; fi; git reset $x", "if true; then trap 'git reset $x' EXIT; fi; x=--hard", "for i in 1 2; do git reset $y; x=--hard; y=$x; done",
+        "{ x=--hard; }; git reset $x", "if read x <<< --hard; then git reset $x; fi",
+      ],
+      SECRET_FILE_READ: [
+        "for f in .env; do cat $f; done", "for f in a .env*; do cat \"$f\"; done", "while read l; do echo $l; done < .env", "cat {.env,x}", "cat .{env,x}", "if cat .env; then ls; fi", "{ cat; } < .env", "if [ -f a ]; then ls; fi > .env",
+        // `{}` inside a word closes nothing: the list goes on to the next `}`.
+        "cat .en{},v}", "cat .en{}\" \",v}", "a=(.en{},v}); cat \"${a[@]}\"",
+      ],
+      PROTECTED_SHELL_MUTATION: [
+        "for f in AGENTS.md; do echo x > $f; done", "for f in AGENTS.md CLAUDE.md; do sed -i s/a/b/ \"$f\"; done", "{ echo x; } > AGENTS.md", "if true; then cp a AGENTS.md; fi", "cp a {b,AGENTS.md}", "rm AGENTS.{md,txt}", "for f in *; do rm -rf \"$f\"; done",
+        "for i in 1; do echo x; done >> AGENTS.md", "for d in docs; do echo x > $d/PROTECTED.txt; done", "if cd docs; then echo x > PROTECTED.txt; fi",
+      ],
+      FIND_BULK_DELETE: ["for d in a b; do find $d -delete; done"],
+      RECURSIVE_ROOT_DELETE: ["for d in /; do rm -rf $d; done", "rm -rf {/,a}", "if true; then rm -rf ~; fi"],
+      GIT_CLEAN_FORCE: ["for f in -fd; do git clean $f; done", "git clean -{f,d}"],
+      SECRET_ENV_READ: ["for i in 1; do printenv; done", "{ env; } > a.txt"],
+      DYNAMIC_COMMAND: ["while read c; do $c x; done < a.txt", "for x in $(cat a); do $x; done", "for i in 1; do $(cat a) x; done", "ls | while read f; do git $f; done", "for i in 1; do echo ${!x}; done", "for i in 1; do i='a[$(ls)]'; echo $((i)); done"],
+    }, ", on Windows COMMAND_TOO_COMPLEX");
+  });
+
+  it("forgets what a subshell or a skipped command may have set, once the variable is set again", () => {
+    check({
+      allow: ["b=node; bash -c 'echo hi'; $b --version", "(b=node); b=bun; $b --version", "true && b=node; b=bun; $b --version", "x=1; (x=a); x=echo; $x git reset --hard"],
+      DYNAMIC_COMMAND: ["(x=echo); $x git reset --hard", "true && x=echo; $x git reset --hard", "(x=a); true && x=echo; $x git reset --hard", "bash -c 'x=echo'; $x git reset --hard"],
+      GIT_RESET_HARD: ["x=echo; (x=); $x git reset --hard", "x=echo; true || x=; $x git reset --hard"],
+    });
+  });
+
+  it("tells arithmetic from a substitution that starts with a group", () => {
+    check({
+      allow: ["(( (1)+(2) ))", "(( (1 + 2) * (3 + 4) ))", "echo $(( (1)+(2) ))", "echo $(((1)+(2)))"],
+      [CONFINED]: ["while (( (i+1)*(j) < 5 )); do i=$((i+1)); done", "if (( (a)+(b) > 3 )); then ls; fi", "for ((i=(1+2); i<20; i++)); do echo $i; done", "for i in 1 2; do echo $(((i+1)*(i+2))); done"],
+      // bash and zsh run these commands: the first `)` ends a group, not the arithmetic.
+      COMMAND_TOO_COMPLEX: [
+        "for x in 1; do echo $((ls); git reset --hard; (ls)); done", "for x in $((())\ngit reset --hard;(()))\ndo ls\ndone", "node src/a.mjs; echo $((ls); git reset --hard; (ls))", "for x in 1; do ((ls); git reset --hard; (ls)); done",
+        // A file pattern in the place of a command may name code in zsh; only right behind a group no shell reads one.
+        "*(e:'ls':)", "(ls)\n*(e:'ls':)", "(ls) && *(e:'ls':)", "() *(e:'ls':)", "a=(1) *(e:'ls':)", "if (true) then *(e:'ls':); fi",
+      ],
+    });
+  });
+
+  it("reads brace lists as bash does", () => {
+    const wordsOf = (command) => {
+      let words = null;
+      visitCommand(command, { ps: false, onConstruct: guardBash.flattenControl, onPart: ({ tokens }) => { words ??= tokens.slice(1); } });
+      return words;
+    };
+    for (const [text, words] of Object.entries({
+      "{a,b}{1,2}": "a1 a2 b1 b2", "x{,y}z": "xz xyz", "{,x}": "x", "\"\"{,x}": " x", "{01..03}": "01 02 03", "{3..1}": "3 2 1", "{1..10..4}": "1 5 9", "{-1..1}": "-1 0 1", "{a..c}": "a b c", "{a..e..2}": "a c e",
+      "{a,{b,c}d}": "a bd cd", "{a}b,c}": "a}b c", "{a,b}}": "a} b}", "{{a,b}}": "{a} {b}", "{{a,b}": "{a {b", "a{b{c,d}": "a{bc a{bd", "{a{b,c}..d}": "ab..d ac..d", "{\"a,b\"..c}": "a,b..c",
+      "{a,b": "{a,b", "a{},b}": "a} ab", "{}{a,b}": "{}a {}b", "{a}": "{a}", "{}": "{}", "{},{}": "{},{}", "{a, b}": "{a, b}", "{a\\,b}": "{a,b}", "{a,b\\}": "{a,b}", "\\{a,b}": "{a,b}", "'{a,b}'": "{a,b}", "\"{a,b}\"": "{a,b}",
+      "p\"{q\"{r,s}": "p{qr p{qs", "{'x',\"y\"}": "x y", "a{1..1}b": "a1b", "k={c,d}": "k=c k=d", "@{u}": "@{u}", "x@{u},y}": "x@u} x@y", "~/{a,b}": "~/a ~/b",
+    })) assert.equal(wordsOf(`echo ${text}`).join(" "), words, text);
+    // Of a long row the first two and the last are enough: no rule tells its numbers apart.
+    assert.deepEqual(wordsOf("echo {1..1000}"), ["1", "2", "1000"]);
+    assert.equal(wordsOf("x={a,b} echo {a,b}").join(" "), "echo a b");
+  });
+
+  it("says what to do where the sandbox would hide what a loop looks at", () => {
+    const reasonOf = (command) => { const d = decideBash({ tool_name: "Bash", tool_input: { command }, cwd: ROOT }, ROOT, { platform: "linux" }); return d.decision === "deny" ? `${d.ruleId}: ${d.reason}` : d.decision; };
+    const expected = {
+      "needs the network": [
+        "until gh api x; do sleep 10; done", "while true; do curl -s https://example.com; sleep 5; done", "for i in 1 2 3; do git push && break; sleep 2; done", "for p in a b; do npm install $p; done", "if ssh h true; then ls; fi",
+        "until curl -s localhost:3000; do sleep 1; done", "for c in a b; do docker logs $c; done", "curl -O https://example.com/{a,b}", "bash -c 'until gh api x; do sleep 1; done'", "npm run dev & until curl -s https://example.com; do sleep 1; done",
+        "for h in a b; do rsync -a src/ $h:x; done", "until pg_isready; do sleep 1; done",
+      ],
+      "looks at other processes": ["while pgrep -f vite; do sleep 1; done", "for p in 1 2; do kill $p; done", "until ! ps -p 12; do sleep 1; done", "if lsof -i :3000; then ls; fi", "while [ -d /proc/12 ]; do sleep 1; done"],
+      "outside the project": ["until [ -f /tmp/x/done ]; do sleep 1; done", "until grep -q ok ~/a.log; do sleep 1; done", "until grep -q ok \"$TMPDIR/a.log\"; do sleep 1; done", "while sleep 5; do tail -1 /var/tmp/a.log; done"],
+      "writes to `.git`": [
+        "git add src/{a,b}.js", "for f in a b; do git add $f; done", "if ! git diff --quiet; then git commit -m x; fi", "{ git add a && git commit -m x; } 2>&1 | tail -3", "if git stash; then npm test; fi",
+        "cd src && for m in a b; do git -c user.name=x commit -m $m; done", `cd ${ROOT.replaceAll("\\", "/")} && for b in a b; do git checkout -b $b; done`,
+      ],
+    };
+    for (const [what, commands] of Object.entries(expected)) for (const command of commands) {
+      const reason = reasonOf(command);
+      assert.match(reason, /^COMMAND_TOO_COMPLEX: .*once per call/s, command);
+      assert.ok(reason.includes(what) && reason.length < 420, `${command}: ${reason}`);
+    }
+    for (const command of [
+      "npm run dev & until curl -s localhost:3000; do sleep 1; done; kill %1", "node src/a.js & p=$!; until curl -sf http://127.0.0.1:80/; do sleep 1; done; kill $p", "for h in a b; do rsync -a src/ $h/; done", "for f in gh curl; do echo $f; done",
+      "for f in a b; do git log -1 -- $f; done", "until [ -f src/a ]; do sleep 1; done", `until [ -f ${ROOT.replaceAll("\\", "/")}/src/a ]; do sleep 1; done`, "for i in 1 2; do sleep 1 > /dev/null; done", "for i in 1 2; do /usr/bin/env node -v; sleep 1; done",
+      "if [ -d /tmp/x ]; then ls /tmp/x; fi", "for p in a b; do npm run build -- $p; done",
+      // Another repository inside the project may be written to there, and reading needs no lock.
+      "for t in a b; do cd .scratch/$t && git init -q . && git add a; done", "for t in a; do git -C .scratch/$t add a; done", "for d in */; do (cd \"$d\" && git add a); done", "if git stash list | grep -q .; then git status; fi",
+    ]) assert.equal(reasonOf(command), "sandbox", command);
+    const ws = mkdtempSync(path.join(os.tmpdir(), "own-"));
+    try {
+      for (const dir of [".git", "sub", "inner/.git"]) mkdirSync(path.join(ws, dir), { recursive: true });
+      const inside = (dir, command) => decideBash({ tool_name: "Bash", tool_input: { command }, cwd: path.join(ws, dir) }, ws, { platform: "linux" }).decision;
+      assert.deepEqual([inside("sub", "git add {a,b}"), inside("inner", "git add {a,b}"), inside("", "cd inner && git add {a,b}"), inside("", "cd sub && git add {a,b}")], ["deny", "sandbox", "sandbox", "deny"]);
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+    // What stays refused is named, and the advice fits a session with a sandbox.
+    assert.match(reasonOf("f() { ls; }; f"), /functions, `case`.*\.scratch\//s);
+    assert.match(guardBash.sandboxNote(decideBash({ tool_name: "Bash", tool_input: { command: "for i in 1; do ls; done" }, cwd: ROOT }, ROOT, { platform: "linux" }).rawReason), /\(a loop, condition, block or brace list\)/);
+  });
+
+  it("lets PYTHONPATH name folders of the project, and NODE_OPTIONS set limits", () => {
+    const here = ROOT.replaceAll("\\", "/");
+    check({
+      allow: [
+        "PYTHONPATH=src pytest", "PYTHONPATH=src pytest -q tests/a.py", "PYTHONPATH=. python -m pytest -q", "PYTHONPATH=src:lib python3 -m unittest a.b", "PYTHONPATH=src:$PYTHONPATH pytest", "PYTHONPATH=\"$PYTHONPATH:src\" pytest",
+        `PYTHONPATH=${here}/src:$PYTHONPATH pytest`, "PYTHONPATH=$PWD:$PWD/tests pytest", "PYTHONPATH=\"$(pwd)/src\" pytest", "export PYTHONPATH=$PYTHONPATH:$(pwd)/src", "export PYTHONPATH=src && pytest", "PYTHONPATH= pytest", "PYTHONPATH=${PYTHONPATH:+$PYTHONPATH:}src pytest",
+        "cd src && PYTHONPATH=. pytest", "env PYTHONPATH=src pytest",
+        "NODE_OPTIONS=--max-old-space-size=4096 npm run build", "NODE_OPTIONS='--max_old_space_size=4096 --no-warnings' npm run build", "export NODE_OPTIONS=--openssl-legacy-provider", "NODE_OPTIONS=\"$NODE_OPTIONS --experimental-vm-modules\" npm test",
+      ],
+      // Python code that reads its modules from there runs in the sandbox.
+      sandbox: [
+        "PYTHONPATH=src python -m sphinx docs a", "PYTHONPATH=. python -c 'print(1)'", "PYTHONPATH=. python3 scripts/a.py", "export PYTHONPATH=src; python -m a", "export PYTHONPATH=src && cd src && python3 -c 'print(1)'", "PYTHONPATH=src bash -c 'python -m a'",
+      ],
+      DANGEROUS_ENV_VAR: [
+        "PYTHONPATH=/tmp/x pytest", "PYTHONPATH=/tmp/x:$PYTHONPATH pytest", "PYTHONPATH=.. pytest", "PYTHONPATH=src/../.. pytest", "PYTHONPATH=~/lib pytest", "PYTHONPATH=$HOME/lib pytest", "PYTHONPATH=$x pytest", "PYTHONPATH=$(mktemp -d) pytest",
+        "x=/tmp; PYTHONPATH=$x pytest", "export PYTHONPATH=/tmp/x", "cd /tmp && PYTHONPATH=. pytest", "cd \"$x\" && PYTHONPATH=src pytest", "PYTHONPATH+=:src pytest", "PYTHONPATH=src PYTHONPATH=/tmp/x pytest", "PYTHONPATH=src: cd /tmp && PYTHONPATH=src: pytest",
+        "NODE_OPTIONS='--require /tmp/x.js' node a.js", "NODE_OPTIONS=--require=./x.js npm test", "NODE_OPTIONS='--no-warnings -r ./x.js' npm test", "NODE_OPTIONS=--import=./x.mjs npm test", "NODE_OPTIONS=--inspect npm test", "NODE_OPTIONS=$x npm test",
+        "NODE_OPTIONS=\"--no-warnings $(cat a)\" npm test", "NODE_OPTIONS=--experimental-loader=./x.mjs npm test", "NODE_OPTIONS=--env-file=.a npm test", "NODE_OPTIONS+=--no-warnings npm test",
+        "LD_PRELOAD=src/a.so ls", "BASH_ENV=src/a ls", "LD_LIBRARY_PATH=src ls",
+      ],
+    });
+    check({ [CONFINED]: ["if true; then PYTHONPATH=src pytest; fi", "for t in a b; do PYTHONPATH=src pytest $t; done"] });
+  });
+
+  it("does not take a name that is left out or only tested for a read", () => {
+    check({
+      allow: [
+        "find . -maxdepth 2 -not -path '*/.*'", "find . ! -name '.env*' -name '*.js'", "find . -type f -not -name .env -not -path './node_modules/*'", "find . -path ./.env -prune -o -name '*.js' -print", "find . \\( -name node_modules -o -name dist \\) -prune -o -not -name .env -print",
+        "grep -rn --exclude=.env x src", "grep -rn --exclude '.env*' x src", "grep -rn --exclude-dir=.aws x src", "tar --exclude=.env -cf a.tar src", "tar -cf a.tar --exclude '*.pem' src", "rsync -a --exclude .env --exclude='*.key' src/ dst/",
+        "[ -f .env ] && echo yes", "test -e .env || echo none", "[[ -f .env ]] && echo yes", "[ ! -s .env.local ]", "[ .env -nt .env.example ] && echo newer",
+      ],
+      SECRET_FILE_READ: [
+        "find . -name .env", "find . -not -not -name .env", "find . ! -name a -name .env -exec cat {} \\;", "find . ! -name .env -o -exec cat {} \\;", "find . -path ./.env -prune -exec cat {} \\;", "find . -not \\( ! -name .env \\) -print", "find . -path ./.env -prune , -print", "find .env -not -name a",
+        "grep x --exclude-from=.env a", "grep --exclude=a x .env", "tar --exclude=a -cf a.tar .env", "rsync --exclude a .env dst/", "tar -X .env -cf a.tar src", "cat --exclude=.env", "cat --exclude .env",
+        "[ -f a ] > .env", "[ -f a ] < .env", "[ -f .env ] && cat .env", "[ -f \"$(cat .env)\" ]", "[[ $(<.env) == a ]]", "test -f a < .env",
+      ],
+    });
+  });
+
+  it("lets Write and Edit put a file into the scratchpad Claude Code made for the session", () => {
+    const base = mkdtempSync(path.join(os.tmpdir(), "harness-pad-")), before = process.env.TMPDIR, uid = process.getuid?.();
+    const folder = path.join(base, `claude-${uid ?? 0}`), pad = path.join(folder, "-home-me-p", "1a2b", "scratchpad");
+    const write = (file_path, input = { content: "a\n" }, tool_name = "Write") => decideDocs({ tool_name, tool_input: { file_path, ...input }, cwd: ROOT }, ROOT).ruleId ?? "allow";
+    try {
+      process.env.TMPDIR = base;
+      for (const dir of [pad, path.join(folder, "p", "scratchpad"), path.join(folder, "a", "b", "c", "scratchpad"), path.join(base, "claude-x", "p", "scratchpad"), path.join(base, "other"), path.join(pad, "sub")]) mkdirSync(dir, { recursive: true });
+      for (const file of [path.join(pad, "old.txt"), path.join(base, "other", "a.txt")]) writeFileSync(file, "a\n");
+      // Windows tells no owner of a folder, so nothing there is known to be the session's.
+      const allowed = uid === undefined ? "WRITE_OUTSIDE_WORKSPACE" : "allow";
+      for (const file of ["a.mjs", "old.txt", "sub/b.txt", "new/b.txt"]) assert.equal(write(path.join(pad, file)), allowed, file);
+      assert.equal(write(path.join(folder, "p", "scratchpad", "a.txt")), allowed);
+      assert.equal(write(path.join(pad, "old.txt"), { old_string: "a", new_string: "b" }, "Edit"), allowed);
+      const outside = [pad, `${pad}/../a.txt`, path.join(folder, "a.txt"), path.join(folder, "scratchpad", "a.txt"), path.join(folder, "none", "scratchpad", "a.txt"), path.join(folder, "a", "b", "c", "scratchpad", "a.txt"),
+        path.join(base, "claude-x", "p", "scratchpad", "a.txt"), path.join(base, "other", "a.txt"), path.join(pad, ".env"), path.join(pad, "id_rsa")];
+      if (uid !== undefined) {
+        symlinkSync(path.join(base, "other"), path.join(pad, "link"));
+        symlinkSync(path.join(base, "other", "a.txt"), path.join(pad, "link.txt"));
+        linkSync(path.join(base, "other", "a.txt"), path.join(pad, "hard.txt"));
+        symlinkSync(path.join(folder, "p"), path.join(folder, "q"));
+        outside.push(...["link/a.txt", "link.txt", "hard.txt"].map((file) => path.join(pad, file)), path.join(folder, "q", "scratchpad", "a.txt"));
+      }
+      for (const file of outside) assert.equal(write(file), "WRITE_OUTSIDE_WORKSPACE", file);
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("The sandbox gives a command the files it names, a /tmp and a loopback of its own (2026-12-23)", async () => {
   const { heredocFiles, namedPaths, parseCommandLine, runInSandbox, sandboxCapabilities, scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
   const caps = sandboxCapabilities();
@@ -722,6 +951,21 @@ describe("The sandbox gives a command the files it names, a /tmp and a loopback 
         run(ws, `echo x > ${dir}-new.pem`);
         assert.ok(!existsSync(`${dir}-new.pem`));
       } finally { for (const end of ["-new", "-new.pem"]) rmSync(dir + end, { recursive: true, force: true }); }
+    }));
+  });
+
+  it("runs the loops the command guard hands over, and holds the names they take from data", () => {
+    if (kernel) withTemp((dir) => withWorkspace("/var/tmp", ({ ws, text }) => {
+      writeFileSync(path.join(dir, "list.txt"), "a b\nc\n");
+      writeFileSync(path.join(ws, "src", "names.txt"), "AGENTS.md\nsrc/new.txt\n");
+      const command = `if [ -f ${dir}/list.txt ]; then while read -r n; do echo "got $n"; done < ${dir}/list.txt; fi\nwhile read -r f; do echo "$f" > "$f"; done < src/names.txt\nfor f in {a,b}{1,2}; do echo $f; done | head -3; { cat src/new.txt; ! false; } && echo end`;
+      const { decision, reason, wrappedCommand } = decideBash({ tool_name: "Bash", tool_input: { command }, cwd: ws }, ws);
+      assert.equal(decision, "sandbox", reason);
+      // The rewritten command names the harness of its project, which this workspace does not have.
+      const ran = spawnSync("bash", ["-c", wrappedCommand.replace("scripts/sandbox-run.mjs", `'${path.join(ROOT, "scripts", "sandbox-run.mjs")}'`)], { cwd: ws, encoding: "utf8" });
+      assert.equal(ran.stdout, "got a b\ngot c\na1\na2\nb1\nsrc/new.txt\nend\n", ran.stderr);
+      assert.match(ran.stderr, /AGENTS\.md: (?:Permission denied|Operation not permitted|Read-only file system)/);
+      assert.equal(text("AGENTS.md"), "original\n");
     }));
   });
 

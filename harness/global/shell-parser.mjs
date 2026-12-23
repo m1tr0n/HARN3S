@@ -23,18 +23,16 @@ export const WRAPPER_BOOL_FLAGS = flagSet({
 });
 
 // --- Reading a text the way its shell does (DECISIONS 2026-12-22) ---------------------------------------------
-// One pass finds where every quoted string, substitution, group, comment and heredoc ends; the functions below use
-// its result and do not follow quotes on their own. The rules are those of bash 5.2 (`parse.y`). Where bash, zsh
-// and dash end a construct in different places the reading is `unsure`, and a command for a POSIX shell is refused.
+// One pass finds where every quoted string, substitution, group, comment and heredoc ends; the functions below follow no quotes on their
+// own. The rules are those of bash 5.2 (`parse.y`). Where bash, zsh and dash disagree the reading is `unsure`, and the command is refused.
 
-// After these words the shell still expects a command or a reserved word: `[[` and `((` are syntax there.
-const COMMAND_FOLLOWS = setOf("if then else elif while until do for coproc { ! time");
+// After these words the shell still expects a command or a reserved word: `[[` and `((` are syntax there. Behind the end of a construct only the latter may follow.
+const COMMAND_FOLLOWS = setOf("if then else elif while until do for coproc { ! time"), CONSTRUCT_ENDS = setOf("fi done esac }");
 const ARRAY_BUILTINS = new Set([...ENV_DECL_BINS, "alias", "eval", "let"]);
 /** A word that sets a variable: `x=1`, `x+=1`, `a[0]=1`, `a=(…)`, and in zsh `1=x`. */
 export const ASSIGNMENT_RE = /^\w+(?:\[[\s\S]*\])?\+?=/;
 const SUBSTITUTIONS = new Set(["$(", "<(", ">(", "=("]), GROUPS = new Set(["(", "@("]);
-// zsh runs code named in the qualifiers of a file pattern (`*(e:'…':)`, `*(+name)`) and has comments inside one; `<1-9>` is
-// a file pattern there too, and bash starts a new word after `>&-`.
+// zsh runs code named in the qualifiers of a file pattern (`*(e:'…':)`, `*(+name)`), has comments inside one and reads `<1-9>` as one; bash starts a new word after `>&-`.
 const ZSH_QUALIFIER_RE = /[\s'"$`\\#;&<>]|e[^\w|*?.)-]|e.*\/|\+[A-Za-z_]/, ODD_REDIRECTION_RE = /<\d*-\d*>|[<>]&-[^\s;&|<>()]/y;
 // PowerShell also takes typographic quotes as quotes, and any quote of a family closes a string of that family.
 const PS_DQ = "\"“”„", PS_SQ = "'‘’‚‛", PS_BLANK_RE = /[\s\u0085]/, PS_DOUBLED_RE = /["“”„`](["“”„])/g;
@@ -47,12 +45,12 @@ const MAX_FRAMES = 100;
  *   with `sub`: inside another substitution, `inner`: inside another group, `dq`: in double quotes, `open`: never closed;
  * - `conds`: start index → end of each `[[ … ]]`; `open`: where the text of a construct that never closes begins, or -1;
  * - `cuts`: comments, heredocs and joined line ends that do not stand in a substitution; `comments`; `heredocs`;
- * - `unsure`: the shells disagree about this text; `glob`: zsh may read a file pattern in it as code; `deep`: MAX_FRAMES.
+ * - `unsure`: the shells disagree about this text; `glob`: zsh may read a file pattern in it as code; `deep`: MAX_FRAMES; `lists`: `a=( … )` holds a `{`.
  */
 function readShell(text, mode) {
   const n = text.length, body = mode === "body", dash = mode === "dash";
   const nodes = new Map(), conds = new Map(), cuts = [], comments = [], heredocs = [], stack = [];
-  let f = null, i = 0, open = -1, unsure = false, glob = false;
+  let f = null, i = 0, open = -1, unsure = false, glob = false, lists = false;
   // A backslash before a newline joins the lines, inside an operator as well.
   const skip = (j) => { while (text[j] === "\\" && text[j + 1] === "\n") j += 2; return j; };
   const inQuotes = () => Boolean(f.body || f.dq || f.close === '"');
@@ -117,19 +115,20 @@ function readShell(text, mode) {
     } else if (f.cond) {
       f.regex = word === "=~";
       f.pos = word === "!";
-      if (word === "]]" && f.condAt >= 0) { conds.set(f.condAt, i); f.cond = false; }
+      if (word === "]]" && f.condAt >= 0) { conds.set(f.condAt, i); f.cond = false; f.pos = f.first = !dash; }
     } else {
-      // After an assignment or a redirection `[[` is the name of a program.
-      const option = f.timed && (word === "-p" || word === "--");
+      // After an assignment or a redirection `[[` is the name of a program. `do` may follow the variable of a `for` loop at once.
+      const more = (f.timed && (word === "-p" || word === "--")) || f.loops || (f.first && CONSTRUCT_ENDS.has(word));
       f.cond = word === "[[" && f.first && (!dash || onlyAnds(text, at));
       if (f.cond) f.condAt = at;
       f.declares = ARRAY_BUILTINS.has(word);
-      f.timed = word === "time" || (option && word === "-p");
-      f.first = option || COMMAND_FOLLOWS.has(word);
+      f.timed = word === "time" || (f.timed && word === "-p");
+      f.loops = f.first && word === "for";
+      f.behind = !(f.first = more || COMMAND_FOLLOWS.has(word)) && f.behind;
       f.pos = f.cond || f.first || ASSIGNMENT_RE.test(word);
     }
   };
-  const nextCommand = () => { f.pos = f.first = true; f.declares = f.timed = false; };
+  const nextCommand = () => { f.pos = f.first = true; f.declares = f.timed = f.behind = false; };
   /** Reads the body of `hd` from `i` up to its end word, or to the end of the text. */
   const readBody = (hd) => {
     const start = i, lineRe = hd.quoted ? /[^\n]*/y : /(?:[^\\\n]+|\\[\s\S]?)*/y;
@@ -209,10 +208,10 @@ function readShell(text, mode) {
       if (!f.cond && !dash && text[k] === "(") return push("((", k + 1, { count: "(", depth: 2 });
       return push(f.cond ? "=~(" : "(", i + 1, { cmd: true, cond: f.cond, whole: true, group: true, pending: f.pending });
     }
-    // Anywhere else it is a pattern in `[[ … ]]`; in a command it is an error in bash and a file pattern in zsh.
+    // Anywhere else it is a pattern in `[[ … ]]`; in a command it is an error in bash and a file pattern in zsh, but not in a word behind a group.
     if (f.word < 0) f.word = i;
-    else if (f.pos && !f.cond && !f.redirect && !ASSIGNMENT_RE.test(wordSoFar())) glob = true;
-    return push(f.cond ? "=~(" : "@(", i + 1, { count: "(", group: true, pattern: true, glob: !f.cond });
+    else if (f.pos && !f.behind && !f.cond && !f.redirect && !ASSIGNMENT_RE.test(wordSoFar())) glob = true;
+    return push(f.cond ? "=~(" : "@(", i + 1, { count: "(", group: true, pattern: true, glob: !f.cond && !f.behind });
   };
   const closeParen = () => {
     endWord();
@@ -221,7 +220,7 @@ function readShell(text, mode) {
     const g = pop(i);
     // A heredoc still without a body, or a character right after an array: bash goes on in another place than zsh.
     if (g.array ? /[^\s;&|<>)]/.test(text[skip(i)] ?? " ") : SUBSTITUTIONS.has(g.kind) && g.pending.length > 0) unsure = true;
-    if (g.whole) { f.word = -1; f.pos = !f.cond; }
+    if (g.whole) Object.assign(f, { word: -1, pos: !f.cond, behind: /\S/.test(text.slice(g.from, i - 1)) });
     return true;
   };
   /** Quotes and `$` constructs, which read alike in a command, in arithmetic and in a pattern. */
@@ -266,6 +265,7 @@ function readShell(text, mode) {
       if (f.word < 0) f.word = i;
       return push("[", i + 1, { count: "[", close: "]" });
     }
+    lists ||= c === "{" && f.array && !f.sub && (f.word >= 0 || text[i + 1] !== "}");
     if (f.word < 0) f.word = i;
     // zsh loses a `}` that ends a word in front of a joined line; the `}` of a brace list stays.
     else if (c === "}" && text.startsWith("\\\n", i + 1) && !/^[^{}'"\\$`]*\{[^{}'"\\$`]*$/.test(wordSoFar())) unsure = true;
@@ -283,7 +283,7 @@ function readShell(text, mode) {
       if (g.glob && ZSH_QUALIFIER_RE.test(text.slice(g.from, i - 1))) glob = true;
       return true;
     }
-    if (c === f.count) { f.depth++; return false; }
+    if (c === f.count) { if (f.depth++ === 1 && f.kind.endsWith("((")) unsure = true; return false; } // `$((a); (b))` starts with a group as well
     if (f.body || f.close === '"') return c === "$" || c === "`" ? construct(c) : false;
     // zsh counts the braces in `${ … }` and runs `=( … )` there; the shells end an odd subscript, and a pattern with ` #` in it, in different places.
     if (f.kind === "${" ? c === "{" || (c === "=" && !f.dq && text[skip(i + 1)] === "(") : f.kind === "[" ? /[\s;&|<>()#]/.test(c) : f.pattern && !f.glob && c === "#" && /\s/.test(text[i - 1])) unsure = true;
@@ -315,7 +315,7 @@ function readShell(text, mode) {
   unsure ||= stack.some((g) => g.heredoc || g.ends > 0);
   glob ||= stack.some((g) => g.glob);
   for (let k = 1; k < stack.length; k++) note(stack[k], n, n, stack[k - 1], true);
-  return { nodes, conds, cuts, comments, heredocs, open, unsure, glob: glob && !dash, deep: stack.length > MAX_FRAMES };
+  return { nodes, conds, cuts, comments, heredocs, open, unsure, lists, glob: glob && !dash, deep: stack.length > MAX_FRAMES };
 }
 
 const PS_KEYWORD_RE = /(?:return|throw|exit)(?=[\s\u0085&(),;{|}]|$)/iy, PS_HERE_RE = /^@["“”„'‘’‚‛][^\S\r\n]*(?:\r\n?|\n)/, PS_REDIRECTION_RE = /[1-6*]>&[12]|[1-6*]?>>?/y;
@@ -326,9 +326,8 @@ const PS_EXPRESSION_RE = late(String.raw`[@([,${PS_DQ}${PS_SQ}]|\$[\p{L}\p{Nd}_?
 const PS_MEMBER_RE = /\??[.[]|::/y, PS_CALLED_RE = new RegExp(`[\\s$({${PS_DQ}${PS_SQ}]`), PS_NAME_RE = late(String.raw`[\p{L}\p{Nd}_?:]`, "u"), PS_AT_RE = late(String.raw`[({$^\p{L}\p{Nd}_?:]`, "u");
 const PS_PARAMETER_RE = late(String.raw`[-\u2013-\u2015][\p{L}_?]`, "uy"), PS_LABEL_RE = late(String.raw`:[\p{L}_][\p{L}\p{Nd}_]*[^\s\u0085&(),;{|}]?`, "uy");
 
-// Reads `text` for PowerShell: its own quotes and escape character, block comments, here-strings, no heredocs. `invalid`:
-// PowerShell parses the whole text before it runs any of it, and does not accept `<` at the start of a word, an `@`
-// without a name, `|` or `&&` with nothing in front of it, or a string that never closes.
+// Reads `text` for PowerShell: its own quotes and escape character, block comments, here-strings, no heredocs. `invalid`: what it does not
+// accept, so that none of it runs: `<` at the start of a word, an `@` without a name, `|` or `&&` behind nothing, a string that never closes.
 function readPowerShell(text) {
   const n = text.length, nodes = new Map(), cuts = [], stack = [];
   let i = 0, word = -1, sub = 0, invalid = false, unsure = false;
@@ -511,8 +510,7 @@ export function cutText(text, cuts) {
   return out + text.slice(pos);
 }
 
-// Shell control constructs (DECISIONS 2026-12-14, option "б"): the guard does not read loops, conditionals,
-// functions or blocks, so a unit that holds one is refused instead of guessed at. Such logic goes in a script.
+// The walk reads no loops, conditions, functions, blocks or brace lists (DECISIONS 2026-12-14): `onConstruct` writes them otherwise, or they are refused.
 const CONTROL_WORDS = setOf("if then else elif fi for while until do done case esac select function coproc ! { }"), ZSH_CONTROL_WORDS = setOf("foreach repeat");
 const PS_WORD_BRACE_RE = /^\{[\w.+-]*\}/, WORD_BRACE_RE = /^\{[^\s,}]{0,200}[\s}]/;
 
@@ -520,7 +518,7 @@ const PS_WORD_BRACE_RE = /^\{[\w.+-]*\}/, WORD_BRACE_RE = /^\{[^\s,}]{0,200}[\s}
 const execAt = (re, text, i) => { re.lastIndex = i; return re.exec(text); };
 const REDIRECTION_RE = /(?:&>>?|>>?&?|<>)[|!]?|<<<|<<-?|<&?/y;
 /** The redirection operator at `i` of `text`, or "". dash has no `&>`; zsh adds `!` and `|` for "overwrite"; those of PowerShell are nodes. */
-function redirectionAt(text, i, mode) {
+export function redirectionAt(text, i, mode) {
   const c = text[i];
   return mode !== "ps" && (c === "<" || c === ">" || (c === "&" && text[i + 1] === ">" && mode !== "dash")) ? execAt(REDIRECTION_RE, text, i)[0] : "";
 }
@@ -528,12 +526,11 @@ function redirectionAt(text, i, mode) {
 /** bash 5.3 `${ cmd; }` and `${| cmd; }` run commands, even inside double quotes; a parameter name never starts so. */
 const hasBraceCommand = (text, mode) => [...read(text, mode).nodes.values()].some((g) => g.kind === "${" && !g.sub && /[\s|]/.test(text[g.from] ?? ""));
 
-// A shell control construct in `text` (its comments and heredocs already cut out), or null: a reserved word in command
-// position, a function, `time (`, or an unquoted `{` other than `${`, `{}` and `@{…}`. Substitutions and groups are
-// looked at when they are walked. `posix`: the text is surely not PowerShell, where `$x.Name()` and `(…).Name()` call a method.
+// A control construct in `text` (without its comments and heredocs), or null: a reserved word in command position, a function, `time (`, or an
+// unquoted `{` other than `${`, `{}` and `@{…}`. `posix`: surely no PowerShell, where `$x.Name()` and `(…).Name()` call a method.
 function controlConstruct(text, mode, posix) {
-  const { nodes, conds } = read(text, mode), ps = mode === "ps", escape = ps ? "`" : "\\", stop = ps ? /[\s;&|]/ : /[\s;&|<>]/;
-  if (!ps && hasBraceCommand(text, mode)) return "${ … }";
+  const { nodes, conds, lists } = read(text, mode), ps = mode === "ps", escape = ps ? "`" : "\\", stop = ps ? /[\s;&|]/ : /[\s;&|<>]/;
+  if (lists || (!ps && hasBraceCommand(text, mode))) return "{";
   let first = true, timed = false, target = false, last = null, named = false;
   for (let i = 0; i < text.length;) {
     const c = text[i], g = nodes.get(i);
@@ -550,13 +547,17 @@ function controlConstruct(text, mode, posix) {
     if (!g && /[\n\r;&|]/.test(c)) { first = true; timed = target = false; last = null; i++; continue; }
     if (!g && /\s/.test(c)) { i++; continue; }
     const start = i;
-    let plain = true;
+    let plain = true, level = -1, split = false;
     while (i < text.length && (nodes.has(i) || !stop.test(text[i]))) {
       const d = text[i], inner = nodes.get(i), end = inner?.end ?? conds.get(i) ?? 0;
       if (inner && ["(", "((", ">"].includes(inner.kind)) break;
       if (end > i || d === escape) { plain = false; i = end > i ? end : i + 2; continue; }
       // `${…}`, `\${x:-1}`, `{}` (find -exec) and git's `@{u}` / `stash@{0}` are words; any other `{` opens a block or a list of words.
       if (d === "{" && text[i + 1] !== "}" && !((ps ? /@/ : /[@$]/).test(text[i - 1] ?? "") && (ps ? PS_WORD_BRACE_RE : WORD_BRACE_RE).test(text.slice(i, i + 256)))) return "{";
+      // But `x{},y}` and `@{u},y}` are lists too: behind a comma or `..` the next `}` ends them.
+      if (!ps && d === "{" && i > start) level++;
+      else if (d === "}" && (level > 0 || split)) { if (level === 0) return "{"; level--; }
+      else if (level === 0) split ||= d === "," || (text.startsWith("..", i) && text[i + 2] !== "}");
       if (d === "$") plain = false;
       i++;
     }
@@ -617,47 +618,45 @@ const isSafeSubscript = (sub, allowWildcard) => PURE_INT_RE.test(sub ?? "") || (
 /** Whether `word` names an array element whose subscript bash evaluates. */
 const evaluatesSubscript = (word, allowWildcard = false) => { const m = /^[A-Za-z_]\w*\[([\s\S]+)\]$/.exec(word); return m !== null && !isSafeSubscript(m[1], allowWildcard); };
 
-function checkParamExpansionArith(body) {
+function checkParamExpansionArith(body, confined) {
   // Indirect expansion reads a name from a value, subscript included; only name lists and keys pass.
   if (body[0] === "!") return /^!(?:[A-Za-z_][A-Za-z0-9_]*(?:[*@]|\[[*@]\])|#)$/.test(body) ? null : "${!name}";
   // The flag `e` of zsh expands what the value holds, and `P` takes it for the name of a variable.
   if (/^\([^)]*[eP]/.test(body)) return "${(e)name}";
-  const m = /^#?(?:[A-Za-z_]\w*|\d+|[@*])(\[\s*(?:[@*]|[+-]?\d+)\s*\])?/.exec(body);
-  if (!m) return null;
-  const rest = body.slice(m[0].length);
-  if (rest[0] === "[") return "${var[…]}";
-  if (rest.startsWith("@P")) return "${var@P}";
-  return /^:[^=+?-]/.test(rest) && !isPureNumericArith(rest.slice(1)) ? "${var:offset}" : null;
+  const m = /^#?(?:[A-Za-z_]\w*|\d+|[@*])(\[\s*(?:[@*]|[+-]?\d+)\s*\])?/.exec(body), rest = m ? body.slice(m[0].length) : "";
+  if (/^(?:\[[\s\S]*\])?@P/.test(rest)) return "${var@P}";
+  if (confined || !rest) return null;
+  return rest[0] === "[" ? "${var[…]}" : /^:[^=+?-]/.test(rest) && !isPureNumericArith(rest.slice(1)) ? "${var:offset}" : null;
 }
 
 // The first arithmetic in `text` whose variables bash evaluates as code (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`,
 // `((…))`; DECISIONS 2026-12-15), or null. Numbers are harmless; what stands in a substitution is judged when that is walked.
-export function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false } = {}) {
+// `confined`: the command runs in the sandbox, so arithmetic may take values, but a name or a prompt string still may not.
+export function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false, confined = false } = {}) {
   const str = String(text ?? "");
   for (const g of read(str, heredocBody ? "body" : "sh").nodes.values()) {
     if (g.sub) continue;
-    const body = str.slice(g.from, g.to), dynamic = g.open || !isPureNumericArith(body);
+    const body = str.slice(g.from, g.to), dynamic = !confined && (g.open || !isPureNumericArith(body));
     if (g.kind === "$((" && dynamic) return "$(( … ))";
     if (g.kind === "$[" && dynamic) return "$[ … ]";
     if (g.kind === "((" && allowCmdArith && dynamic) return "(( … ))";
-    const hit = g.kind === "${" ? checkParamExpansionArith(body) : null;
+    const hit = g.kind === "${" ? checkParamExpansionArith(body, confined) : null;
     if (hit) return hit;
   }
   return null;
 }
 
 const CODE_VARS_RE = /^(?:PS[0-4]|PROMPT_COMMAND|IFS)$/, RUN_VALUE_RE = /`|\$[([]|[<>=]\(/;
-// A PowerShell statement that begins with a variable, and neither sets it nor calls a method, prints a value or is no
-// valid command at all: `$x foo` does not run what `$x` names.
+// A PowerShell statement that begins with a variable, and neither sets it nor calls a method, prints a value or is no command: `$x foo` does not run what `$x` names.
 const PS_VALUE_RE = /^\$\w+(?:\.\w+|\[-?\d+\])*(?![\w.:[])[^(){}=]*$/;
 /** Whether `part` is what dash makes of the end of `[[ … || … ]]`: surely written for bash, so it is confined, not refused. */
 export const endsTest = (part, mode) => mode === "dash" && part.endsWith("]]");
 
 // What makes a shell run a value as code in one command, or null: arithmetic in the text, `let`, `[[ … -eq … ]]`, `declare -i`,
 // computed subscripts, prompt strings, a command name in a variable. PowerShell (`mode` "ps") has only the last.
-export function findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList = null, mode = "sh" }) {
+export function findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList = null, mode = "sh", confined = false }) {
   const { bin, args, argOffset } = unwrapped, rawBin = String(unwrapped.rawBin ?? ""), ps = mode === "ps";
-  const textHit = ps ? null : findDynamicArithmeticInText(part, { allowCmdArith: true });
+  const textHit = ps ? null : findDynamicArithmeticInText(part, { allowCmdArith: true, confined });
   if (textHit) return textHit;
   // A command name still in a variable the command did not set runs whatever the value is; `$env:PATH` alone only prints it in PowerShell.
   const unknown = rawBin && [...(unresolvedList?.[argOffset - 1] ?? [])].some((name) => !SAFE_RUNTIME_VARS.has(name));
@@ -668,35 +667,34 @@ export function findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList 
   // The shell replaces a pattern in the command name with a file it finds; `[int]::…` and `(…)[0]` are PowerShell.
   const name = rawBin.replace(/^\[[\w.]+\]::|^\(.*|^\?$/s, ""), at = name.indexOf("[");
   if (/[*?]/.test(name) || (at >= 0 && name.indexOf("]", at + 2) > 0)) return "a file pattern as the command";
-  if (bin === "let" && args.some((a) => a !== "--" && !isPureNumericArith(a))) return "let";
+  if (!confined && bin === "let" && args.some((a) => a !== "--" && !isPureNumericArith(a))) return "let";
   if (bin === "enable" && args.some((a) => /^-[a-zA-Z]*f/.test(a))) return "enable -f";
   // With these options bash takes words such as `x=1` out of later commands, or puts words of earlier commands into them.
   const options = SHELL_BINS.has(bin) ? args.slice(0, operandAt(args)) : bin === "set" ? args : [];
   if (options.some((a, i) => /^-[a-zA-Z]*[kH]/.test(a) || (/^(?:keyword|history|histexpand)$/.test(a) && !/^\+\w*o$/.test(options[i - 1])))) return "set -k or -H";
   // With this option zsh runs the `$( )` in a text that is printed as a prompt; the names of options ignore `_` and case.
   if (args.some((a) => /^promptsubst$/i.test(a.replaceAll("_", ""))) && /^(?:setopt|set|emulate|zsh)$/.test(bin)) return "setopt promptsubst";
-  if (ENV_DECL_BINS.has(bin) && args.some((a) => /^-[a-zA-Z]*i/.test(a))) return `${bin} -i`;
+  if (!confined && ENV_DECL_BINS.has(bin) && args.some((a) => /^-[a-zA-Z]*i/.test(a))) return `${bin} -i`;
   if (ENV_DECL_BINS.has(bin) && bin !== "export" && args.some((a) => /^-[a-zA-Z]*n/.test(a))
     && args.some((a) => /^[A-Za-z_]\w*=(?![A-Za-z_]\w*(?:\[(?:[0-9]+|[@*])\])?$)/.test(a))) return `${bin} -n`;
-  for (const g of read(part).nodes.values()) {
-    if (g.kind === "[" && !g.sub && g.inner && /^\+?=/.test(part.slice(g.end, g.end + 2)) && !isSafeSubscript(part.slice(g.from, g.to), false)) return "array=([…]=…)";
-  }
+  for (const g of confined ? [] : read(part).nodes.values()) if (g.kind === "[" && !g.sub && g.inner
+    && /^\+?=/.test(part.slice(g.end, g.end + 2)) && !isSafeSubscript(part.slice(g.from, g.to), false)) return "array=([…]=…)";
   for (const [i, tok] of [...tokens.slice(0, argOffset), ...(ENV_DECL_BINS.has(bin) ? args : [])].entries()) {
     const am = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]\+?=/.exec(tok), pm = /^(PS[0-4]|PROMPT_COMMAND|IFS)\+?=([\s\S]*)$/.exec(tok);
-    if (am && (!isSafeSubscript(am[1], false) || /^(?:BASH_(?:ALIASES|CMDS)|[gs]?aliases)\[/.test(tok))) return "array[…]=";
+    if (am && ((!confined && !isSafeSubscript(am[1], false)) || /^(?:BASH_(?:ALIASES|CMDS)|[gs]?aliases)\[/.test(tok))) return "array[…]=";
     // Prompt strings run `$( )` when expanded (`set -x` expands PS4), in bash after it has read codes such as `\044`; IFS decides how values split.
     if (pm && (pm[1] === "PROMPT_COMMAND" ? pm[2] !== "" : pm[1] === "IFS" ? (unresolvedList?.[i]?.size ?? pm[2].includes("$")) || RUN_VALUE_RE.test(pm[2])
       : (mode === "dash" ? /`|\$[\w({@*#?!$-]/ : /[$`]|\\(?:[04]?44|[15]40)/).test(pm[2]))) return `${pm[1]}=…`;
   }
-  if (/^(?:\[\[?|test)$/.test(bin)) for (const [i, a] of args.entries()) {
+  if (!confined && /^(?:\[\[?|test)$/.test(bin)) for (const [i, a] of args.entries()) {
     if (bin === "[[" && ARITH_TEST_OPS.has(a) && !(PURE_INT_RE.test(args[i - 1] ?? "") && PURE_INT_RE.test(args[i + 1] ?? ""))) return `[[ … ${a} … ]]`;
     if (a === "-v" && evaluatesSubscript(args[i + 1], true)) return `${bin} -v array[…]`;
   }
-  if (bin === "unset" && args.some((a) => evaluatesSubscript(a, true))) return "unset array[…]";
+  if (!confined && bin === "unset" && args.some((a) => evaluatesSubscript(a, true))) return "unset array[…]";
   // `printf -v name` and `read name` may set a variable whose value is code, and evaluate the subscript of an element.
   const ends = args.includes("--") ? args.indexOf("--") : args.length, targets = bin === "read" ? args.filter((a, i) => i > ends || !a.startsWith("-"))
     : bin === "printf" ? args.slice(0, ends).map((a, i) => (args[i - 1] === "-v" ? a : /^-v(.+)$/s.exec(a)?.[1] ?? "")) : [];
-  const target = targets.find((t) => CODE_VARS_RE.test(t) || evaluatesSubscript(t));
+  const target = targets.find((t) => CODE_VARS_RE.test(t) || (!confined && evaluatesSubscript(t)));
   return target ? `${bin === "read" ? bin : "printf -v"} ${CODE_VARS_RE.test(target) ? target : "array[…]"}` : null;
 }
 
@@ -755,9 +753,9 @@ const ansiC = (raw) => raw.replace(ANSI_ESCAPE_RE, (_, braced, hex, short, long,
   return String.fromCodePoint(wide !== undefined ? Math.min(parseInt(wide, 16), 0x10ffff) : control !== undefined ? control.charCodeAt(0) & 31 : byte & 255);
 });
 
-// Collects the words of a command and, apart from them, its redirections; `names`: the variables in a word nobody can tell.
-// `prefix`: only assignments so far; `assigns`: the word at hand is one of them, `assigned` their number, `own` what they give;
-// `split`: zsh reads other words; `bare`: what may form a file pattern, which goes where no file fits. `~+` is `$PWD`.
+// Collects the words of a command and, apart from them, its redirections; `names`: the variables in a word nobody can tell; `prefix`: only assignments so far;
+// `assigns`: the word at hand is one of them, `assigned` their number, `own` what they give; `split`: zsh reads other words; `bare`: what may form a file pattern,
+// which goes where no file fits. `~+` is `$PWD`.
 class WordList {
   words = []; redirections = []; text = ""; bare = ""; names = new Set(); open = false; operator = ""; both = false; prefix = true; assigns = false; assigned = 0; own = new Map(); split = false;
   /** What an assignment sees: what those in front of it set, then `known`. The words behind them do not see that. */
@@ -812,16 +810,17 @@ const NAME_HEAD_RE = /\w+/y, ASSIGN_RE = /\+?=/y, NO_WORD_RE = /[\s<>&|;]|\d+[<>
 const SOLID = "\ufdd0", ELEMENT = "\ufdd1";
 /** Stands for one word that `xargs` or `find` puts into the command it starts. No typed command holds these characters (`classifyCommandRefusal`). */
 export const INPUT = "$(input\ufdd2)";
+/** The command that gives its first word, the variable of a `for` loop, each of the others as a value (`flattenControl` of guard-bash writes it). */
+export const EACH = "each\ufdd2";
 // What these give is known only when the command runs.
 const RUNTIME_VALUES = new Set(["`", "$(", "<(", ">(", "=(", "${", "$((", "$["]);
 // Among the unknown names of a value: its text does not show the unknown part, as in `x=${y:-a}`. A plain word is one word in every shell.
 const HIDDEN = "…", isPlainWord = (word) => /^[\w\s./:=@%+,-]*$/.test(word.replaceAll(INPUT, ""));
 
-// The words of a command, without quotes and with the values of variables, then its redirections (`redirectionsOf`).
-// A substitution stays in its word as written. `known(name)` gives `{ value, unknown }` of a variable or nothing; `names`
-// receives for each word the variables whose value nobody can tell. `empty`: read those and substitutions as empty, which
-// is what they often are. `whole`: as zsh does, which splits no value and counts the elements of an array from 1.
-// `elements`: the text of an array, where nothing is an assignment. No shell splits the value of an assignment.
+// The words of a command, without quotes and with the values of variables, then its redirections (`redirectionsOf`). A substitution stays in its
+// word as written. `known(name)` gives `{ value, unknown }` of a variable or nothing; `names` receives for each word the variables whose value nobody
+// can tell. `empty`: read those and substitutions as empty, which they often are. `whole`: as zsh does, which splits no value and counts the elements
+// of an array from 1. `elements`: the text of an array, where nothing is an assignment. No shell splits the value of an assignment.
 export function tokenizeShellArgs(segment, { known = null, names = null, mode = "sh", empty = false, whole = false, elements = false } = {}) {
   const str = String(segment ?? ""), { nodes, conds } = read(str, mode), list = Object.assign(new WordList(known), { prefix: !elements }), { lookup } = list;
   let condEnd = 0;
@@ -867,7 +866,7 @@ export function tokenizeShellArgs(segment, { known = null, names = null, mode = 
   /** Keeps a construct as it is written; its variables count as unresolved unless the command set them. */
   const keep = (i, g) => {
     if (empty && RUNTIME_VALUES.has(g.kind)) return;
-    list.add(list.assigns || elements ? str.slice(i, g.end).replace(/\s/g, SOLID) : str.slice(i, g.end));
+    list.add(list.assigns || elements || list.words[0]?.[0] === EACH ? str.slice(i, g.end).replace(/\s/g, SOLID) : str.slice(i, g.end));
     for (let j = i; j < g.end; j++) {
       const inner = nodes.get(j), name = str[j] === "$" ? execAt(NAME_RE, str, j)?.[1] : null;
       if (inner?.kind === "'" || inner?.kind === "$'") j = inner.end - 1;
@@ -1029,12 +1028,10 @@ function powerShellWords(part, unresolvedOut = null, empty = false, level = 0) {
 }
 
 /** The program a word names; zsh replaces `=git` with the path of `git`. */
-export const baseBin = (tok) =>
-  path.posix.basename(String(tok ?? "").replace(/^=(?=.)/, "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+export const baseBin = (tok) => path.posix.basename(String(tok ?? "").replace(/^=(?=.)/, "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
 
-// Skips assignments, `!` and wrapper programs (`sudo`, `env`, …) with their flags to find the program that runs.
-// A wrapper flag in neither WRAPPER_VALUE_FLAGS nor WRAPPER_BOOL_FLAGS may or may not take a value, so the result
-// then carries `alt`: the reading where the first such flag takes one (DECISIONS 2026-12-14, fail closed).
+// Skips assignments, `!` and wrapper programs (`sudo`, `env`, …) with their flags to find the program that runs. `alt`: the reading where the
+// first wrapper flag in neither WRAPPER_VALUE_FLAGS nor WRAPPER_BOOL_FLAGS takes a value (DECISIONS 2026-12-14, fail closed).
 export function unwrapCommandTokens(tokens, forceValueAt = -1) {
   const end = tokens.words ?? tokens.length;
   let idx = 0, envSplitCmd = null, ambiguousAt = -1, ambiguousCount = 0, assignment = ASSIGNMENT_RE;
@@ -1208,9 +1205,12 @@ class Variables {
     return same ?? entry;
   }
   set(name, entry) { this.last.set(name, this.add(name, entry)); if (entry.partial) this.forget(name); }
-  forget(name) { const mark = SAFE_RUNTIME_VARS.has(name) ? "unknown" : name; this.set(name, { value: `$${mark}`, unknown: new Set([mark]) }); }
+  hidden = (name, none) => { const mark = SAFE_RUNTIME_VARS.has(name) ? "unknown" : name; return { value: `$${mark}`, unknown: new Set([mark]), none }; };
+  /** Nobody can tell the value the variable got; `clear`: it may have none here, until it is set again. */
+  forget(name) { this.set(name, this.hidden(name, false)); }
+  clear(name) { this.last.set(name, this.hidden(name, true)); }
   /** What changed since `before` may not have; a variable that had no value then may have none. */
-  settle(before) { for (const [name, entry] of before ? this.last : []) if (before.get(name) !== entry) { this.loose.add(name); if (!before.has(name)) this.forget(name); } }
+  settle(before) { for (const [name, entry] of before ? this.last : []) if (before.get(name) !== entry) { this.loose.add(name); if (before.get(name)?.none ?? !before.has(name)) this.clear(name); } }
   /** Runs `fn`, whose changes may not last. */
   joined(fn) { const before = new Map(this.last); fn(); this.settle(before); }
   /** Reads one assignment word; returns the name it sets. */
@@ -1230,6 +1230,7 @@ class Variables {
     const sets = tokens.slice(tokens.assigned).map((word, i) => assignmentOf(word, names[tokens.assigned + i], (name) => chosen.get(name) ?? this.get(name)));
     // `x="$x y"` read with every value of x would double their number each time.
     for (const [name, entry] of [...tokens.own, ...sets.filter(Boolean)]) if (!chosen.has(name) || chosen.get(name) === this.get(name) || this.loose.has(name)) this.add(name, entry);
+    if (tokens[0] === EACH) for (const [i, word] of tokens.slice(2, tokens.words).entries()) this.assign(`${tokens[1]}=${word}`, names[i + 2]);
   }
   /** Follows what the command itself does to the variables of its shell. */
   record(tokens, reading, names) {
@@ -1272,28 +1273,27 @@ function differsInOldBash(text) {
 const PS_TARGET = String.raw`(?:\[[^\]]*\]\s*)*(?:\$\{[^}]*\}|\$|(?<=\])::)[^\s'"=(;|&,]*`;
 const PS_ASSIGN_RE = new RegExp(String.raw`^\s*${PS_TARGET}(?:\s*,\s*${PS_TARGET})*\s*(?:[-+*/%]|\?\?)?=(?!=)\s*`);
 
-// Inspection limits for `visitCommand`. When a limit would leave part of the command unread, `onLimit(kind)` decides the outcome:
-// a guard must refuse rather than allow on a partial read (audit F30: 200 × `true &&` hid any command; F31: deep `$( )` nesting
-// outran the hook timeout).
+// Inspection limits for `visitCommand`. Where one would leave part of the command unread, `onLimit(kind)` decides: a guard must refuse rather
+// than allow on a partial read (audit F30: 200 × `true &&` hid any command; F31: deep `$( )` nesting outran the hook timeout).
 export const PARSE_LIMITS = Object.freeze({ maxParts: 150, maxDepth: 32, maxChars: 65536, maxMs: 2000 });
 
-// Walks every command that `command` runs. `ps`: false for text a POSIX shell gets, "only" for PowerShell, true when
-// either may get it: then both readings count. A text that dash reads otherwise than bash is read both ways as well.
-// - `onPart({ part, tokens, unwrapped, unresolvedList, mode, emptied })`: a simple command; `emptied()` unwraps it with
-//   every unknown part read as empty. `{ result }` stops the walk, `{ stopSubtree }` skips the commands it starts;
+// Walks every command that `command` runs. `ps`: false for text a POSIX shell gets, "only" for PowerShell, true when either may get it: then both
+// readings count. A text that dash reads otherwise than bash is read both ways as well.
+// - `onPart({ part, tokens, unwrapped, unresolvedList, mode, emptied })`: a simple command; `emptied()` unwraps it with every unknown part read as
+//   empty. `{ result }` stops the walk, `{ stopSubtree }` skips the commands it starts;
 // - `onPipeline(stages, binsOf)`: a pipeline; `binsOf(k)` lists the programs of stage `k`;
-// - `onHeredoc(hd, { bins, walk })`: a heredoc, the programs that may read it, and `walk()` to read it as shell code.
-export function visitCommand(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, ps = true } = {}) {
+// - `onHeredoc(hd, { bins, walk })`: a heredoc, the programs that may read it, and `walk()` to read it as shell code;
+// - `onConstruct(text, mode)`: the text to walk in the place of one with loops, conditions, blocks or brace lists, or null for the limit "grammar".
+export function visitCommand(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, onConstruct = null, ps = true } = {}) {
   const visiting = new Set(), aliases = new Map(), expanding = new Set(), t0 = Date.now();
   let vars = variables, actions = null, count = 0, depth = 0, stopped = null, exhausted = null;
   const exhaust = (kind) => { if (exhausted === null) { exhausted = kind; stopped ??= onLimit?.(kind) ?? null; } return true; };
   const over = () => exhausted !== null || (count >= PARSE_LIMITS.maxParts && exhaust("parts")) || (Date.now() - t0 > PARSE_LIMITS.maxMs && exhaust("time"));
   if (String(command ?? "").length > PARSE_LIMITS.maxChars) { exhaust("length"); return stopped; }
   /** The programs `text` runs, those in its groups, substitutions and nested shells included. */
-  const programsIn = (text, as) => {
-    const bins = [];
-    visitCommand(text, { variables: vars.copy(), ps: as, onPart: ({ unwrapped }) => { bins.push(unwrapped.bin); } });
-    return bins.filter(Boolean);
+  const programsIn = (text, as, bins = []) => {
+    visitCommand(text, { variables: vars.copy(), ps: as, onConstruct, onPart: ({ unwrapped }) => { if (unwrapped.bin) bins.push(unwrapped.bin); } });
+    return bins;
   };
   /** Reads the text of one shell, and at its end the actions of its traps again, which run with the values the variables have then. */
   const walkShell = (text, as) => {
@@ -1334,13 +1334,17 @@ export function visitCommand(command, { variables = new Variables(), onPipeline 
     } finally { visiting.delete(key); depth--; }
   }
 
-  function walkText(text, mode, as, again) {
+  function walkText(text, mode, as, again, flat = false) {
     const { cuts, comments, heredocs, open, unsure, glob, deep } = read(text, mode), clean = cutText(text, cuts), ranges = [], waiting = new Set(heredocs);
     if (deep) { exhaust("depth"); return; }
     // The text is read once more without its cuts, which must not change what is unclear in it.
     if (unsure || (glob && as === false) || read(clean, mode).unsure) { exhaust("ambiguous"); return; }
-    // Fail closed (DECISIONS 2026-12-14): loops, conditionals, functions and blocks are not read, so refused.
-    if (controlConstruct(clean, mode, as === false)) { exhaust("grammar"); return; }
+    // Fail closed (DECISIONS 2026-12-14): loops, conditionals, functions and blocks are refused, but for those `onConstruct` writes without them.
+    if (controlConstruct(clean, mode, as === false)) {
+      const plain = flat || mode === "ps" ? null : onConstruct?.(text, mode);
+      if (typeof plain === "string") walkText(plain, mode, as, again, true); else exhaust("grammar");
+      return;
+    }
     let before = "", maybe = null, either = false;
     for (const [k, pipeline] of splitTopLevel(clean, "list", ranges, mode).entries()) {
       const [from, to, after] = ranges[k];
@@ -1455,7 +1459,7 @@ export function visitCommand(command, { variables = new Variables(), onPipeline 
       return;
     }
     // Another program sees only the variables that were exported to it, less behind `env -i`, and changes none here.
-    for (const name of [...vars.last.keys()]) if (tokens.assigned < argOffset - 1 || (!vars.exported.has(name) && !prefix.includes(name))) vars.forget(name);
+    for (const name of [...vars.last.keys()]) if (tokens.assigned < argOffset - 1 || (!vars.exported.has(name) && !prefix.includes(name))) vars.clear(name);
     for (const child of children) {
       // The word behind the code of a shell is `$0` there, then come `$1` and the others.
       const zero = SHELL_BINS.has(bin) ? args.indexOf(child) + 1 : 0;
@@ -1493,8 +1497,4 @@ export function visitCommand(command, { variables = new Variables(), onPipeline 
 }
 
 /** The text of every simple command that `command` runs, nested ones included. */
-export function segments(command) {
-  const result = [];
-  visitCommand(command, { onPart: ({ part }) => { result.push(part); } });
-  return result;
-}
+export const segments = (command) => { const parts = []; visitCommand(command, { onPart: ({ part }) => { parts.push(part); } }); return parts; };

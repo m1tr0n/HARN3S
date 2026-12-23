@@ -2,10 +2,14 @@
 // PreToolUse on Write|Edit. Blocks edits to paths listed in docs/PROTECTED.txt
 // unless a dated entry (`## YYYY-MM-DD — ...`) exists in docs/DECISIONS.md.
 // Exports `evaluate(payload, root)` for zero-spawn in-process execution.
+import { lstatSync, realpathSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, classifyWriteContent, classifyWriteRefusal, classifyWriteSyntax, pendingDecisionText } from "../../harness/global/core.mjs";
+import {
+  FAIL_CLOSED_REASON, REFUSAL_RULES, classifyWriteContent, classifyWriteRefusal, classifyWriteSyntax, isSecretPath, pendingDecisionText, realpathThroughAncestor,
+} from "../../harness/global/core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -34,6 +38,29 @@ export function decisionsEntryAdded(root = DEFAULT_ROOT) {
 const newTextsOf = (input) => [input?.content, input?.new_string, input?.CodeContent, input?.ReplacementContent,
   ...(Array.isArray(input?.edits) ? input.edits.map((e) => e?.new_string) : []),
   ...(Array.isArray(input?.ReplacementChunks) ? input.ReplacementChunks.map((e) => e?.ReplacementContent) : [])].filter((t) => typeof t === "string");
+
+/**
+ * Whether `target` lies in the scratchpad Claude Code made for a session (DECISIONS 2026-12-23): `<temp folder>/claude-<uid>/…/scratchpad/`,
+ * one or two folders in between, each of them a real folder of this user. The way there and to the file holds no link, and the name is no
+ * secret. Windows tells no owner of a folder, so none is known to be the session's.
+ */
+export function inSessionScratchpad(target) {
+  const uid = process.getuid?.(), abs = path.resolve(String(target ?? ""));
+  if (uid === undefined || !path.isAbsolute(String(target ?? "")) || isSecretPath(abs)) return false;
+  return [...new Set([os.tmpdir(), "/tmp", "/private/tmp"].map((dir) => path.resolve(dir)))].some((temp) => {
+    const names = path.relative(temp, abs).split(path.sep), pad = names.indexOf("scratchpad");
+    if (names[0] !== `claude-${uid}` || pad < 2 || pad > 3 || pad === names.length - 1) return false;
+    try {
+      for (let n = 1; n <= pad + 1; n++) {
+        const st = lstatSync(path.join(temp, ...names.slice(0, n)));
+        if (!st.isDirectory() || st.uid !== uid) return false;
+      }
+      if (realpathThroughAncestor(abs) !== path.join(realpathSync(temp), ...names)) return false;
+      const st = lstatSync(abs, { throwIfNoEntry: false });
+      return !st || (st.isFile() && st.nlink === 1);
+    } catch { return false; }
+  });
+}
 
 /**
  * Pure synchronous Query function (Command-Query Separation).
@@ -65,8 +92,9 @@ export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   try {
     const hasDecision = opts?.hasDecision !== undefined ? opts.hasDecision : () => decisionsEntryAdded(root);
     const planMode = payload?.permission_mode === "plan";
-    refusal = classifyWriteRefusal(target, root, { hasDecision, planMode }) || classifyWriteContent(target, root, newTextsOf(input)) ||
-      classifyWriteSyntax(target, root, input);
+    refusal = classifyWriteRefusal(target, root, { hasDecision, planMode });
+    if (refusal?.ruleId === REFUSAL_RULES.WRITE_OUTSIDE_WORKSPACE && inSessionScratchpad(target)) refusal = null;
+    refusal ||= classifyWriteContent(target, root, newTextsOf(input)) || classifyWriteSyntax(target, root, input);
   } catch {
     return {
       decision: "deny",

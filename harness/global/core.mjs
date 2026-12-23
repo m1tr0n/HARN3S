@@ -1,9 +1,6 @@
-// Unified Systems Core of the Universal OO-Harness.
-// Shared between the global layer (~/.agent-harness/) and project hooks (.claude/hooks/*.mjs):
-//   1. Atomic text/JSON persistence (temp-file + fsync + POSIX rename) & O_EXCL file locking.
-//   2. Secret-file & protected-document classification.
-//   3. Re-exports quote-aware recursive shell parser from `./shell-parser.mjs` (v4.3 ARCH-01).
-//   4. Command refusal engine, file-write perimeter guard, and selective OS-sandbox router.
+// Unified Systems Core of the Universal OO-Harness, shared between the global layer (~/.agent-harness/) and project hooks (.claude/hooks/*.mjs):
+// atomic text/JSON persistence (temp file, fsync, POSIX rename) and O_EXCL file locking; secret-file and protected-document classification; the
+// command refusal engine, file-write perimeter guard and selective OS-sandbox router on the shell parser of `./shell-parser.mjs` (v4.3 ARCH-01).
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
@@ -11,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
+  ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, EACH, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
   findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
   parsePowerShellCli, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
   visitCommand, withoutSingleQuoted,
@@ -65,9 +62,7 @@ export function writeAtomicText(filePath, text, mode = 0o600) {
 }
 
 /** Atomically writes JSON via a sibling temp file, fsync, and POSIX rename. */
-export function writeAtomicJson(filePath, data) {
-  writeAtomicText(filePath, JSON.stringify(data) + "\n", 0o600);
-}
+export const writeAtomicJson = (filePath, data) => { writeAtomicText(filePath, JSON.stringify(data) + "\n", 0o600); };
 
 export const readJsonSafe = (filePath, fallback = {}) => { try { return JSON.parse(readFileSync(filePath, "utf8")); } catch { return fallback; } };
 const WAIT_SAB = new Int32Array(new SharedArrayBuffer(4));
@@ -237,9 +232,7 @@ const globSource = (glob) => glob.replace(/\[([\s\S][^\]]*)\]|[*?.+^${}()|\\/[\]
 const globSegmentsToRegex = (segs) => segs.map((seg) => (seg === "**" ? ".*" : globSource(seg))).join("/");
 
 /** Case-insensitive RegExp for a whole shell glob; an invalid class such as `[z-a]` matches literally, as in the shell. */
-function globToRegExp(glob) {
-  try { return new RegExp(`^${globSource(glob)}$`, "i"); } catch { return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "i"); }
-}
+const globToRegExp = (glob) => { try { return new RegExp(`^${globSource(glob)}$`, "i"); } catch { return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "i"); } };
 
 /** True when a glob argument (`.en*`, `.e?v`, `*.pe?`, `.aws/cred*`) could expand to a secret file. */
 export function globMayMatchSecret(raw) {
@@ -1109,13 +1102,43 @@ function checkPsEncodedCommandRefusal(bin, args) {
   return null;
 }
 
-/** The names a command sets: those assigned in front of it and those given to `export`, `declare` and the like. */
-const assignedNames = (tokens, { bin, args, argOffset }) =>
-  [...tokens.slice(0, bin ? argOffset - 1 : argOffset), ...(ENV_DECL_BINS.has(bin) ? args : [])].filter((t) => /^\w[^=]*=/.test(t)).map((t) => /^\w+/.exec(t)[0]);
+// In `-e --exclude .env` the option is the value of another one: behind such a letter, or as a value of a bundle such as `tar cf`.
+const EXCLUDE_VALUE_LETTERS = { grep: "efmABCDd", egrep: "efmABCDd", fgrep: "efmABCDd", tar: "bCfFgHIKLNTVX", rsync: "efBTM" }, isNot = (a) => a === "-not" || a === "!", isOr = (a) => a === "-o" || a === "-or";
+/** Whether argument `i` names what the command leaves out, or what it only tests or keeps as a value, so that no file of this name is read. */
+function onlyNames(bin, args, i) {
+  const option = args[i - 1] ?? "", before = args[i - 2] ?? "", letters = EXCLUDE_VALUE_LETTERS[bin];
+  if (bin === EACH || /^(?:test|\[\[?)$/.test(bin)) return true;
+  if (letters) {
+    const bundled = bin === "tar" && !args[0].startsWith("-") ? [...args[0]].filter((c) => letters.includes(c)).length : 0;
+    return !args.slice(0, i).includes("--") && (/^--exclude(?:-dir)?=/.test(args[i]) || (/^--exclude(?:-dir)?$/.test(option) && i - 1 > bundled
+      && (!before.startsWith("-") || /^--(?:[\w-]+=|delete|archive$|verbose$|progress$|recursive$|create$)/.test(before) || (/^-\w+$/.test(before) && !letters.includes(before.at(-1))))));
+  }
+  if (bin !== "find" || !/^-i?(?:name|path|regex|wholename)$/.test(option)) return false;
+  let depth = 0;
+  const levels = args.map((a) => (depth += (a === "(") - (a === ")")));
+  if (levels[i] !== 0 || !isNot(before)) return levels[i] === 0 && args[i + 1] === "-prune" && isOr(args[i + 2]);
+  // In `-printf ! -name .env` the `!` is a value; behind an `-o` other files, those of this name too, get the next action.
+  return !/^(?:!|-(?!(?:o|or|a|and|print|print0|prune|mount|xdev|depth|empty)$))/.test(args[i - 3] ?? "") && !args.some((a, k) => k > i && levels[k] === 0 && (isOr(a) || a === ","));
+}
+
+/** The assignments of a command: those in front of it and those given to `export`, `declare` and the like. */
+const assignmentsOf = (tokens, { bin, args, argOffset }) => [...tokens.slice(0, bin ? argOffset - 1 : argOffset), ...(ENV_DECL_BINS.has(bin) ? args : [])].filter((t) => /^\w[^=]*=/.test(t));
+const NODE_LIMIT_RE = /^(?:--(?:max-old-space-size|max-semi-space-size|stack-trace-limit|dns-result-order|unhandled-rejections|max-http-header-size|disable-warning)=[\w.-]+|--(?:openssl-legacy-provider|enable-source-maps|no-warnings|no-deprecation|trace-warnings|trace-deprecation|experimental-vm-modules|experimental-strip-types)|\$(?:NODE-OPTIONS|\{NODE-OPTIONS\}))$/;
+/** Whether an assignment gives PYTHONPATH only folders of the project, seen from each of `cwds` (null: unknown), or NODE_OPTIONS only limits and switches that load nothing. */
+function isHarmlessSetting(text, root, cwds) {
+  const [, name, value] = /^(PYTHONPATH|NODE_OPTIONS)=([\s\S]*)$/.exec(text) ?? [];
+  if (name === "NODE_OPTIONS") return value.split(/\s+/).every((o) => !o || NODE_LIMIT_RE.test(o.replaceAll("_", "-")));
+  if (!name || !root) return false;
+  const inside = (dir) => { const rel = path.relative(realpathThroughAncestor(root), realpathThroughAncestor(dir)); return !rel.startsWith("..") && !path.isAbsolute(rel); };
+  // On Windows Git Bash takes `:` as well as `;`, but the one in `C:/x` ends no entry. An empty entry is the current folder.
+  const entries = value.split(process.platform === "win32" ? /;|(?<!(?:^|[;:])[A-Za-z]):|:(?![\\/])/ : /[:;]/);
+  return !value || entries.every((dir) => /^\$(?:PYTHONPATH|\{PYTHONPATH\})$/.test(dir)
+    || (!/[$`*?[~\ufdd0-\ufdd2]/.test(dir) && [...cwds].every((at) => (at || path.isAbsolute(dir)) && inside(path.resolve(at ?? root, dir)))));
+}
 
 const DANGEROUS_ENV_VARS = setOf("HARNESS_FORCE_USERSPACE_SANDBOX NODE_OPTIONS BASH_ENV ENV SHELLOPTS PYTHONPATH LD_PRELOAD LD_LIBRARY_PATH GIT_SSH_COMMAND GIT_ASKPASS");
-function checkDangerousEnv(tokens, unwrapped) {
-  const name = assignedNames(tokens, unwrapped).find((n) => DANGEROUS_ENV_VARS.has(n) || GIT_EXEC_ENV_RE.test(n));
+function checkDangerousEnv(tokens, unwrapped, root, cwds) {
+  const [name] = assignmentsOf(tokens, unwrapped).filter((t) => !isHarmlessSetting(t, root, cwds)).map((t) => /^\w+/.exec(t)[0]).filter((n) => DANGEROUS_ENV_VARS.has(n) || GIT_EXEC_ENV_RE.test(n));
   return name ? { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${name}\` bypasses sandbox, git hooks or preloads untrusted code` } : null;
 }
 // `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` inject any git config, including hooks and programs (audit F27); `BASH_FUNC_name%%` holds a function.
@@ -1273,13 +1296,11 @@ function checkInlineCodeRefusal(code, protectedList, root) {
   return null;
 }
 
-const tooComplexReason = (kind) => {
-  if (kind === "grammar") {
-    return "shell control constructs (if/for/while/until/case/select, functions, `!`, `{ … }` blocks, PowerShell script blocks such as `if (…) {…}`, `foreach`, `try`, `% {…}`) are not allowed in a one-line command, because the harness does not read them; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
-  }
-  if (kind === "ambiguous") {
-    return "shells read the quotes, brackets or heredocs of this command in different ways, so the harness cannot tell what runs; close every quote and heredoc in it, or put the logic in a script under .scratch/";
-  }
+/** `loops`: the guard that asks can read loops, conditions, blocks and brace lists. */
+const tooComplexReason = (kind, loops = false) => {
+  if (kind === "grammar" && loops) return "functions, `case`, `select`, `coproc`, short forms of zsh, and a loop, condition or brace list that is incomplete, very long or part of a redirection are not read in a one-line command; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
+  if (kind === "grammar") return "shell control constructs (if/for/while/until/case/select, functions, `!`, `{ … }` blocks, PowerShell script blocks such as `if (…) {…}`, `foreach`, `try`, `% {…}`) are not allowed in a one-line command, because the harness does not read them; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
+  if (kind === "ambiguous") return "shells read the quotes, brackets or heredocs of this command in different ways, so the harness cannot tell what runs; close every quote and heredoc in it, or put the logic in a script under .scratch/";
   const { maxParts, maxDepth, maxChars, maxMs } = PARSE_LIMITS;
   const what = {
     parts: `more than ${maxParts} commands`, depth: `nesting deeper than ${maxDepth} levels`, length: `more than ${maxChars} characters`, time: `analysis longer than ${maxMs} ms`,
@@ -1291,10 +1312,9 @@ const tooComplexReason = (kind) => {
 const PIPE_CODEC_BINS = setOf("base64 xxd openssl rev gzip"), NET_FETCH_BINS = setOf("curl wget");
 const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
 /**
- * Unified command security analyzer. Returns `{ ruleId, reason }` or null.
- * @param {string} command
- * @param {{ protectedPaths?: string[], root?: string | null, cwd?: string, ps?: boolean | "only" }} [options] `cwd`: the
- *   host's working directory; `ps`: whether PowerShell may get the command (true, the default), gets it ("only") or not (false)
+ * Unified command security analyzer. Returns `{ ruleId, reason }` or null. Options: `protectedPaths`; `root`; `cwd`: the host's working
+ * directory; `ps`: whether PowerShell may get the command (true, the default), gets it ("only") or not (false); `onConstruct` as in
+ * `visitCommand`; `confined`: all of the command runs in the OS sandbox, where arithmetic may take a value for code.
  */
 export function classifyCommandRefusal(command, options = {}) {
   // The parser marks values with these characters, which mean nothing in any text.
@@ -1318,7 +1338,8 @@ export function classifyCommandRefusal(command, options = {}) {
   };
   const direct = visitCommand(command, {
     ps: options.ps ?? true,
-    onLimit: (kind) => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason(kind) }),
+    onConstruct: options.onConstruct,
+    onLimit: (kind) => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason(kind, Boolean(options.onConstruct)) }),
     onPipeline: (stages, binsOf) => {
       let sawCodec = false;
       for (const k of stages.keys()) {
@@ -1332,7 +1353,7 @@ export function classifyCommandRefusal(command, options = {}) {
     },
     onPart: ({ part, tokens, unwrapped, unresolvedList, mode, emptied }) => {
       if (tokens.length === 0) return null;
-      const envRefusal = checkDangerousEnv(tokens, unwrapped);
+      const envRefusal = checkDangerousEnv(tokens, unwrapped, root, seenCwds);
       if (envRefusal) return { result: envRefusal };
       const { bin, args } = unwrapped;
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, unwrapped.argOffset, unresolvedList); seenCwds.add(cwd); }
@@ -1381,16 +1402,16 @@ export function classifyCommandRefusal(command, options = {}) {
       const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
       // The first operand of grep/sed/awk is a pattern or program, not a path (audit F07).
       const patIdx = patternOperandIndex(bin, args), prints = SECRET_PRINT_SAFE_BINS.has(bin);
-      const hasSecretArg = (!prints && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a))) ||
+      const hasSecretArg = (!prints && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a) && !onlyNames(bin, args, i))) ||
         redirectionsOf(tokens).some(({ op, target }) => !op.endsWith("<<<") && (!prints || op.includes("<")) && isSecretArg(target));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
-      noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList, mode }));
+      noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList, mode, confined: options.confined }));
       return null;
     },
     onHeredoc: (hd, { bins, walk }) => {
-      if (!hd.quoted) noteDynamicArith(findDynamicArithmeticInText(hd.body, { heredocBody: true }));
+      if (!hd.quoted) noteDynamicArith(findDynamicArithmeticInText(hd.body, { heredocBody: true, confined: options.confined }));
       if (bins.some((b) => SHELL_BINS.has(b) || b === "eval")) walk();
       return bins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) && !SHELL_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
     },
@@ -1455,14 +1476,8 @@ export function foreignCodeDestination(command, { root = null, cwd = null } = {}
   return found;
 }
 
-/**
- * Unified command security analyzer. Returns a refusal reason string or null.
- * @param {string} command
- * @param {{ protectedPaths?: string[], root?: string | null }} [options]
- */
-export function refusalFor(command, options = {}) {
-  return classifyCommandRefusal(command, options)?.reason ?? null;
-}
+/** The reason why `command` is refused, or null; `options` as for `classifyCommandRefusal`. */
+export const refusalFor = (command, options = {}) => classifyCommandRefusal(command, options)?.reason ?? null;
 
 /**
  * Whether `absTarget` is Claude Code's own plan file: `<name>.md` directly in `plans/` of the host
@@ -1733,9 +1748,7 @@ export function exportedNames(text) {
 }
 
 /** Text between `{` and `}` of an import or export list, without comments. */
-function stripBraceComments(s) {
-  return String(s).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
-}
+const stripBraceComments = (s) => String(s).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 
 /** Static named imports of relative modules: [{ spec, names }]. */
 export function namedImports(text) {
@@ -2007,9 +2020,7 @@ export function grepOverSecretTree(toolName, input = {}, root = process.cwd(), c
 }
 
 /** The refusal text for grepOverSecretTree's directory. */
-export function grepTreeReason(tree) {
-  return `matching lines from '${tree}', a tree that holds secret files — ${SECRET_READ} Add a \`glob\` or \`type\` filter, search a narrower path, or list file names only (output_mode files_with_matches).`;
-}
+export const grepTreeReason = (tree) => `matching lines from '${tree}', a tree that holds secret files — ${SECRET_READ} Add a \`glob\` or \`type\` filter, search a narrower path, or list file names only (output_mode files_with_matches).`;
 
 const isRecursiveGrep = (bin, args) =>
   (bin === "grep" || bin === "egrep" || bin === "fgrep") &&
@@ -2058,11 +2069,9 @@ export function projectCodeRunOf(bin, args = []) {
 }
 
 /**
- * Fix 19: why a PowerShell command runs something the checks cannot see, or null. Cmdlets such as
- * `Start-Process git -ArgumentList 'reset','--hard'`, `iex $s`, `Start-Job { … }` (and the `start` alias),
- * and the call operators `& $cmd` / `& (…)` / `. $script`. These stay refused for the PowerShell tool: the
- * sandbox keeps secrets and protected files, not the working tree, and their bash forms are refused
- * outright where the payload is visible.
+ * Fix 19: why a PowerShell command runs something the checks cannot see, or null. Cmdlets such as `Start-Process git -ArgumentList
+ * 'reset','--hard'`, `iex $s`, `Start-Job { … }` (and the `start` alias), and the call operators `& $cmd` / `& (…)` / `. $script`. These stay refused
+ * for the PowerShell tool: the sandbox keeps secrets and protected files, not the working tree, and their bash forms are refused where the payload is visible.
  */
 export function powerShellOpaqueExec(command) {
   const plain = deobfuscatePsToken(String(command ?? ""));
@@ -2132,12 +2141,12 @@ function sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct
   return `node ${q(fwd(script))} --root ${q(fwd(path.resolve(root)))} ${net} -- bash -c ${q(`cd ${q(fwd(startCwd))} && ${trimmed}`)}`;
 }
 
+const PY_TEST_RUN_RE = /^(?:-[bBdEiIOqsSuvx]+\0|-[WX]\0?[^\0]+\0)*-m\0(?:pytest|unittest)\0/;
 const READER_MUTATOR_BINS = setOf("cat head tail less more sed awk cut dd base64 xxd od strings curl wget gc get-content bat tac nl fold rev cp "
   + "mv rm unlink shred truncate install ln tee chmod chown touch mkdir rmdir remove-item ri del rd tar unzip zip");
 /**
- * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an
- * unverified external script file, sourcing/evaluating dynamic scripts, or passing an
- * unresolved runtime `$VAR` into a reader/mutator, or `null` for trusted workflows.
+ * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an unverified external script file, sourcing/evaluating
+ * dynamic scripts, or passing an unresolved runtime `$VAR` into a reader/mutator, or `null` for trusted workflows.
  */
 export function sandboxRequirementFor(command, options = {}) {
   const trimmed = String(command ?? "").trim();
@@ -2153,7 +2162,7 @@ export function sandboxRequirementFor(command, options = {}) {
     wrappedCommand: sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct: !hasShellOps && argOffset === 1 }),
   });
   const firstBadVar = (varSet) => [...(varSet ?? [])].find((v) => !SAFE_RUNTIME_VARS.has(v)) ?? null;
-  let cwd = startCwd;
+  let cwd = startCwd, modules = false;
   // A tracked `cd` may never run (DECISIONS 2026-12-14): a script is trusted only if trusted from every directory passed.
   const seenCwds = new Set([cwd]);
   const trustedScript = (p) => [...seenCwds].every((at) => isTrustedRepoScript(p, root, at));
@@ -2167,7 +2176,7 @@ export function sandboxRequirementFor(command, options = {}) {
 
   return visitCommand(trimmed, {
     ps: options.ps ?? true,
-    onLimit: (kind) => wrap(`a command the harness cannot inspect completely (${kind} limit) requires OS sandbox confinement`, 0),
+    onLimit: (kind) => wrap(`${kind === "grammar" ? "a loop, condition, block or brace list" : `a command the harness cannot inspect completely (${kind} limit)`} requires OS sandbox confinement`, 0),
     onPipeline: (stages, binsOf) => {
       let sawNet = false;
       for (const k of stages.keys()) {
@@ -2179,7 +2188,9 @@ export function sandboxRequirementFor(command, options = {}) {
     },
     onPart: ({ part, tokens, unwrapped, unresolvedList, mode }) => {
       const { bin, rawBin, args, argOffset } = unwrapped;
-      if (assignedNames(tokens, unwrapped).includes("PATH")) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
+      const sets = assignmentsOf(tokens, unwrapped);
+      modules ||= sets.some((t) => /^PYTHONPATH\+?=./s.test(t));
+      if (sets.some((t) => /^PATH\b/.test(t))) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
       // `> "$x"` and `< <(…)` need no program.
       if (!bin) return hasProcessSubstitution(part) ? substituted(0) : unknownFile(tokens, unresolvedList, 0);
       if (endsTest(part, mode) && /[$`]/.test(rawBin)) return { result: wrap("a value behind `||` in `[[ … ]]`, which dash runs as a command, requires OS sandbox confinement", 0) };
@@ -2212,6 +2223,8 @@ export function sandboxRequirementFor(command, options = {}) {
       const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
       if (scriptArg && !trustedScript(scriptArg)) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
+      // A folder of PYTHONPATH may stand in for any module a Python program loads; pytest and unittest run the project's code bare already.
+      if (modules && (scriptArg || (/^(?:python|pypy)[\d.]*$/.test(bin) && !PY_TEST_RUN_RE.test(`${args.join("\0")}\0`)))) return { result: wrap(`'${bin}' with PYTHONPATH requires OS sandbox confinement`, argOffset) };
       const written = unknownFile(tokens, unresolvedList, argOffset);
       if (written) return written;
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }

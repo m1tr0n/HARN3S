@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased] - loops run in the sandbox, harmless commands pass (2026-12-23)
+### Fixed
+- Linux and macOS: a one-line loop, condition, block or brace list (`for f in src/*.js; do …; done`, `if [ -f x ]; then …; fi`, `mkdir -p src/{a,b}`) runs in the OS sandbox instead of being refused. One that calls the network, writes to the project's `.git`, looks at other processes or waits for a file outside the project is refused with advice, because it cannot work there. Functions and `case` stay refused, and so does all of it on Windows and in the PowerShell tool.
+- `PYTHONPATH` may name folders of the project, and `NODE_OPTIONS` may hold limits and compatibility flags such as `--max-old-space-size=4096`. Python and scripts started with such a `PYTHONPATH` run in the sandbox; `python -m pytest`, `pytest` and `python -m unittest` run as before.
+- `find . -not -path '*/.*'`, `grep --exclude=.env` and `[ -f .env ]` no longer count as reading a secret file.
+- Write and Edit may put a file into the scratchpad folder Claude Code makes for the session.
+- Arithmetic with variables (`$((i+1))`) is not refused in a command that runs in the sandbox.
+- A variable that a subshell or a skipped command may have set is known again once it is set again: `(b=node); b=bun; $b --version`.
+### Security
+- Brace lists are read as bash reads them, in arrays and behind a `{}` inside a word too, and every word of a loop is judged like the same command written out.
+
 ## [Unreleased] - the sandbox gives a command the files it names (2026-12-23)
 ### Fixed
 - A sandboxed command can write a new file it names (`>`, `tee`, `touch`, `cp`, `mkdir -p`) in the repository root and in other folders that hold protected or secret files: `cat > repro.py <<'EOF' … && python3 repro.py` works.
