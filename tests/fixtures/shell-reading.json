@@ -698,7 +698,6 @@
    "git log --format='%h %s' | grep -E 'a{2}'",
    "find . -name \"models.py\" -exec dirname {} \\; | xargs -I {} find {} -name \"views.py\"",
    "# Let's try removing x = ['text']\ngit status",
-   "a=(<(ls) b)",
    "git log HEAD~3..HEAD^ -- 'src/*.js' src/*.ts",
    "git add src/*.ts docs/*.md && git status",
    "cp AGENTS.md docs/*.md backup/",

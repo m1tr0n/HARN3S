@@ -17,17 +17,19 @@
 ## [Unreleased] - the command guard reads a command as its shell does (2026-12-22)
 ### Fixed
 - Harmless commands are no longer refused over the words in a comment or a heredoc (`ls # note; if needed`, a commit message with `don't`), over `\"` in a double-quoted string (the Bash tool's text is not read with PowerShell quoting any more), over `[[ -n $a && $b == c ]]`, or over `grep '>' AGENTS.md`.
+- Usual forms that the first version of this reading refused or confined pass again (2026-12-23): `IFS=$'\n' read …`, `"${x//$'\n'/ }"`, `$'\033[0m'text`, `tmp=$(mktemp); cat "$tmp"`, `x="docker compose -f $f"; $x ps`, `xargs -I{} cp {} b`, `find … -exec sh -c 'head "$1"' _ {} \;`. `rm -rf "$x"` with an empty `x` is no longer refused, because an empty name is no folder.
 ### Security
+- `$PWD`, `$(pwd)` and `~+` are read as the folder the command is in, a redirection without a program is judged like one with a program, and the action of a trap is read with the values its variables have at the end as well (2026-12-23).
 - Comments, nested quotes, heredocs, joined lines, redirections, assignments, file patterns and aliases are read as bash (5.2, 5.1 and 3.2), zsh and dash read them, and the text of the PowerShell tool as PowerShell does. Text on which these shells disagree is refused.
 - Values are put in the place of variables as the shell does it (arrays, `$1`, `$@`, defaults, the words of `$(echo …)`), and a command is judged with every value its text gave them; more than 150 combinations are refused. Next to a git command or a write to a protected file an unknown value is also read as empty: `git push origin "$BRANCH:refs/heads/a"` is refused, because an empty `BRANCH` deletes the branch.
 - The rules about Docker volumes and database resets see the values of variables too (`x=down; docker compose $x -v`).
-- The commands that `xargs`, `find -exec` and `-ok`, `env -S` and `bash -c` start are read with their words as they stand.
+- The commands that `xargs`, `find -exec` and `-ok`, `env -S` and `bash -c` start are read with their words as they stand. The rule about `xargs git reset` and the like holds with options in front of the subcommand and through a shell as well (2026-12-23).
 - Options of git are read as git reads them, shortened long options and `--config-env` included. A git subcommand computed at run time is refused.
 - On Windows an unquoted path with backslashes (`echo x > docs\PROTECTED.txt`) is judged as the path it means as well as the one bash makes of it (2026-12-23).
 ### Changed
 - The tables and glob helpers that only `core.mjs` uses moved there from `shell-parser.mjs`, which is now as long as a file here may be. The unused export `writeRefusalFor` of `core.mjs` is gone.
 ### Tests
-- `tests/fixtures/shell-reading.json`: 707 commands that a real shell runs as a destructive git command, and 52 that look like one and are not.
+- `tests/fixtures/shell-reading.json`: 707 commands that a real shell runs as a destructive git command, and 51 that look like one and are not.
 
 ## [Unreleased] - Codex on a live host (2026-12-22)
 ### Fixed

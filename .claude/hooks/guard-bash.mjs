@@ -143,7 +143,9 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   const onWindows = (_opts.platform ?? process.platform) === "win32";
   const ps = isPowerShell ? "only" : shell !== "claude-code" && onWindows;
   // bash drops the backslashes of an unquoted `C:\x`; on Windows the path that was meant is judged too (DECISIONS 2026-12-23).
-  const meant = isPowerShell || !onWindows ? psPlain : command.replace(/\\(?=[\p{L}\p{N}_.])/gu, "/");
+  // The end word of a heredoc (`<<\EOF`) is no path: with another one the heredoc would never end.
+  const meant = isPowerShell || !onWindows ? psPlain
+    : command.replace(/((?<!<)<<(?!<)-?[ \t]*[^\s;&|<>()]+)|\\(?=[\p{L}\p{N}_.])/gu, (_, endWord) => endWord ?? "/");
   const refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd, ps }) ||
     (meant !== command ? classifyCommandRefusal(meant, { protectedPaths, root, cwd, ps }) : null);
   if (refusal) {

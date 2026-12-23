@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, hasProcessSubstitution, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
+  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
   parsePowerShellCli, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
   visitCommand, withoutSingleQuoted,
 } from "./shell-parser.mjs";
@@ -1181,11 +1181,12 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
       return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "a DELETE through `gh api` removes data on GitHub" };
     }
   }
-  if (bin === "xargs" || bin === "parallel") {
-    const gi = args.findIndex((a) => baseBin(a) === "git");
-    const sub = gi > -1 ? args.slice(gi + 1).find((a) => !a.startsWith("-"))?.toLowerCase() : null;
-    if (sub && ["reset", "clean", "checkout", "restore", "push", "branch", "update-ref", "rm", "stash", "reflog", "gc", "config", "switch"].includes(sub)) {
-      return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: `\`${bin} git ${sub}\` takes its arguments from input the harness cannot see; run the git command directly` };
+  // `xargs` may start git with options in front or through a shell as well: `xargs sh -c 'git -C a reset "$1"' _`.
+  if (bin === "xargs" || bin === "parallel" || bin === "git") {
+    const command = bin === "git" ? gitCommandOf(args) : args.slice(args.findIndex((a) => baseBin(a) === "git") + 1 || args.length).find((a) => !a.startsWith("-"));
+    const sub = command?.toLowerCase(), fed = bin !== "git" || args.slice(args.indexOf(command) + 1).some((a) => a.includes(INPUT));
+    if (fed && sub && ["reset", "clean", "checkout", "restore", "push", "branch", "update-ref", "rm", "stash", "reflog", "gc", "config", "switch"].includes(sub)) {
+      return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: `\`${bin === "git" ? "" : `${bin} `}git ${sub}\` takes its arguments from input the harness cannot see; run the git command directly` };
     }
   }
   if (bin === "dropdb" || (bin === "redis-cli" && lower.some((a) => a === "flushall" || a === "flushdb")) ||
@@ -1295,6 +1296,8 @@ const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node
  *   host's working directory; `ps`: whether PowerShell may get the command (true, the default), gets it ("only") or not (false)
  */
 export function classifyCommandRefusal(command, options = {}) {
+  // The parser marks values with these characters, which mean nothing in any text.
+  if (/[\ufdd0-\ufdd2]/.test(command)) return { ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason("ambiguous") };
   const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
   // Where relative write targets land: the host's working directory, then each `cd` in the command (null: unknown).
   let cwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : null);
@@ -1360,7 +1363,8 @@ export function classifyCommandRefusal(command, options = {}) {
       if (miscRefusal) return { result: miscRefusal };
       const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
       if (sbxWhy) return { result: { ruleId: REFUSAL_RULES.SANDBOX_FLAGS_INVALID, reason: sbxWhy } };
-      const rmWhy = checkRmCommand(bin, args);
+      // An empty name, such as the default of `"${x-}"`, is no folder.
+      const rmWhy = checkRmCommand(bin, bin === "rm" ? args.filter(Boolean) : args);
       if (rmWhy) return { result: { ruleId: REFUSAL_RULES.RECURSIVE_ROOT_DELETE, reason: rmWhy } };
       const findWhy = bin === "find" ? checkFindDelete(args) : null;
       if (findWhy) return { result: { ruleId: REFUSAL_RULES.FIND_BULK_DELETE, reason: findWhy } };
@@ -1861,7 +1865,8 @@ export function isTrustedRepoScript(scriptPath, root, cwd = root) {
   if (!root) return false;
   const raw = expandHomePath(String(scriptPath ?? "").replace(/\\/g, "/"));
   const absolute = path.isAbsolute(raw) || path.posix.isAbsolute(raw);
-  if (!raw || (!absolute && !cwd)) return false;
+  // `$x/../a` is no path of the folder it stands in.
+  if (!raw || /[$`]/.test(raw) || (!absolute && !cwd)) return false;
   let real, realRoot;
   try { real = realpathSync(path.resolve(cwd || root, raw)); realRoot = realpathSync(root); } catch { return false; }
   let rel = path.relative(realRoot, real).split(path.sep).join("/");
@@ -1876,7 +1881,7 @@ function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
   const operands = args.map((a, i) => [a, i]).filter(([a]) => !/^-[LPe@]+$/.test(a));
   if (operands.length === 0) return bin === "pushd" ? null : os.homedir();
   const [dest, i] = operands[0];
-  if (dest === "-" || unresolvedList?.[argOffset + i]?.size > 0) return null;
+  if (dest === "-" || /[$`]/.test(dest) || unresolvedList?.[argOffset + i]?.size > 0) return null;
   const target = expandHomePath(dest.replace(/\\/g, "/"));
   if (path.isAbsolute(target) || path.posix.isAbsolute(target)) return path.resolve(target);
   return cwd ? path.resolve(cwd, target) : null;
@@ -1955,7 +1960,9 @@ function networkUploadOf(bin, args, tokens, part) {
     }
   }
   if (bin === "wget" && args.some((a) => /^--(?:post|body)-file(?:=|$)/.test(a))) return "`wget --post-file`";
-  if (RAW_SOCKET_BINS.has(bin) && redirectsInput(tokens)) return `\`${bin}\` with a file as input`;
+  // `xargs` and `find -exec` hand their input on to the program they start.
+  const socket = [bin, ...(bin === "xargs" || bin === "find" ? args.map(baseBin) : [])].find((b) => RAW_SOCKET_BINS.has(b));
+  if (socket && redirectsInput(tokens)) return `\`${socket}\` with a file as input`;
   if (REMOTE_COPY_BINS.has(bin) && args.some((a) => !a.startsWith("-") && /^(?:[^/\s]+@)?[A-Za-z0-9.-]+:/.test(a) && !/^[A-Za-z]:[\\/]/.test(a))) return `\`${bin}\` to a remote host`;
   if (DNS_BINS.has(bin) && /\$\(|`/.test(part)) return `\`${bin}\` with a run-time name`;
   return null;
@@ -2150,6 +2157,11 @@ export function sandboxRequirementFor(command, options = {}) {
   const trustedScript = (p) => [...seenCwds].every((at) => isTrustedRepoScript(p, root, at));
   const isSandboxFromAll = (b, a) => [...seenCwds].every((at) => isSandboxInvocation(b, a, root, at));
   const secretsFromAny = (b, a) => [...seenCwds].some((at) => recursiveReadOfSecrets(b, a, at));
+  const substituted = (argOffset) => ({ result: wrap("process substitution requires OS sandbox confinement", argOffset) });
+  const unknownFile = (tokens, names, argOffset) => {
+    const b = redirectionsOf(tokens).map(({ at }) => firstBadVar(names?.[at])).find(Boolean);
+    return b ? { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) } : null;
+  };
 
   return visitCommand(trimmed, {
     ps: options.ps ?? true,
@@ -2166,7 +2178,8 @@ export function sandboxRequirementFor(command, options = {}) {
     onPart: ({ part, tokens, unwrapped, unresolvedList, mode }) => {
       const { bin, rawBin, args, argOffset } = unwrapped;
       if (assignedNames(tokens, unwrapped).includes("PATH")) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
-      if (!bin) return null;
+      // `> "$x"` and `< <(…)` need no program.
+      if (!bin) return hasProcessSubstitution(part) ? substituted(0) : unknownFile(tokens, unresolvedList, 0);
       if (endsTest(part, mode) && /[$`]/.test(rawBin)) return { result: wrap("a value behind `||` in `[[ … ]]`, which dash runs as a command, requires OS sandbox confinement", 0) };
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, argOffset, unresolvedList); seenCwds.add(cwd); return null; }
       if (isSandboxFromAll(bin, args)) return { stopSubtree: true };
@@ -2178,7 +2191,7 @@ export function sandboxRequirementFor(command, options = {}) {
         }
         if (run) return { result: wrap(`${run} runs project code; HARNESS_STRICT_EXEC=1 requires OS sandbox confinement (network off where supported)`, argOffset) };
       }
-      if (hasProcessSubstitution(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
+      if (hasProcessSubstitution(part)) return substituted(argOffset);
       if ((bin === "source" || bin === ".") && args[0] && !trustedScript(args[0])) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
       // Audit F11: a bare interpreter reads its commands from input the harness never sees.
@@ -2186,24 +2199,28 @@ export function sandboxRequirementFor(command, options = {}) {
         return { result: wrap(`an interactive '${bin}' runs commands the harness cannot inspect and requires OS sandbox confinement`, argOffset) };
       }
       if (SCRIPT_INTERPRETER_BINS.has(bin) && redirectsInput(tokens)) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
-      if (/^(?:eval|trap|alias|emulate)$/.test(bin) || isInlineEvalCommand(bin, args)) {
-        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part, mode).length > 0 || extractBackticks(part, mode).length > 0 || INLINE_RUNTIME_RE.test(args.join(" "));
+      // What `xargs` and `find` put there is a file name or a value, as in `xargs cat`; it may not name the program (`classifyCommandRefusal`).
+      const text = part.replaceAll(INPUT, "{}");
+      const shellText = /^(?:eval|trap|alias|emulate)$/.test(bin);
+      if (shellText || isInlineEvalCommand(bin, args)) {
+        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(text) : extractBalancedSubshells(text, mode).length > 0 || extractBackticks(text, mode).length > 0 || (!shellText && INLINE_RUNTIME_RE.test(args.join(" ")));
         if (dyn || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`, argOffset) };
       }
       if (DOTNET_IO_RE.test(part)) return { result: wrap("PowerShell .NET IO invocation requires OS sandbox confinement", argOffset) };
       const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
       if (scriptArg && !trustedScript(scriptArg)) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
-      for (const { at } of redirectionsOf(tokens)) { const b = firstBadVar(unresolvedList?.[at]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
+      const written = unknownFile(tokens, unresolvedList, argOffset);
+      if (written) return written;
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
       // Audit F26: sending a local file or a run-time value to the network runs where network is dropped.
-      const upload = networkUploadOf(bin, args, tokens, part);
+      const upload = networkUploadOf(bin, args, tokens, text);
       if (upload) return { result: wrap(`${upload} sends local data over the network and requires OS sandbox confinement (network off where supported)`, 0) };
       // Audit F33: PowerShell evaluation and process launchers run commands the harness never sees.
       if (PS_EXEC_BINS.has(bin)) return { result: wrap(`'${rawBin ?? bin}' runs a command the harness cannot inspect and requires OS sandbox confinement`, 0) };
       // Audit F25: a file name built at run time, or a read of a whole tree, cannot be checked by name.
       // A pipe inside backticks splits the part, so test the raw text; a false hit only means confinement.
-      if (READER_MUTATOR_BINS.has(bin) && /\$\(|`/.test(part)) {
+      if (READER_MUTATOR_BINS.has(bin) && /\$\(|`/.test(text)) {
         return { result: wrap(`a file name decided at run time for '${bin}' requires OS sandbox confinement`, 0) };
       }
       if (isArchiveCreate(bin, args) && secretsFromAny(bin, args)) {
