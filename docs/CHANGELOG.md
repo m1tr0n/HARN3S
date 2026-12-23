@@ -19,9 +19,12 @@
 - Linux: a server and its client in one command reach each other over loopback, and nothing outside.
 - macOS and other places without a `/tmp` of its own: a command with a heredoc works with bash 3.2, which wanted to write the text to the closed `/tmp`.
 - `scripts/sandbox-run.mjs` sets no time limit on the command line; where `unshare` does not work it ended a command after 60 seconds without a word. A limit that a caller of `runInSandbox` sets now ends the command everywhere, and a line says so.
+- Two files a command names in a new folder under `/tmp` are both kept; only the first was.
+- `ls` and other programs that list a folder work in a workspace that lies behind a link.
 ### Security
 - The programs the sandbox itself starts take no code from the workspace: Python runs isolated, and `python3`, `unshare` and `sandbox-exec` are looked up outside it.
 - A folder that cannot be read counts as closed, not as empty.
+- The sandbox opens, fills and cleans up the folders it has checked, also when another command puts a link in the place of one while it starts.
 - Without a kernel sandbox, the script behind `env -S`, `timeout` and other wrappers is scanned as well.
 ### Changed
 - A command in the sandbox starts about 20 ms later (median 190 ms instead of 171 ms on the Linux test machine).

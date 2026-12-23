@@ -854,3 +854,16 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Leaving the unknown folder out of the search for secret files (a tree with secrets would then be read outside the sandbox).
 - **Verified by:** a test written before the change; the answers of the version before and of this one compared for 132,138 texts behind ten ways to enter an unknown folder: the guard threw on 720 of them, now on none; two `grep` calls that name no file now run in the sandbox instead of bare, and every other answer is the same. `npm test`, also in a clone whose local `main` is older than the branch; `npm run verify -- --full`; CI on 3 OSes.
 - **Status:** active.
+
+## 2026-12-23 — Sandbox: it opens the folders it has checked, not whatever has their name by then
+
+- **Decision:** With the owner's approval in this session on 2026-12-22 ("Одобряю пункты 1-3", point 3), the protected paths changed under this entry are `docs/DECISIONS.md` and `scripts/sandbox-run.mjs`. The sandbox looks at a folder first and opens it to the command a moment later. Between the two steps it no longer trusts the name:
+  1. The launcher opens every folder and file of a rule, and every folder it binds into place, name by name from the workspace or from `/`, and follows no link on the way. Rules and binds then belong to what it holds. Where a link has taken the place of a folder, a rule is left out and a bind ends the run. Only system folders and the way to the workspace itself may lead through links.
+  2. A file or folder that is made for the command is made from inside the folder that takes it, after a look at where that folder really lies, and the empty files nobody wrote are removed the same way. Of several missing folders only the first is made; the command makes the rest.
+  3. The results a command leaves in a `/tmp` of its own go to the real one through a closed folder beside them, each new name of `/tmp` in one step. Two named files in a new folder are now both kept; only the first was.
+  4. The macOS profile maps the place of the workspace and looks up no path below it again.
+- **Why:** An independent review of the branch showed that a command which runs next to another one can change what the other is given while its sandbox starts. The sandbox is meant to hold commands that were not checked by anybody, two at a time as well.
+- **Rejected alternatives:** `openat2` with `RESOLVE_NO_SYMLINKS` (one call instead of several, but containers with an older filter for system calls refuse it). Comparing the path of each descriptor with the expected text (names differ in case or form on some file systems). A lock between two runs (it does not hold against a program that is already running, and commands would wait for each other).
+- **Known limits:** `--ephemeral` copies the workspace by name, as before; no guard uses it.
+- **Verified by:** tests written before the change that swap each kind of folder at the worst moment.
+- **Status:** active.

@@ -2,7 +2,8 @@
 import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -823,7 +824,7 @@ describe("Loops run in the sandbox, and harmless commands pass (2026-12-23)", ()
 });
 
 describe("The sandbox gives a command the files it names, a /tmp and a loopback of its own (2026-12-23)", async () => {
-  const { heredocFiles, namedPaths, parseCommandLine, runInSandbox, sandboxCapabilities, scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
+  const { buildSeatbeltProfile, heredocFiles, namedPaths, parseCommandLine, runInSandbox, sandboxCapabilities, scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
   const caps = sandboxCapabilities();
   const kernel = caps.mechanism !== "userspace-confinement";
   const run = (root, command) => runInSandbox(["bash", "-c", command], { root, noNetIfSupported: true, timeout: 30_000 });
@@ -989,6 +990,10 @@ describe("The sandbox gives a command the files it names, a /tmp and a loopback 
         assert.equal(readFileSync(`${dir}-out/deep/a.txt`, "utf8"), "a");
         assert.ok(!existsSync(`/tmp/${dropped}`));
         assert.ok(made.stderr.endsWith(`not kept: /tmp/${dropped}, /tmp/${dropped}-link\n`), made.stderr);
+        // Both results in a new folder the command does not name itself.
+        rmSync(`${dir}-out`, { recursive: true, force: true });
+        const both = run(ws, `python3 -c 'import os; os.mkdir(os.path.dirname("${dir}-out/a.txt")); open("${dir}-out/a.txt", "w").write("a"); open("${dir}-out/bb.txt", "w").write("b")'`);
+        assert.deepEqual([both.stderr, ...["a.txt", "bb.txt"].map((file) => readFileSync(`${dir}-out/${file}`, "utf8"))], ["", "a", "b"]);
       } finally { rmSync(`${dir}-out`, { recursive: true, force: true }); }
       const swept = run(ws, `python3 -c 'import glob, os\nfor p in glob.glob("${dir.slice(0, -1)}*"): os.rmdir(p); print(p)'`);
       assert.equal(swept.stdout, `${dir}\n`, "an entry the command does not name is in sight");
@@ -1134,5 +1139,98 @@ describe("The sandbox gives a command the files it names, a /tmp and a loopback 
       writeFileSync(path.join(ws, "src", "fine.py"), "print(1)\n");
       assert.equal(scanScriptFiles(["timeout", "9", "python3", "src/fine.py"], ws).ok, true);
     });
+  });
+
+  /**
+   * Runs `fn` and, right before the first call of `owner[name]` that `when` accepts, puts a link to `far` in the place of the folder `dir`,
+   * as a command that runs next to this one can.
+   */
+  const withSwap = ({ owner = fs, name, when, dir, far }, fn) => {
+    const real = owner[name], set = (value) => { owner[name] = value; syncBuiltinESMExports(); };
+    let swapped = false;
+    set((...args) => {
+      if (!swapped && when(...args)) {
+        swapped = true;
+        if (existsSync(dir)) renameSync(dir, `${dir}-was`);
+        symlinkSync(far, dir);
+      }
+      return real.apply(owner, args);
+    });
+    try { fn(); } finally { set(real); }
+    assert.ok(swapped, `${name} was not called that way`);
+  };
+  /** The policy file is written last before the start. */
+  const start = { name: "writeFileSync", when: (file) => String(file).includes("/.policy") };
+  const named = (end) => (file) => path.basename(String(file)) === end;
+  /** A folder nobody opened, with a file `status` of its own and one in `sub`; `fn` must leave it as it is. */
+  const withFar = (parent, fn) => {
+    const far = realpathSync(mkdtempSync(path.join(parent, "far-")));
+    const all = () => readdirSync(far, { recursive: true }).sort().map((name) => [name, fs.statSync(path.join(far, name)).isFile() ? readFileSync(path.join(far, name), "utf8") : null]);
+    try {
+      mkdirSync(path.join(far, "sub"));
+      for (const name of ["status", "sub/status", "made", "sub/made"]) writeFileSync(path.join(far, name), name.endsWith("made") ? "" : "OUTSIDE\n");
+      const before = all();
+      fn(far);
+      assert.deepEqual(all(), before, "the folder outside has changed");
+    } finally { rmSync(far, { recursive: true, force: true }); }
+  };
+
+  it("opens nothing behind a link that takes the place of a folder right before the start", () => {
+    const command = (dir) => `cat ${dir}/status; cat ${dir}/new; echo changed > ${dir}/status; echo x > ${dir}/new`;
+    const never = (r, what) => { assert.equal(r.stdout, "", what); assert.notEqual(r.status, 0, what); };
+    // Under /tmp, in a /tmp of its own and in place.
+    for (const parent of kernel ? ["/var/tmp", os.tmpdir()] : []) for (const at of ["d", "d/sub"]) withTemp((dir) => withFar("/var/tmp", (far) => withWorkspace(parent, ({ ws }) => {
+      mkdirSync(path.join(dir, "d", "sub"), { recursive: true });
+      for (const name of ["status", "sub/status"]) writeFileSync(path.join(dir, "d", name), "inside\n");
+      withSwap({ ...start, dir: path.join(realpathSync(dir), "d"), far }, () => never(run(ws, command(`${dir}/${at}`)), `${at}, workspace in ${parent}`));
+    })));
+    // In the workspace: the folder above one that is open as a whole, for the links keep those around it closed.
+    if (kernel) withWorkspace(os.tmpdir(), ({ ws }) => withFar(os.tmpdir(), (far) => {
+      mkdirSync(path.join(ws, "a", "b", "sub"), { recursive: true });
+      for (const name of ["a/link", "a/b/link"]) symlinkSync("x", path.join(ws, name));
+      writeFileSync(path.join(ws, "a", "b", "sub", "status"), "inside\n");
+      withSwap({ ...start, dir: path.join(ws, "a", "b"), far }, () => never(run(ws, command("a/b/sub")), "a/b/sub"));
+    }));
+  });
+
+  it("makes and removes nothing behind a link that takes the place of a folder in the meantime", () => {
+    const chdir = { owner: process, name: "chdir", when: named("b") };
+    for (const [command, swap] of kernel ? [
+      ["echo x > a/b/new", { name: "writeFileSync", when: named("new") }], ["echo x > a/b/new", chdir],
+      ["mkdir -p a/b/new/deep && echo x > a/b/new/deep/x", { name: "mkdirSync", when: (file) => /\bnew\b/.test(String(file)) }], ["mkdir -p a/b/new/deep", chdir],
+      ["false && echo x > a/b/made", { name: "rmSync", when: named("made") }],
+    ] : []) withWorkspace(os.tmpdir(), ({ ws }) => withFar(os.tmpdir(), (far) => {
+      mkdirSync(path.join(ws, "a", "b"), { recursive: true });
+      for (const name of ["a/link", "a/b/link"]) symlinkSync("x", path.join(ws, name));
+      withSwap({ ...swap, dir: path.join(ws, "a", "b"), far }, () => run(ws, command));
+    }));
+    // What the command left in its own /tmp goes to the real one in one step.
+    if (caps.keepCaps) withTemp((dir) => withFar("/var/tmp", (far) => withWorkspace("/var/tmp", ({ ws }) => {
+      const code = `import os\nos.makedirs("${dir}-out/sub")\nopen("${dir}-out/sub/result", "w").write("x")`;
+      withSwap({ name: "renameSync", when: (_, to) => String(to).startsWith(`${dir}-out`), dir: `${dir}-out`, far }, () => run(ws, `python3 - <<'EOF'\n${code}\nEOF`));
+    })));
+  });
+
+  it("names no place of a link in the profile of macOS but that of the workspace itself", () => {
+    if (process.platform !== "win32") withFar(os.tmpdir(), (far) => withWorkspace(os.tmpdir(), ({ ws }) => {
+      symlinkSync(far, path.join(ws, "src", "link"));
+      symlinkSync(ws, path.join(far, "ws"));
+      const names = (cwd) => ["roPaths", "rwPaths", "dirListOnlyPaths"].map((key) => buildSeatbeltProfile({ cwd, [key]: [path.join(cwd, "src", "link")] }));
+      for (const profile of [...names(ws), ...names(path.join(far, "ws"))]) assert.ok(profile.includes(`${JSON.stringify(path.join(ws, "src", "link"))})`) && !profile.includes(`${JSON.stringify(far)})`), profile);
+      rmSync(path.join(far, "ws"));
+    }));
+  });
+
+  it("works in a workspace that lies behind a link", () => {
+    if (kernel) withFar(os.tmpdir(), (far) => withWorkspace(os.tmpdir(), ({ ws, text }) => {
+      const link = path.join(far, "ws");
+      symlinkSync(ws, link);
+      writeFileSync(path.join(ws, "src", "a.txt"), "a\n");
+      const r = run(link, `cat src/a.txt && echo b > new.txt && cat ${link}/new.txt && ls && mkdir -p out/deep && echo c > ${link}/out/deep/c.txt`);
+      rmSync(link);
+      assert.deepEqual([r.stdout, r.status], ["a\nb\nAGENTS.md\ndocs\nnew.txt\nout\nsrc\n", 0], r.stderr);
+      assert.deepEqual(["new.txt", "out/deep/c.txt"].map(text), ["b\n", "c\n"]);
+      assert.notEqual(run(ws, "cat .env").status, 0);
+    }));
   });
 });
