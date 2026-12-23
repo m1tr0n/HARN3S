@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased] - the sandbox gives a command the files it names (2026-12-23)
+### Fixed
+- A sandboxed command can write a new file it names (`>`, `tee`, `touch`, `cp`, `mkdir -p`) in the repository root and in other folders that hold protected or secret files: `cat > repro.py <<'EOF' … && python3 repro.py` works.
+- Linux: the sandbox has a `/tmp` and a `/dev/shm` of its own. What the command names under `/tmp` is there under the same name and may be changed, a file with the folder around it, so a script kept in `/tmp` runs. What the command leaves there without naming it is dropped, and a line says so. Python's `multiprocessing` works.
+- Linux: a server and its client in one command reach each other over loopback, and nothing outside.
+- `scripts/sandbox-run.mjs` sets no time limit on the command line; where `unshare` does not work it ended a command after 60 seconds without a word. A limit that a caller of `runInSandbox` sets now ends the command everywhere, and a line says so.
+### Security
+- The programs the sandbox itself starts take no code from the workspace: Python runs isolated, and `python3`, `unshare` and `sandbox-exec` are looked up outside it.
+- A folder that cannot be read counts as closed, not as empty.
+- Without a kernel sandbox, the script behind `env -S`, `timeout` and other wrappers is scanned as well.
+### Changed
+- A command in the sandbox starts about 20 ms later (median 190 ms instead of 171 ms on the Linux test machine).
+
 ## [Unreleased] - the command guard reads a command as its shell does (2026-12-22)
 ### Fixed
 - Harmless commands are no longer refused over the words in a comment or a heredoc (`ls # note; if needed`, a commit message with `don't`), over `\"` in a double-quoted string (the Bash tool's text is not read with PowerShell quoting any more), over `[[ -n $a && $b == c ]]`, or over `grep '>' AGENTS.md`.

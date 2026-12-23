@@ -1,8 +1,9 @@
-// Failing-first tests for the 2026-12-22 round (DECISIONS 2026-12-22): Codex edits and sandbox.
+// Failing-first tests for the 2026-12-22 round (DECISIONS 2026-12-22 and 2026-12-23): Codex edits, reading commands, the sandbox.
 import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -460,5 +461,262 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
     assert.equal(ruleOf(`echo "abc” ; if ($true) {${RESET}}; "`), "COMMAND_TOO_COMPLEX");
     // A comment for PowerShell, an open quote for bash.
     assert.equal(ruleOf(`echo $x.e#"\n${RESET}`), "COMMAND_TOO_COMPLEX");
+  });
+});
+
+describe("The sandbox gives a command the files it names, a /tmp and a loopback of its own (2026-12-23)", async () => {
+  const { namedPaths, parseCommandLine, runInSandbox, sandboxCapabilities, scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
+  const caps = sandboxCapabilities();
+  const kernel = caps.mechanism !== "userspace-confinement";
+  const run = (root, command) => runInSandbox(["bash", "-c", command], { root, noNetIfSupported: true, timeout: 30_000 });
+  /**
+   * A workspace whose root holds a protected, a missing protected and a secret file, so it takes no new files. It lies outside
+   * this repository (other tests search the whole of it) and, for the sandbox's own /tmp, outside /tmp.
+   */
+  const withWorkspace = (parent, fn) => {
+    mkdirSync(parent, { recursive: true });
+    const ws = mkdtempSync(path.join(realpathSync(parent), "box-"));
+    try {
+      for (const dir of ["docs", "src", ".git"]) mkdirSync(path.join(ws, dir));
+      writeFileSync(path.join(ws, "docs", "PROTECTED.txt"), "AGENTS.md\nGEMINI.md\ndocs/PROTECTED.txt\n");
+      writeFileSync(path.join(ws, "AGENTS.md"), "original\n");
+      writeFileSync(path.join(ws, ".env"), "PLACEHOLDER=1\n");
+      const has = (name) => existsSync(path.join(ws, name));
+      fn({ ws, has, text: (name) => readFileSync(path.join(ws, name), "utf8") });
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  };
+  /** A folder of this test directly under /tmp, as an agent makes one; what a test makes beside it starts with its name. */
+  const withTemp = (fn) => {
+    const dir = mkdtempSync("/tmp/named-");
+    try { fn(dir); } finally {
+      for (const name of readdirSync("/tmp").filter((n) => n.startsWith(path.basename(dir)))) rmSync(path.join("/tmp", name), { recursive: true, force: true });
+    }
+  };
+
+  it("makes the files a command names in a folder that takes no new ones", () => {
+    if (kernel) withWorkspace(os.tmpdir(), ({ ws, has, text }) => {
+      const repro = run(ws, "cat > repro.py <<'EOF'\nprint('ran')\nEOF\npython3 repro.py");
+      assert.equal(repro.stdout, "ran\n", repro.stderr);
+      assert.equal(text("repro.py"), "print('ran')\n");
+      const more = run(ws, "mkdir -p out/deep && echo a > out/deep/a.txt && echo b | tee tee.txt && touch touched && cp repro.py copy.py && echo c 2> docs/err.txt >> docs/log.txt && : > empty.txt");
+      assert.equal(more.status, 0, more.stderr);
+      assert.deepEqual(["out/deep/a.txt", "tee.txt", "copy.py", "docs/log.txt"].map(text), ["a\n", "b\n", "print('ran')\n", "c\n"]);
+      for (const name of ["touched", "docs/err.txt", "empty.txt"]) assert.ok(has(name), name);
+    });
+  });
+
+  it("makes no protected, secret or git file, and none the command does not write or looks at first", () => {
+    if (kernel) withWorkspace(os.tmpdir(), ({ ws, has, text }) => {
+      for (const name of ["GEMINI.md", ".env.local", ".git/extra", ".githooks"]) {
+        assert.notEqual(run(ws, `echo x > ${name}`).status, 0, name);
+        assert.ok(!has(name), name);
+      }
+      assert.notEqual(run(ws, "echo x >> AGENTS.md").status, 0);
+      assert.equal(text("AGENTS.md"), "original\n");
+      assert.notEqual(run(ws, "python3 -c 'open(\"unnamed.txt\", \"w\")'").status, 0, "a file only the program knows");
+      const looks = run(ws, "[ -e cache.txt ] && echo there; [ -e cache.txt ] || echo x > cache.txt");
+      assert.doesNotMatch(looks.stdout, /there/);
+      run(ws, "false && echo x > never.txt");
+      for (const name of ["unnamed.txt", "cache.txt", "never.txt"]) assert.ok(!has(name), name);
+    });
+  });
+
+  it("keeps a folder it cannot look into closed", () => {
+    if (kernel && process.getuid() !== 0) withWorkspace(os.tmpdir(), ({ ws }) => {
+      const shut = path.join(ws, "src", "shut");
+      mkdirSync(shut);
+      writeFileSync(path.join(shut, ".env"), "PLACEHOLDER=1\n");
+      chmodSync(shut, 0);
+      try { assert.equal(run(ws, "chmod 700 src/shut; cat src/shut/.e*").stdout, ""); } finally { chmodSync(shut, 0o700); }
+    });
+  });
+
+  it("reads the names of new files and of files under /tmp from the command", () => {
+    if (kernel) {
+      const named = (command) => {
+        const { writes, temp } = namedPaths(["bash", "-c", command], "/ws");
+        return { writes: Object.fromEntries(writes), temp: [...temp].sort() };
+      };
+      const none = { writes: {}, temp: [] };
+      assert.deepEqual(named("cd src && python3 gen.py > data.txt 2>&1"), { writes: { "/ws/src/data.txt": false }, temp: [] });
+      assert.deepEqual(named("OUT=a.txt; echo x > $OUT; mkdir -p -v b/c"), { writes: { "/ws/a.txt": false, "/ws/b/c": true }, temp: [] });
+      assert.deepEqual(named("bash -c 'echo x > inner.txt'"), { writes: { "/ws/inner.txt": false }, temp: [] });
+      assert.deepEqual(named("cd /tmp && python3 a.py"), { writes: {}, temp: ["/tmp/a.py"] });
+      assert.deepEqual(named("python3 - --out=/tmp/o.json <<'EOF'\nopen('/tmp/in/x.json'), open(\"/tmp/../etc/y\")\nEOF"), { writes: {}, temp: ["/tmp/in/x.json", "/tmp/o.json"] });
+      for (const command of [
+        "mkdir -m 700 -p d", "mkdir d", "touch -d yesterday f", "touch -c f", "cp -r src copy", "cp -t docs a", "echo x > $UNKNOWN", "echo x > a*b", "cat a.txt | tee a.txt",
+        "[ -f x ] || echo > x", "echo x >&2", "cat < in.txt", "cat /home/u/tmp/x ./tmp/y ~/tmp/z",
+      ]) assert.deepEqual(named(command), none, command);
+    }
+  });
+
+  it("opens the files under /tmp that a command names, with the folder around them, and no others", () => {
+    if (kernel) withTemp((dir) => withWorkspace("/var/tmp", ({ ws }) => {
+      writeFileSync(path.join(dir, "script.py"), "import os\nprint(open(os.path.dirname(__file__) + '/other.txt').read())\n");
+      writeFileSync(path.join(dir, "other.txt"), "x");
+      const ran = run(ws, `python3 ${dir}/script.py`);
+      assert.equal(ran.stdout, "x\n", ran.stderr);
+      const kept = run(ws, `echo a > ${dir}/new.txt && python3 - <<'EOF'\nopen("${dir}/other.txt", "a").write("y")\nopen("${dir}/deep-" + "result.txt", "w").write("z")\nEOF`);
+      assert.equal(kept.status, 0, kept.stderr);
+      assert.deepEqual(["new.txt", "other.txt", "deep-result.txt"].map((name) => readFileSync(path.join(dir, name), "utf8")), ["a\n", "xy", "z"]);
+      mkdirSync(path.join(dir, "folder"));
+      assert.equal(run(ws, `cd ${dir}/folder && echo b > b.txt && mkdir sub`).status, 0);
+      assert.deepEqual(readdirSync(path.join(dir, "folder")).sort(), ["b.txt", "sub"]);
+
+      // A script directly under /tmp comes alone: what it does not say on the command line is there, but closed.
+      const alone = `${dir}.py`;
+      writeFileSync(alone, `import sys\nprint("ran")\nopen("${dir}/other.txt")\n`);
+      try {
+        const lone = run(ws, `python3 ${alone}`);
+        assert.equal(lone.stdout, "ran\n", lone.stderr);
+        assert.match(lone.stderr, /PermissionError/);
+      } finally { rmSync(alone, { force: true }); }
+
+      // A link, a second name of a file, a secret name and a folder with a repository in it stay closed; a plain file beside them opens.
+      const other = `${dir}-other.txt`;
+      writeFileSync(other, "original\n");
+      symlinkSync(path.join(ws, ".env"), path.join(dir, "link.txt"));
+      linkSync(other, path.join(dir, "hard.txt"));
+      writeFileSync(path.join(dir, "id_rsa"), "placeholder");
+      for (const name of ["repo/.git", "linked", "second/deep"]) mkdirSync(path.join(dir, name), { recursive: true });
+      linkSync(other, path.join(dir, "second", "deep", "hard.txt"));
+      writeFileSync(path.join(dir, "repo", "x.txt"), "x");
+      writeFileSync(path.join(dir, "linked", "x.txt"), "x");
+      symlinkSync("/etc", path.join(dir, "linked", "etc"));
+      assert.equal(run(ws, `head -c 5 ${dir}/other.txt`).stdout, "xy");
+      for (const name of ["link.txt", "hard.txt", "id_rsa"]) {
+        const closed = run(ws, `head -c 5 ${dir}/${name}`);
+        assert.notEqual(closed.status, 0, name);
+        assert.ok(closed.stderr.includes(`${dir}/${name} (`), closed.stderr);
+      }
+      run(ws, `echo x > ${dir}/second/deep/hard.txt`);
+      assert.equal(readFileSync(other, "utf8"), "original\n");
+      for (const name of ["repo", "linked", "second"]) {
+        run(ws, `cd ${dir}/${name} && echo y > planted.txt`);
+        assert.ok(!existsSync(path.join(dir, name, "planted.txt")), name);
+      }
+      try {
+        for (const name of ["/.git/hooks", "/sub/.git/hooks", "/.env.d"]) {
+          run(ws, `mkdir -p ${dir}-new${name}; echo x > ${dir}-new${name}/config`);
+          assert.ok(!existsSync(`${dir}-new${name}`), name);
+        }
+        run(ws, `echo x > ${dir}-new.pem`);
+        assert.ok(!existsSync(`${dir}-new.pem`));
+      } finally { for (const end of ["-new", "-new.pem"]) rmSync(dir + end, { recursive: true, force: true }); }
+    }));
+  });
+
+  it("has a /tmp of its own: what the command names stays, the rest is dropped and said", () => {
+    if (caps.keepCaps) withTemp((dir) => withWorkspace("/var/tmp", ({ ws }) => {
+      const name = path.basename(dir), dropped = [...name].reverse().join("");
+      writeFileSync(path.join(dir, "x.txt"), "x");
+      const made = run(ws, `python3 - <<'EOF'\nimport os\nos.makedirs("${dir}-out/deep")\nopen("${dir}-out/deep/a.txt", "w").write("a")\nopen("/tmp/" + "${name}"[::-1], "w").write("b")\nos.symlink(os.getcwd() + "/docs", "/tmp/" + "${name}"[::-1] + "-link")\nEOF`);
+      try {
+        assert.equal(made.status, 0, made.stderr);
+        assert.equal(readFileSync(`${dir}-out/deep/a.txt`, "utf8"), "a");
+        assert.ok(!existsSync(`/tmp/${dropped}`));
+        assert.ok(made.stderr.endsWith(`not kept: /tmp/${dropped}, /tmp/${dropped}-link\n`), made.stderr);
+      } finally { rmSync(`${dir}-out`, { recursive: true, force: true }); }
+      const swept = run(ws, `python3 -c 'import glob, os\nfor p in glob.glob("${dir.slice(0, -1)}*"): os.rmdir(p); print(p)'`);
+      assert.equal(swept.stdout, `${dir}\n`, "an entry the command does not name is in sight");
+      assert.equal(readFileSync(path.join(dir, "x.txt"), "utf8"), "x");
+      assert.match(swept.stderr, new RegExp(`not removed: ${dir}\\b`));
+      const passing = run(ws, `echo a > ${dir}-a.txt; mv ${dir}-a.txt src/a.txt; mkdir -p ${dir}-b/c; echo b > ${dir}-b/c/b.txt; sed -i s/b/c/ ${dir}-b/c/b.txt; cat ${dir}-b/c/b.txt; echo d > ${dir}-d.txt; sed -i s/d/e/ ${dir}-d.txt; python3 -c 'import shutil; shutil.rmtree("${dir}-b/c")'; rmdir ${dir}-b`);
+      try {
+        assert.deepEqual([passing.stdout, passing.stderr, passing.status], ["c\n", "", 0], "what the command itself moves, replaces or removes");
+        assert.deepEqual([readFileSync(path.join(ws, "src", "a.txt"), "utf8"), readFileSync(`${dir}-d.txt`, "utf8")], ["a\n", "e\n"]);
+        for (const end of ["-a.txt", "-b"]) assert.ok(!existsSync(dir + end), end);
+      } finally { for (const end of ["-a.txt", "-b", "-d.txt"]) rmSync(dir + end, { recursive: true, force: true }); }
+      const temp = run(ws, "f=$(mktemp) && echo x > \"$f\" && cat \"$f\"");
+      assert.deepEqual([temp.stdout, temp.stderr], ["x\n", ""], "a program's own temporary files are nobody's loss");
+      const pool = run(ws, "python3 -c 'import multiprocessing as m, os; print(os.listdir(\"/dev/shm\")); print(m.get_context(\"fork\").Pool(2).map(abs, [-1, 2]))'");
+      assert.equal(pool.stdout, "[]\n[1, 2]\n", pool.stderr);
+    }));
+  });
+
+  it("shows a new file under /tmp while the command runs, and keeps it when the host kills the command", async () => {
+    if (caps.keepCaps) {
+      const dir = mkdtempSync("/tmp/named-"), log = `${dir}-log.txt`, inFolder = `${dir}-out/deep/log.txt`;
+      const command = `echo first > ${log}; mkdir -p ${path.dirname(inFolder)}; echo second > ${inFolder}; sleep 30`;
+      const child = spawn(process.execPath, [path.join(ROOT, "scripts", "sandbox-run.mjs"), "--no-net-if-supported", "--", "bash", "-c", command], { cwd: ROOT, env: { ...process.env, TMPDIR: dir }, stdio: "ignore", detached: true });
+      try {
+        const read = (file) => (existsSync(file) ? readFileSync(file, "utf8") : "");
+        for (let i = 0; i < 100 && read(inFolder) === ""; i++) await new Promise((next) => setTimeout(next, 100));
+        process.kill(-child.pid, "SIGKILL");
+        assert.deepEqual([read(log), read(inFolder)], ["first\n", "second\n"]);
+      } finally { for (const p of [dir, log, `${dir}-out`]) rmSync(p, { recursive: true, force: true }); }
+    }
+  });
+
+  it("keeps the sockets of other programs under /tmp out of reach", () => {
+    if (caps.keepCaps) withTemp((dir) => withWorkspace("/var/tmp", ({ ws }) => {
+      mkdirSync(path.join(dir, "app"));
+      const server = net.createServer((c) => c.end()).listen(path.join(dir, "app", "s"));
+      try {
+        assert.ok(existsSync(path.join(dir, "app", "s")));
+        const r = run(ws, `cd ${dir}/app; python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect("${dir}/app/s"); print("met")'`);
+        assert.deepEqual([r.stdout, r.stderr.includes("it holds s")], ["", true], r.stderr);
+      } finally { server.close(); }
+    }));
+  });
+
+  it("starts nothing of the workspace before the sandbox is closed", () => {
+    if (kernel) withWorkspace("/var/tmp", ({ ws }) => withTemp((dir) => {
+      const mark = path.join(dir, "ran-outside");
+      for (const name of ["json.py", "ctypes.py"]) writeFileSync(path.join(ws, name), `open(${JSON.stringify(mark)}, "a").write(__name__)\n`);
+      mkdirSync(path.join(ws, "bin"));
+      for (const name of ["python3", "unshare", "sandbox-exec"]) writeFileSync(path.join(ws, "bin", name), `#!/bin/sh\necho ${name} >> ${mark}\nexit 1\n`, { mode: 0o755 });
+      // Outside the workspace: a link into it, a folder and a file that is no program.
+      for (const name of ["links", "tools/unshare", "tools/sandbox-exec"]) mkdirSync(path.join(dir, name), { recursive: true });
+      symlinkSync(path.join(ws, "bin", "python3"), path.join(dir, "links", "python3"));
+      writeFileSync(path.join(dir, "tools", "python3"), "text", { mode: 0o644 });
+      const env = { ...process.env, PATH: [path.join(ws, "bin"), path.join(dir, "links"), path.join(dir, "tools"), process.env.PATH].join(path.delimiter), PYTHONPATH: ws };
+      const r = spawnSync(process.execPath, [path.join(ROOT, "scripts", "sandbox-run.mjs"), "--no-net-if-supported", "--", "bash", "-c", "echo fine"], { cwd: ws, env, encoding: "utf8" });
+      assert.deepEqual([r.stdout, r.status], ["fine\n", 0], r.stderr);
+      assert.equal(existsSync(mark) && readFileSync(mark, "utf8"), false);
+    }));
+  });
+
+  it("starts the command without any right over the namespaces", () => {
+    if (caps.keepCaps) withWorkspace("/var/tmp", ({ ws }) => {
+      const status = run(ws, "grep -E '^(Cap|NoNewPrivs)' /proc/self/status");
+      assert.deepEqual(status.stdout.match(/^Cap\w+:\s+0+$/gm)?.length, 5, status.stdout);
+      assert.match(status.stdout, /^NoNewPrivs:\s+1$/m);
+      assert.notEqual(run(ws, "mount --bind /etc /tmp").status, 0);
+    });
+  });
+
+  it("lets a server and its client in one command meet, and nothing outside", async () => {
+    if (caps.keepCaps) {
+      const outside = net.createServer((c) => c.end()).listen(0, "127.0.0.1");
+      await new Promise((ready) => outside.once("listening", ready));
+      try {
+        const code = `const net = require("node:net");
+          const ask = (port, host = "127.0.0.1") => new Promise((done) => { const c = net.connect(port, host, () => { c.destroy(); done("met"); }); c.on("error", (e) => done(e.code)); });
+          const own = net.createServer((c) => c.end()).listen(0, "127.0.0.1", async () => { console.log(await ask(own.address().port), await ask(${outside.address().port}), await ask(80, "192.0.2.1")); own.close(); });`;
+        const r = runInSandbox([process.execPath, "-e", code], { root: ROOT, noNetIfSupported: true, timeout: 30_000 });
+        assert.equal(r.stdout, "met ECONNREFUSED ENETUNREACH\n", r.stderr);
+      } finally { outside.close(); }
+    }
+  });
+
+  it("sets no time limit on the command line, and reads its options as before", () => {
+    const { cmd, ...options } = parseCommandLine(["--root", ROOT, "--no-net-if-supported", "--ro", "src", "--rw=docs", "--max-output", "300", "--", "node", "--root", "x"]);
+    assert.deepEqual(cmd, ["node", "--root", "x"]);
+    assert.deepEqual(options, { root: ROOT, noNetIfSupported: true, extraRo: ["src"], extraRw: ["docs"], maxOutputChars: 300, timeout: 0 });
+    assert.deepEqual(parseCommandLine(["--ro", "--ephemeral", "ls", "-la"]), { root: process.cwd(), extraRo: [], extraRw: [], ro: true, ephemeral: true, timeout: 0, cmd: ["ls", "-la"] });
+    assert.match(parseCommandLine(["--root"]).error, /missing value for --root/);
+    assert.match(parseCommandLine(["--max-output=5", "--", "ls"]).error, /invalid --max-output value '5'/);
+  });
+
+  it("scans the script behind every wrapper the command guard knows", () => {
+    withWorkspace(os.tmpdir(), ({ ws }) => {
+      writeFileSync(path.join(ws, "src", "reads.py"), "print(open('.env').read())\n");
+      for (const command of [["python3", "src/reads.py"], ["env", "-S", "python3 src/reads.py"], ["env", "-Spython3 src/reads.py"], ["timeout", "9", "python3", "src/reads.py"], ["setsid", "nice", "-n", "5", "python3", "src/reads.py"]]) {
+        assert.equal(scanScriptFiles(command, ws).ok, false, command.join(" "));
+      }
+      writeFileSync(path.join(ws, "src", "fine.py"), "print(1)\n");
+      assert.equal(scanScriptFiles(["timeout", "9", "python3", "src/fine.py"], ws).ok, true);
+    });
   });
 });

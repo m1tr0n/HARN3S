@@ -8,12 +8,12 @@ Updated: 2026-12-23
 - 2026-12-15 (DECISIONS "Close bash arithmetic injection…"): guard refuses dynamic bash arithmetic (`DYNAMIC_COMMAND`), control constructs, .NET dynamic code; after-docs runs only protected checkers and declared `tsx`.
 - 2026-12-18 (DECISIONS "Six-pillar harness hardening…", "Command guard reads code bash runs…"): PR #4 and PR #5 merged (`fd5322b`).
 - 2026-12-20 (DECISIONS "Harness optimizer round…"): PR #6 merged (`004c135`); six deterministic fixes + SIM logged.
-- 2026-12-21 (DECISIONS "Static ESM links for sibling TLA scripts…", branch `fix/node26-tla-adopt-sync`): static sibling imports in `adopt.mjs` and `harness-sync.mjs` fix Node 26.15 `compat (26)` TDZ crash.
+- 2026-12-21 (DECISIONS "Static ESM links for sibling TLA scripts…"): static sibling imports fix the Node 26.15 crash.
 - 2026-12-22 (branch `claude/festive-noether-btxujb`, PR #8): the two test files missing from `npm test` are listed. The list is manual: add each new test file to it.
-- 2026-12-22, owner's "Одобряю пункты 1-3", one commit and one DECISIONS entry per point. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. Point 2, first half: the command guard reads text as bash, zsh, dash and PowerShell do; `harness/global/shell-parser.mjs` is at its size limit.
+- 2026-12-22, owner's "Одобряю пункты 1-3", one commit and one DECISIONS entry per point. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. Point 2, first half: the command guard reads text as bash, zsh, dash and PowerShell do; `harness/global/shell-parser.mjs` is at its size limit. Point 3 (2026-12-23): the sandbox gives a command the new files it names, its own `/tmp` and loopback (Linux).
 
 ## 🔄 In progress
-- Points 1–3, not done yet: the second half of point 2 (loops, `PYTHONPATH` and `NODE_OPTIONS`, `find` exclusions, the session scratchpad) and point 3 (sandbox). 7e9c7d3 and 7dd2a51 had no independent review (BACKLOG).
+- Points 1–3: the second half of point 2 is left (loops, `PYTHONPATH` and `NODE_OPTIONS`, `find` exclusions, the session scratchpad). None of the three commits had an independent review (BACKLOG).
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
@@ -32,7 +32,7 @@ Updated: 2026-12-23
 - No Windows/macOS/Antigravity/Cursor/Flutter in this container: Windows/macOS are checked only in CI; the rest is simulated or marked unverified. Codex runs here from npm against a local mock model.
 
 ## 🚫 Dead ends (ruled out)
-- `Permission denied` in `/tmp`: the sandbox (`node -e`, scripts outside the repo). Split calls.
+- `Permission denied` in `/tmp`: the sandbox. Name the path in the command, or split the call.
 - Reading `~/.agent-harness` is refused by design.
 - Guard editing its own checks: definition first, then the call. Locked anyway: the owner runs `git checkout <commit> -- <file>` in their own terminal.
 - A path in a pending DECISIONS entry counts as approval, even in "not changed": name only the paths you change.

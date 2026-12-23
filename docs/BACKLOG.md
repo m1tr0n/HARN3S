@@ -91,6 +91,6 @@
 - [ ] Interactive-only code strings (`complete -C`, `bind -x`) are not read; they do not run in the agent's non-interactive shell. `getopts`, `mapfile` and `wait -p` with `'a[x]'` were checked in bash 5.2 and run nothing.
 
 ## Review report 2026-12-22 (owner's "Одобряю пункты 1-3")
-- [ ] No independent review of 7e9c7d3 (Codex) and 7dd2a51 (reading commands): the session's reviewer budget of 2 was used before them. Checked instead: tests written first, stub programs in five real shells, PowerShell's own parser, real git, and 19,214 recorded commands decided before and after. Run the `reviewer` agent on `72ea064..7dd2a51` in a new session.
+- [ ] No independent review of 7e9c7d3 (Codex), 7dd2a51 (reading commands) and the sandbox commit of 2026-12-23: the session's reviewer budget of 2 was used before them. Checked instead: tests written first, stub programs in five real shells, PowerShell's own parser, real git, 19,214 recorded commands decided before and after, and usual commands run with and without the sandbox. Run the `reviewer` agent on each of these commits in a new session.
 - [ ] Second half of point 2: one-line loops and conditions run in the kernel sandbox instead of being refused; `PYTHONPATH` with project folders and `NODE_OPTIONS` with limits are allowed; a `find` exclusion is not a read; Write and Edit reach the session scratchpad.
-- [ ] Point 3, sandbox: files a command creates in the repository root, a `/tmp` of its own with the script the command names, connections inside the machine, and the silent stop of `scripts/sandbox-run.mjs` after 60 seconds.
+- [x] Point 3, sandbox (2026-12-23, DECISIONS "Sandbox: files the command names…"): new files the command names, a `/tmp` of its own, loopback, the time limit.
