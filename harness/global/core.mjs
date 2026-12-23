@@ -131,7 +131,8 @@ export function loadProtectedPaths(root) {
 // --- 2. Secrets Classification ----------------------------------------------
 
 const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
-const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?|\.cargo\/credentials(?:\.toml)?|\.terraform\.d\/credentials\.tfrc\.json|\.config\/gcloud\/(?:application_default_credentials\.json|credentials\.db|access_tokens\.db)|proc\/(?:self|thread-self|\d+)\/environ)$/i;
+// For text in small letters: under the flag `i` a class like `[^/]` makes V8 pair all letters of Unicode, and every hook is a new process.
+const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?|\.cargo\/credentials(?:\.toml)?|\.terraform\.d\/credentials\.tfrc\.json|\.config\/gcloud\/(?:application_default_credentials\.json|credentials\.db|access_tokens\.db)|proc\/(?:self|thread-self|\d+)\/environ)$/;
 const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
 
 /** Strips Windows NTFS Alternate Data Stream suffixes (`::$DATA`, `:stream`) and trailing dots/spaces on every path segment while preserving drive letters and `.`/`..`. */
@@ -280,7 +281,7 @@ export function isSecretPath(raw) {
   }
   const base = path.posix.basename(norm);
   if (/\.json$/i.test(base) && SAFE_ENV_SUFFIX.test(base.slice(0, -5))) return false;
-  return SECRET_PATH_RE.test(norm);
+  return SECRET_PATH_RE.test(norm.toLowerCase());
 }
 
 /**
@@ -307,15 +308,15 @@ const normalizeRelative = (raw) => { const s = String(raw ?? "").replace(/\\/g, 
 const GIT_INTERNAL_RE = /^\.git\/(?:hooks(?:\/.*)?|config|info(?:\/.*)?)$/i;
 const DOTNET_IO_RE = /\[(?:System\.)?IO\.(?:File|Directory|FileInfo|DirectoryInfo|StreamReader|StreamWriter)\]::\w+|New-Object\s+(?:-\w+\s+)*(?:System\.)?IO\./i;
 // PowerShell / .NET APIs that run code or start processes the guard cannot read (DECISIONS 2026-12-14):
-// script blocks and runspaces, invoke methods, Process.Start, Add-Type, reflection, VB Shell, COM, WMI/CIM.
+// script blocks and runspaces, invoke methods, Process.Start, Add-Type, reflection, VB Shell, COM, WMI/CIM. For text in small letters.
 const PS_DYNAMIC_CODE_RE = new RegExp([
-  String.raw`\[\s*(?:System\.)?(?:Management\.Automation\.)?(?:ScriptBlock|PowerShell|RunspaceFactory|Runspaces\.\w+)\s*\]`,
-  String.raw`\.(?:NewScriptBlock|InvokeScript|Invoke|InvokeReturnAsIs|InvokeMember|InvokeWithContext)\s*\(`,
-  String.raw`Diagnostics\.Process`, String.raw`\bAdd-Type\b`, String.raw`VisualBasic\.Interaction`,
-  String.raw`\[\s*(?:System\.)?(?:Reflection\.Assembly|Activator|AppDomain|Type|Runtime\.InteropServices\.Marshal)\s*\]`,
-  String.raw`[.:]GetType\s*\(`, String.raw`-as\s*\[\s*(?:System\.)?type\s*\]`, String.raw`-ComObject\b`,
-  String.raw`\bWin32_Process\b`, String.raw`\bInvoke-(?:Wmi|Cim)Method\b`, String.raw`\[\s*wmiclass\s*\]`,
-].join("|"), "i");
+  String.raw`\[\s*(?:system\.)?(?:management\.automation\.)?(?:scriptblock|powershell|runspacefactory|runspaces\.\w+)\s*\]`,
+  String.raw`\.(?:newscriptblock|invokescript|invoke|invokereturnasis|invokemember|invokewithcontext)\s*\(`,
+  String.raw`diagnostics\.process`, String.raw`\badd-type\b`, String.raw`visualbasic\.interaction`,
+  String.raw`\[\s*(?:system\.)?(?:reflection\.assembly|activator|appdomain|type|runtime\.interopservices\.marshal)\s*\]`,
+  String.raw`[.:]gettype\s*\(`, String.raw`-as\s*\[\s*(?:system\.)?type\s*\]`, String.raw`-comobject\b`,
+  String.raw`\bwin32_process\b`, String.raw`\binvoke-(?:wmi|cim)method\b`, String.raw`\[\s*wmiclass\s*\]`,
+].join("|"));
 // Quoted text is data: PowerShell quoting (no `\` escapes, typographic quotes) ends a string earliest.
 const PS_QUOTED_RE = /['‘’‚‛][^'‘’‚‛]*['‘’‚‛]|["“”„][^"“”„]*["“”„]/g;
 const PS_WRITE_BINS = new Set([
@@ -1150,7 +1151,7 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
   if (/\$\(|`/.test(rawBin || firstReal || "") && !endsTest(part, mode)) {
     return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: "the command name is computed at run time (`$(…)` or backticks), so the harness cannot tell what runs; write the command out" };
   }
-  if (PS_DYNAMIC_CODE_RE.test(deobfuscatePsToken(part).replace(PS_QUOTED_RE, "''"))) {
+  if (PS_DYNAMIC_CODE_RE.test(deobfuscatePsToken(part).replace(PS_QUOTED_RE, "''").toLowerCase())) {
     return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: "a PowerShell/.NET call that runs code or starts a process (script block, invoke method, Process.Start, Add-Type, reflection, COM, WMI) hides what runs; write the command out" };
   }
   if (!bin && !unwrapped.envSplitCmd && firstReal && baseBin(firstReal) === "env") return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "printing the whole environment exposes tokens and keys; print the one non-secret variable you need" };
@@ -1403,7 +1404,8 @@ export function classifyCommandRefusal(command, options = {}) {
  * project as instructions, so guard-bash adds a note (not a refusal: vendoring and tests clone into the tree).
  */
 export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
-  if (!root) return null;
+  // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.
+  if (!root || !/clone|tar|unzip/i.test(command)) return null;
   const base = path.resolve(root);
   let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
   const inside = (dir) => {

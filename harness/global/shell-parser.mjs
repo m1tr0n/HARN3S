@@ -318,13 +318,13 @@ function readShell(text, mode) {
   return { nodes, conds, cuts, comments, heredocs, open, unsure, glob: glob && !dash, deep: stack.length > MAX_FRAMES };
 }
 
-const PS_KEYWORD_RE = /(?:return|throw|exit)(?=[\s\u0085&(),;{|}]|$)/iy;
-// A PowerShell statement that begins so is an expression; any other is a command.
-const PS_EXPRESSION_RE = new RegExp(String.raw`[@([,${PS_DQ}${PS_SQ}]|\$[\p{L}\p{Nd}_?:$^({]|!(?![\p{L}_\d.])|\+(?![=\d.])|[-\u2013-\u2015](?:(?![\p{L}_?=\d.])|(?:b?not|join|[ci]?split)(?![\p{L}_]))`
+const PS_KEYWORD_RE = /(?:return|throw|exit)(?=[\s\u0085&(),;{|}]|$)/iy, PS_HERE_RE = /^@["“”„'‘’‚‛][^\S\r\n]*(?:\r\n?|\n)/, PS_REDIRECTION_RE = /[1-6*]>&[12]|[1-6*]?>>?/y;
+// Built on first use: only PowerShell text needs them, and `\p{L}` costs time. A statement that begins as PS_EXPRESSION_RE is an expression, any other a command.
+const late = (source, flags) => { let re; return () => (re ??= new RegExp(source, flags)); };
+const PS_EXPRESSION_RE = late(String.raw`[@([,${PS_DQ}${PS_SQ}]|\$[\p{L}\p{Nd}_?:$^({]|!(?![\p{L}_\d.])|\+(?![=\d.])|[-\u2013-\u2015](?:(?![\p{L}_?=\d.])|(?:b?not|join|[ci]?split)(?![\p{L}_]))`
   + String.raw`|[!+\-\u2013-\u2015]?(?:0x[\da-f]*|0b[01]+|(?:\d+(?:\.(?!\.)\d*|(?!\.(?!\.)))|\.\d+)(?:e[+-]?\d+)?)(?:u?[slyn]|[ud])?(?:[kmgtp]b)?(?=[\s\u0085!#%&()*+,\-./;<=>\]{|}]|$)`, "iuy");
-const PS_HERE_RE = /^@["“”„'‘’‚‛][^\S\r\n]*(?:\r\n?|\n)/, PS_REDIRECTION_RE = /[1-6*]>&[12]|[1-6*]?>>?/y;
-const PS_MEMBER_RE = /\??[.[]|::/y, PS_PARAMETER_RE = /[-\u2013-\u2015][\p{L}_?]/uy, PS_NAME_RE = /[\p{L}\p{Nd}_?:]/u, PS_AT_RE = /[({$^\p{L}\p{Nd}_?:]/u;
-const PS_LABEL_RE = /:[\p{L}_][\p{L}\p{Nd}_]*[^\s\u0085&(),;{|}]?/uy, PS_CALLED_RE = new RegExp(`[\\s$({${PS_DQ}${PS_SQ}]`);
+const PS_MEMBER_RE = /\??[.[]|::/y, PS_CALLED_RE = new RegExp(`[\\s$({${PS_DQ}${PS_SQ}]`), PS_NAME_RE = late(String.raw`[\p{L}\p{Nd}_?:]`, "u"), PS_AT_RE = late(String.raw`[({$^\p{L}\p{Nd}_?:]`, "u");
+const PS_PARAMETER_RE = late(String.raw`[-\u2013-\u2015][\p{L}_?]`, "uy"), PS_LABEL_RE = late(String.raw`:[\p{L}_][\p{L}\p{Nd}_]*[^\s\u0085&(),;{|}]?`, "uy");
 
 // Reads `text` for PowerShell: its own quotes and escape character, block comments, here-strings, no heredocs. `invalid`:
 // PowerShell parses the whole text before it runs any of it, and does not accept `<` at the start of a word, an `@`
@@ -406,13 +406,13 @@ function readPowerShell(text) {
     // Behind a member they may start something new even here.
     if (!starts && shape === "member" && (comment || here || c === ">" || (c === "$" && d === "(") || (c === "`" && /[\r\n]/.test(d ?? "")))) unsure = true;
     comma = idle = false;
-    if (c === "@" && starts && !here && !PS_AT_RE.test(d ?? "")) invalid = true;
+    if (c === "@" && starts && !here && !PS_AT_RE().test(d ?? "")) invalid = true;
     const heads = Boolean(begin) || called;
     called = false;
     if (begin) {
       const keyword = begin === "statement" ? execAt(PS_KEYWORD_RE, text, i)?.[0] : null;
       if (keyword) { i += keyword.length; begin = "value"; continue; }
-      args = begin === "command" || !execAt(PS_EXPRESSION_RE, text, i);
+      args = begin === "command" || !execAt(PS_EXPRESSION_RE(), text, i);
       begin = "";
     } else if (c === "=" && !args) { begin = "statement"; word = -1; i++; continue; }
     // Words of their own: `]`, `@$` before a bracket, `<` as the name of a command, and the dot of `. $x` and `."x"`,
@@ -423,7 +423,7 @@ function readPowerShell(text) {
       continue;
     }
     // The character after `:name` is only a character, even a quote.
-    const label = args && word < 0 && c === ":" ? execAt(PS_LABEL_RE, text, i)?.[0] : null;
+    const label = args && word < 0 && c === ":" ? execAt(PS_LABEL_RE(), text, i)?.[0] : null;
     if (label) { word = i; shape = ""; i += label.length; continue; }
     const redirection = starts ? execAt(PS_REDIRECTION_RE, text, i)?.[0] : null;
     // The name of the file is read as an argument is, behind an expression as well.
@@ -468,11 +468,11 @@ function readPowerShell(text) {
     }
     if (word < 0) {
       word = i;
-      shape = after === i && execAt(PS_MEMBER_RE, text, i) ? "member" : args && execAt(PS_PARAMETER_RE, text, i) ? "parameter" : c === "$" || c === "@" ? "variable" : "";
+      shape = after === i && execAt(PS_MEMBER_RE, text, i) ? "member" : args && execAt(PS_PARAMETER_RE(), text, i) ? "parameter" : c === "$" || c === "@" ? "variable" : "";
     } else if (shape === "parameter") {
       // The value of `-name:value` is a word of its own; `-name.x` and `-name[x` are two words.
       if (/[:.[]/.test(c)) { word = -1; if (c === ":") i++; continue; }
-    } else if (shape === "variable") shape = execAt(PS_MEMBER_RE, text, i) ? "member" : PS_NAME_RE.test(c) ? shape : "";
+    } else if (shape === "variable") shape = execAt(PS_MEMBER_RE, text, i) ? "member" : PS_NAME_RE().test(c) ? shape : "";
     // In the name of a parameter a backtick and `$` are characters like any other; `$$`, `$^` and `$?` are variables.
     if (shape === "parameter") i++;
     else if (c === "$" && d === "{") i = braced(i);

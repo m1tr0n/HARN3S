@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import { handle as handleAgy } from "../.claude/hooks/agy-adapter.mjs";
 import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
 import { decideHost, render, toChecks } from "../.claude/hooks/host-adapter.mjs";
-import { classifyCommandRefusal, decisionCoversPath, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
+import { classifyCommandRefusal, decisionCoversPath, isSecretPath, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
 
 const ROOT = process.cwd();
 // A protected root document that no pending DECISIONS entry names (see tests/audit-fixes.test.mjs).
@@ -329,6 +329,18 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
     // cmd.exe has no `#` comment; PowerShell has more quotes than bash.
     assert.equal(ruleOf(`cmd /c "echo x # & ${RESET}"`, { ps: false }), "GIT_RESET_HARD");
     assert.equal(ruleOf(`Write-Output “ # ”; ${RESET}`), "GIT_RESET_HARD");
+  });
+
+  it("finds the paths of secrets and the .NET calls that run code in capital letters too", () => {
+    // The last one starts with the Kelvin sign, a capital `k` that is not the one of ASCII.
+    for (const file of ["~/.aws/credentials", "~/.AWS/Credentials", "~/.Docker/CONFIG.json", "x/Service-Account-Prod.JSON", "a.TFVARS", "/PROC/self/environ", "~/.\u212aube/config"]) {
+      assert.equal(isSecretPath(file), true, file);
+    }
+    for (const file of ["~/.AWS/cli/a", "docs/Service-Account.md", "x/Credentials.jsonx", "KUBE/Config"]) assert.equal(isSecretPath(file), false, file);
+    for (const call of ["[scriptblock]::create('ls')", "[System.Management.Automation.SCRIPTBLOCK]::Create('ls')", "ADD-TYPE -Path a.cs", "[activator]::CreateInstance('x')", "New-Object -COMOBJECT x"]) {
+      assert.equal(ruleOf(call), "DYNAMIC_COMMAND", call);
+    }
+    for (const call of ["Write-Output 'ADD-TYPE'", "Get-Content activator.txt"]) assert.equal(ruleOf(call), null, call);
   });
 
   it("stays fast on text whose quotes never close", () => {

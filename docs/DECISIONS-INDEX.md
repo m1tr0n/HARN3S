@@ -100,3 +100,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-23 — Command guard on Windows: an unquoted path with backslashes is judged as the path it means · active · `.claude/hooks/guard-bash.mjs`, `docs/DECISIONS.md`
 - 2026-12-23 — Sandbox: heredocs where it has no /tmp of its own · active · `docs/DECISIONS.md`, `harness/global/shell-parser.mjs`, `scripts/sandbox-run.mjs`
 - 2026-12-23 — Command guard: rules and usual forms the new reading had lost · active · `.claude/hooks/guard-bash.mjs`, `docs/DECISIONS.md`, `harness/global/core.mjs`, `harness/global/shell-parser.mjs`
+- 2026-12-23 — Command guard: the first decision of a new process is fast again · active · `docs/DECISIONS.md`, `harness/global/core.mjs`, `harness/global/shell-parser.mjs`

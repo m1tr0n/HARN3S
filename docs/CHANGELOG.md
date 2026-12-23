@@ -28,6 +28,7 @@
 - On Windows an unquoted path with backslashes (`echo x > docs\PROTECTED.txt`) is judged as the path it means as well as the one bash makes of it (2026-12-23).
 ### Changed
 - The tables and glob helpers that only `core.mjs` uses moved there from `shell-parser.mjs`, which is now as long as a file here may be. The unused export `writeRefusalFor` of `core.mjs` is gone.
+- The Bash guard takes about 3 ms longer for each command than the version before (median 40 ms over a bare `node` start instead of 37 ms on the Linux test machine, 2026-12-23).
 ### Tests
 - `tests/fixtures/shell-reading.json`: 707 commands that a real shell runs as a destructive git command, and 51 that look like one and are not.
 
