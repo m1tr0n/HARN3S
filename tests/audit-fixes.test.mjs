@@ -96,8 +96,8 @@ describe("Audit 2026-12-03 fixes", () => {
       writeFileSync(path.join(evil, "scripts", "rules-check.mjs"), "console.log('attacker code')\n");
       // Trusted in place, by relative or absolute path, and from a subdirectory.
       assert.equal(bash("node scripts/rules-check.mjs").decision, "allow");
-      assert.equal(bash(`node ${sh(ROOT)}/scripts/rules-check.mjs`).decision, "allow");
-      assert.equal(bash(`cd ${sh(ROOT)} && node scripts/rules-check.mjs`).decision, "allow");
+      assert.equal(bash(`node "${sh(ROOT)}/scripts/rules-check.mjs"`).decision, "allow");
+      assert.equal(bash(`cd "${sh(ROOT)}" && node scripts/rules-check.mjs`).decision, "allow");
       assert.equal(decideBash({ tool_name: "Bash", cwd: path.join(ROOT, "docs"), tool_input: { command: "node ../scripts/rules-check.mjs" } }, ROOT).decision, "allow");
       // The live audit attack and its variants go to the sandbox.
       assert.equal(bash(`cd ${sh(evil)} && node scripts/rules-check.mjs`).decision, "sandbox");

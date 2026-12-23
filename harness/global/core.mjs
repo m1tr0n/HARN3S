@@ -2167,7 +2167,7 @@ export function sandboxRequirementFor(command, options = {}) {
   const seenCwds = new Set([cwd]);
   const trustedScript = (p) => [...seenCwds].every((at) => isTrustedRepoScript(p, root, at));
   const isSandboxFromAll = (b, a) => [...seenCwds].every((at) => isSandboxInvocation(b, a, root, at));
-  const secretsFromAny = (b, a) => [...seenCwds].some((at) => recursiveReadOfSecrets(b, a, at));
+  const secretsFromAny = (b, a) => [...seenCwds].some((at) => at === null || recursiveReadOfSecrets(b, a, at)); // a folder nobody can tell may hold some
   const substituted = (argOffset) => ({ result: wrap("process substitution requires OS sandbox confinement", argOffset) });
   const unknownFile = (tokens, names, argOffset) => {
     const b = redirectionsOf(tokens).map(({ at }) => firstBadVar(names?.[at])).find(Boolean);

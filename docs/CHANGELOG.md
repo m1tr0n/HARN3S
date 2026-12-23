@@ -8,6 +8,7 @@
 - Write and Edit may put a file into the scratchpad folder Claude Code makes for the session.
 - Arithmetic with variables (`$((i+1))`) is not refused in a command that runs in the sandbox.
 - A variable that a subshell or a skipped command may have set is known again once it is set again: `(b=node); b=bun; $b --version`.
+- `cd "$D" && grep -rn x .`: a search or an archive of a folder that only the running command knows goes to the sandbox. The guard failed on such a command and refused it.
 ### Security
 - Brace lists are read as bash reads them, in arrays and behind a `{}` inside a word too, and every word of a loop is judged like the same command written out.
 

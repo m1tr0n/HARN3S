@@ -123,7 +123,7 @@ describe("Codex on its real payloads (2026-12-22)", () => {
     const heredoc = (file, name = "apply_patch") => `${name} <<'PATCH'\n${update(file)}\nPATCH`;
     // The form Codex turns into an edit, alone or after `cd dir &&`.
     assert.deepEqual(shell(heredoc("src/app.js")), { allow: true });
-    assert.deepEqual(shell(`cd ${ROOT.replaceAll("\\", "/")} && ${heredoc("src/app.js").replace(" <<", "<<")}\n`), { allow: true });
+    assert.deepEqual(shell(`cd "${ROOT.replaceAll("\\", "/")}" && ${heredoc("src/app.js").replace(" <<", "<<")}\n`), { allow: true });
     assert.deepEqual(shell(heredoc("src/app.js", "applypatch")), { allow: true });
     assert.match(shell(heredoc(UNAPPROVED_DOC, "applypatch")).deny, /is protected/);
     assert.match(shell(`cd docs && ${heredoc("CONSTRAINTS.md")}`).deny, /docs\/CONSTRAINTS\.md is protected/);
@@ -505,7 +505,7 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
         // The code between single quotes reaches the shell that `find` or `xargs` starts as it stands, and what they put into a command is a file name or a value.
         "find . -name '*.js' -exec bash -c 'echo \"$1\"' _ {} \\;", "find . -name '*.md' -exec sh -c 'head -5 \"$1\"' _ {} \\;", "find . -name '*.md' -exec sh -c 'wc -l \"$@\"' _ {} +",
         "ls | xargs -I{} cat {}", "ls | xargs -I{} cp {} b/{}", "ls | xargs -I{} curl -s https://example.com/{}", "ls | xargs -I % sh -c 'echo %; head -3 % | sort'", "ls | xargs -I{} sh -c 'f={}; echo \"$f\"'",
-        "ls | xargs -n1 sh -c 'echo \"$1\"' _", "ls | xargs -n1 sh -c 'git log -1 -- \"$1\"' _", "ls | xargs -I{} git -C {} checkout main", "ls | xargs git -C a log", "ls | xargs git add", "ls | xargs -n2 sh -c 'cp \"$1\" \"$2\"' _", "ls | xargs -I{} sh -c 'wc -l \"$1\"' _ {}", "ls | xargs -I{} python3 -c 'print(\"{}\")'",
+        "ls | xargs -n1 sh -c 'echo \"$1\"' _", "ls | xargs -n1 sh -c 'git log -1 -- \"$1\"' _", "ls | xargs -I{} git -C {} checkout no-such-branch", "ls | xargs git -C a log", "ls | xargs git add", "ls | xargs -n2 sh -c 'cp \"$1\" \"$2\"' _", "ls | xargs -I{} sh -c 'wc -l \"$1\"' _ {}", "ls | xargs -I{} python3 -c 'print(\"{}\")'",
         "x=main; git log $x", "x=$(echo main); git log $x", "x=--soft; git reset $x", "x=a; x=b; ls $x", "set -- a b; ls \"$2\"", "read -r x <<< main; git log $x", "x=up; docker compose $x -d",
         "x=deploy; npx prisma migrate $x", "git push origin $(git branch --show-current)", "git add $(git diff --name-only)", "git reset $(git merge-base main HEAD)",
         "x=a; x=b > \"$x\"", "x=a; x=AGENTS.md echo hi > \"$x\"",
@@ -547,7 +547,7 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
       GIT_PUSH_UNKNOWN_REMOTE: ["git push --rep=https://example.com/x.git"],
       REMOTE_DESTROY: ["git push --del origin b", 'git push origin "$BRANCH:refs/heads/a"'],
       allow: [
-        "git config --get core.hooksPath", "git config core.hooksPath .githooks", "git config -f .gitmodules --get-regexp path", "git config --list", "git checkout --recurse-submodules main",
+        "git config --get core.hooksPath", "git config core.hooksPath .githooks", "git config -f .gitmodules --get-regexp path", "git config --list", "git checkout --recurse-submodules no-such-branch",
         "git log --all --oneline", "git diff --staged", "git diff --stat",
       ],
     };
@@ -717,7 +717,7 @@ describe("Loops run in the sandbox, and harmless commands pass (2026-12-23)", ()
       "outside the project": ["until [ -f /tmp/x/done ]; do sleep 1; done", "until grep -q ok ~/a.log; do sleep 1; done", "until grep -q ok \"$TMPDIR/a.log\"; do sleep 1; done", "while sleep 5; do tail -1 /var/tmp/a.log; done"],
       "writes to `.git`": [
         "git add src/{a,b}.js", "for f in a b; do git add $f; done", "if ! git diff --quiet; then git commit -m x; fi", "{ git add a && git commit -m x; } 2>&1 | tail -3", "if git stash; then npm test; fi",
-        "cd src && for m in a b; do git -c user.name=x commit -m $m; done", `cd ${ROOT.replaceAll("\\", "/")} && for b in a b; do git checkout -b $b; done`,
+        "cd src && for m in a b; do git -c user.name=x commit -m $m; done", `cd "${ROOT.replaceAll("\\", "/")}" && for b in a b; do git checkout -b $b; done`,
       ],
     };
     for (const [what, commands] of Object.entries(expected)) for (const command of commands) {
@@ -727,7 +727,7 @@ describe("Loops run in the sandbox, and harmless commands pass (2026-12-23)", ()
     }
     for (const command of [
       "npm run dev & until curl -s localhost:3000; do sleep 1; done; kill %1", "node src/a.js & p=$!; until curl -sf http://127.0.0.1:80/; do sleep 1; done; kill $p", "for h in a b; do rsync -a src/ $h/; done", "for f in gh curl; do echo $f; done",
-      "for f in a b; do git log -1 -- $f; done", "until [ -f src/a ]; do sleep 1; done", `until [ -f ${ROOT.replaceAll("\\", "/")}/src/a ]; do sleep 1; done`, "for i in 1 2; do sleep 1 > /dev/null; done", "for i in 1 2; do /usr/bin/env node -v; sleep 1; done",
+      "for f in a b; do git log -1 -- $f; done", "until [ -f src/a ]; do sleep 1; done", `until [ -f "${ROOT.replaceAll("\\", "/")}/src/a" ]; do sleep 1; done`, "for i in 1 2; do sleep 1 > /dev/null; done", "for i in 1 2; do /usr/bin/env node -v; sleep 1; done",
       "if [ -d /tmp/x ]; then ls /tmp/x; fi", "for p in a b; do npm run build -- $p; done",
       // Another repository inside the project may be written to there, and reading needs no lock.
       "for t in a b; do cd .scratch/$t && git init -q . && git add a; done", "for t in a; do git -C .scratch/$t add a; done", "for d in */; do (cd \"$d\" && git add a); done", "if git stash list | grep -q .; then git status; fi",
@@ -748,7 +748,7 @@ describe("Loops run in the sandbox, and harmless commands pass (2026-12-23)", ()
     check({
       allow: [
         "PYTHONPATH=src pytest", "PYTHONPATH=src pytest -q tests/a.py", "PYTHONPATH=. python -m pytest -q", "PYTHONPATH=src:lib python3 -m unittest a.b", "PYTHONPATH=src:$PYTHONPATH pytest", "PYTHONPATH=\"$PYTHONPATH:src\" pytest",
-        `PYTHONPATH=${here}/src:$PYTHONPATH pytest`, "PYTHONPATH=$PWD:$PWD/tests pytest", "PYTHONPATH=\"$(pwd)/src\" pytest", "export PYTHONPATH=$PYTHONPATH:$(pwd)/src", "export PYTHONPATH=src && pytest", "PYTHONPATH= pytest", "PYTHONPATH=${PYTHONPATH:+$PYTHONPATH:}src pytest",
+        `PYTHONPATH="${here}/src:$PYTHONPATH" pytest`, "PYTHONPATH=$PWD:$PWD/tests pytest", "PYTHONPATH=\"$(pwd)/src\" pytest", "export PYTHONPATH=$PYTHONPATH:$(pwd)/src", "export PYTHONPATH=src && pytest", "PYTHONPATH= pytest", "PYTHONPATH=${PYTHONPATH:+$PYTHONPATH:}src pytest",
         "cd src && PYTHONPATH=. pytest", "env PYTHONPATH=src pytest",
         "NODE_OPTIONS=--max-old-space-size=4096 npm run build", "NODE_OPTIONS='--max_old_space_size=4096 --no-warnings' npm run build", "export NODE_OPTIONS=--openssl-legacy-provider", "NODE_OPTIONS=\"$NODE_OPTIONS --experimental-vm-modules\" npm test",
       ],
@@ -779,6 +779,16 @@ describe("Loops run in the sandbox, and harmless commands pass (2026-12-23)", ()
         "grep x --exclude-from=.env a", "grep --exclude=a x .env", "tar --exclude=a -cf a.tar .env", "rsync --exclude a .env dst/", "tar -X .env -cf a.tar src", "cat --exclude=.env", "cat --exclude .env",
         "[ -f a ] > .env", "[ -f a ] < .env", "[ -f .env ] && cat .env", "[ -f \"$(cat .env)\" ]", "[[ $(<.env) == a ]]", "test -f a < .env",
       ],
+    });
+  });
+
+  it("confines a search through a folder nobody can tell, instead of failing on it", () => {
+    check({
+      sandbox: [
+        'cd "$D" && grep -rn x .', 'cd "$D"; grep -rn x src', 'cd "$(git rev-parse --show-toplevel)" && grep -rn x src', "cd - && rg -uu x", 'pushd "$D" && tar czf a.tgz .', 'cd "$D" && zip -r a.zip src',
+        `bash -c 'cd "$1" && grep -r x .' _ "$D"`,
+      ],
+      allow: ['cd "$D" && grep -n x a.txt', 'cd "$D" && rg x', 'cd "$D" && tar tzf a.tgz', 'cd "$D" && ls'],
     });
   });
 
