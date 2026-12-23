@@ -11,17 +11,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  baseBin, CMD_SWITCH_RE, consumeQuoteOrEscape, COPY_VALUE_FLAGS, DANGEROUS_ENV_VARS,
-  ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  GIT_FLAGS, JS_EVAL_BINS, NET_FETCH_BINS, parseCmdCli, parsePowerShellCli,
-  PIPE_CODEC_BINS, PIPE_INTERPRETER_BINS, rawWinTokens, READER_MUTATOR_BINS,
-  SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS,
-  splitShellPipeline, stripHeredocs, tokenizeShellArgs, TRUSTED_REPO_SCRIPTS,
-  unwrapCommandTokens, visitCommand, PARSE_LIMITS, commandBins,
-  findDynamicArithmetic, findDynamicArithmeticInText, globSegmentsToRegex, globToRegExp,
+  ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
+  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, hasProcessSubstitution, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
+  parsePowerShellCli, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
+  visitCommand, withoutSingleQuoted,
 } from "./shell-parser.mjs";
 
-export { extractBalancedSubshells, segments, splitShellPipeline, stripHeredocs, tokenizeShellArgs };
+export { extractBalancedSubshells, segments, tokenizeShellArgs };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
@@ -36,53 +32,17 @@ export const sandboxWrapDisabled = () => process.env.HARNESS_NO_SANDBOX_WRAP ===
 export const sandboxWrapDisabledReason = (why) => reasonFor(`this command needs the harness sandbox (${why}), but HARNESS_NO_SANDBOX_WRAP=1 switches the sandbox off, so it is not run at all`);
 export const SECRET_READ = "that file holds secrets (.env, private key, credentials); ask the owner for the specific non-secret configuration instead";
 
+const setOf = (words) => new Set(words.split(" "));
+/** The id of each refusal rule, under its own name. */
+const named = (ids) => Object.fromEntries(ids.split(" ").map((id) => [id, id]));
 export const REFUSAL_RULES = Object.freeze({
-  PIPE_CODEC_TO_INTERPRETER: "PIPE_CODEC_TO_INTERPRETER",
-  DANGEROUS_ENV_VAR: "DANGEROUS_ENV_VAR",
-  PROTECTED_SHELL_MUTATION: "PROTECTED_SHELL_MUTATION",
-  GIT_HOOKS_PATH_OVERRIDE: "GIT_HOOKS_PATH_OVERRIDE",
-  GIT_RESET_HARD: "GIT_RESET_HARD",
-  GIT_MERGE_NO_VERIFY: "GIT_MERGE_NO_VERIFY",
-  GIT_CLEAN_FORCE: "GIT_CLEAN_FORCE",
-  GIT_STASH_DROP: "GIT_STASH_DROP",
-  GIT_MASS_STAGE: "GIT_MASS_STAGE",
-  GIT_PUSH_NO_VERIFY: "GIT_PUSH_NO_VERIFY",
-  GIT_FORCE_PUSH: "GIT_FORCE_PUSH",
-  GIT_COMMIT_NO_VERIFY: "GIT_COMMIT_NO_VERIFY",
-  GIT_COMMIT_ALL: "GIT_COMMIT_ALL",
-  GIT_BRANCH_FORCE_DELETE: "GIT_BRANCH_FORCE_DELETE",
-  GIT_CHECKOUT_FORCE: "GIT_CHECKOUT_FORCE",
-  GIT_CHECKOUT_PROTECTED: "GIT_CHECKOUT_PROTECTED",
-  GIT_RESTORE_WORKTREE: "GIT_RESTORE_WORKTREE",
-  GIT_RESTORE_PROTECTED: "GIT_RESTORE_PROTECTED",
-  SANDBOX_FLAGS_INVALID: "SANDBOX_FLAGS_INVALID",
-  RECURSIVE_ROOT_DELETE: "RECURSIVE_ROOT_DELETE",
-  FIND_BULK_DELETE: "FIND_BULK_DELETE",
-  DESTRUCTIVE_DB_QUERY: "DESTRUCTIVE_DB_QUERY",
-  DOCKER_VOLUME_DESTROY: "DOCKER_VOLUME_DESTROY",
-  SECRET_FILE_READ: "SECRET_FILE_READ",
-  INLINE_PROTECTED_MUTATION: "INLINE_PROTECTED_MUTATION",
-  WRITE_OUTSIDE_WORKSPACE: "WRITE_OUTSIDE_WORKSPACE",
-  WRITE_GIT_INTERNAL: "WRITE_GIT_INTERNAL",
-  WRITE_SECRET_FILE: "WRITE_SECRET_FILE",
-  WRITE_PROTECTED_NO_DECISION: "WRITE_PROTECTED_NO_DECISION",
-  COMMAND_TOO_COMPLEX: "COMMAND_TOO_COMPLEX",
-  WRITE_PROTECTED_NOT_NAMED: "WRITE_PROTECTED_NOT_NAMED",
-  HOOKS_DISABLE: "HOOKS_DISABLE",
-  SANDBOX_WRAP_DISABLED: "SANDBOX_WRAP_DISABLED",
-  // Audit fix 7 (F23–F25, F27).
-  DYNAMIC_COMMAND: "DYNAMIC_COMMAND",
-  GIT_CONFIG_EXEC: "GIT_CONFIG_EXEC",
-  GIT_HISTORY_DESTROY: "GIT_HISTORY_DESTROY",
-  REMOTE_DESTROY: "REMOTE_DESTROY",
-  INFRA_DESTROY: "INFRA_DESTROY",
-  TRACKED_TREE_DELETE: "TRACKED_TREE_DELETE",
-  GIT_PUSH_UNKNOWN_REMOTE: "GIT_PUSH_UNKNOWN_REMOTE",
-  SECRET_ENV_READ: "SECRET_ENV_READ",
-  // Plan C9 (docs/PLAN-OPUS-5-5.md).
-  WRITE_BREAKS_HOOK: "WRITE_BREAKS_HOOK",
-  // Plan C8: sub-agents per session past HARNESS_MAX_SUBAGENTS (default 4).
-  SUBAGENT_LIMIT: "SUBAGENT_LIMIT",
+  ...named("GIT_RESET_HARD GIT_CLEAN_FORCE GIT_STASH_DROP GIT_MASS_STAGE GIT_COMMIT_ALL GIT_COMMIT_NO_VERIFY GIT_MERGE_NO_VERIFY GIT_PUSH_NO_VERIFY"),
+  ...named("GIT_FORCE_PUSH GIT_PUSH_UNKNOWN_REMOTE GIT_BRANCH_FORCE_DELETE GIT_HISTORY_DESTROY GIT_CHECKOUT_FORCE GIT_CHECKOUT_PROTECTED"),
+  ...named("GIT_RESTORE_WORKTREE GIT_RESTORE_PROTECTED GIT_HOOKS_PATH_OVERRIDE GIT_CONFIG_EXEC"),
+  ...named("RECURSIVE_ROOT_DELETE FIND_BULK_DELETE TRACKED_TREE_DELETE DESTRUCTIVE_DB_QUERY DOCKER_VOLUME_DESTROY REMOTE_DESTROY INFRA_DESTROY"),
+  ...named("SECRET_FILE_READ SECRET_ENV_READ PROTECTED_SHELL_MUTATION INLINE_PROTECTED_MUTATION HOOKS_DISABLE DANGEROUS_ENV_VAR"),
+  ...named("COMMAND_TOO_COMPLEX DYNAMIC_COMMAND PIPE_CODEC_TO_INTERPRETER SANDBOX_FLAGS_INVALID SANDBOX_WRAP_DISABLED SUBAGENT_LIMIT"),
+  ...named("WRITE_OUTSIDE_WORKSPACE WRITE_GIT_INTERNAL WRITE_SECRET_FILE WRITE_PROTECTED_NO_DECISION WRITE_PROTECTED_NOT_NAMED WRITE_BREAKS_HOOK"),
 });
 
 // --- 1. Atomic Persistence & File Locking -----------------------------------
@@ -267,6 +227,18 @@ const SECRET_GLOB_PROBES = [
   ...[".aws/credentials", ".aws/config", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml",
     ".claude/.credentials.json", ".agent-harness/state.json"].map((p) => [p, "d"]),
 ];
+
+/** Regex source for a shell glob. */
+const globSource = (glob) => glob.replace(/\[([\s\S][^\]]*)\]|[*?.+^${}()|\\/[\]]/g, (c, set) =>
+  (set ? `[${set.replace(/^!/, "^").replace(/\\/g, "\\\\")}]` : { "*": "[^/]*", "?": "[^/]" }[c] ?? `\\${c}`));
+
+/** Regex source for glob path segments; a `**` segment spans directories. */
+const globSegmentsToRegex = (segs) => segs.map((seg) => (seg === "**" ? ".*" : globSource(seg))).join("/");
+
+/** Case-insensitive RegExp for a whole shell glob; an invalid class such as `[z-a]` matches literally, as in the shell. */
+function globToRegExp(glob) {
+  try { return new RegExp(`^${globSource(glob)}$`, "i"); } catch { return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "i"); }
+}
 
 /** True when a glob argument (`.en*`, `.e?v`, `*.pe?`, `.aws/cred*`) could expand to a secret file. */
 export function globMayMatchSecret(raw) {
@@ -643,21 +615,13 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
     return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || bulkHomeDirHit(dst, cwd);
   }
   if (bin === "git") {
-    let at = cwd, i = 0;
-    const home = os.homedir().replace(/\\/g, "/");
-    for (; i < args.length && args[i].startsWith("-"); i++) {
-      const a = args[i];
-      if (a === "-C" && args[i + 1] !== undefined) {
-        const dir = expandHomePath(args[++i].replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
-        at = at ? path.resolve(at, dir) : path.resolve(dir);
-      } else if (!a.includes("=") && GIT_FLAGS.global.has(a)) i++;
-    }
-    if (args[i] !== "clone") return null;
-    return firstHit(args.slice(i + 1).filter((a) => !a.startsWith("-")), at) || dirHit(at);
+    const git = readGitCommand(args, cwd);
+    return git.args[0] === "clone" ? firstHit(git.args.slice(1).filter((a) => !a.startsWith("-")), git.at) || dirHit(git.at) : null;
   }
   return null;
 }
 
+const COPY_VALUE_FLAGS = setOf("-t --target-directory -S --suffix");
 function parseCopyTargets(args) {
   let targetDir = null;
   const positional = [];
@@ -726,7 +690,7 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
     for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
     return null;
   };
-  for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?)$/.test(tokens[i])) { const h = hitOf(tokens[i + 1]); if (h) return h; }
+  for (const { op, target } of redirectionsOf(tokens)) { const h = op.includes(">") ? hitOf(target) : null; if (h) return h; }
   const { bin, args } = unwrapped;
   if (!bin) return null;
   const psBin = deobfuscatePsToken(bin);
@@ -827,17 +791,21 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
   return null;
 }
 
-function normalizeGitSubcommand({ bin, args }) {
-  if (bin !== "git") return null;
-  let idx = 0;
+/** The options of these subcommands that take the next word. */
+const GIT_FLAGS = {
+  commit: setOf("-m -F -C -c -t --message --file --reuse-message --reedit-message --template --author --date --cleanup --fixup --squash --pathspec-from-file"),
+  checkout: setOf("-U --unified --conflict --pathspec-from-file"), switch: setOf("--conflict"),
+};
+/** The words behind git's own options, the settings given there with `-c` or `--config-env`, and the folder `-C` leads to from `cwd`. */
+function readGitCommand(args, cwd = null) {
   const overrides = [];
-  while (idx < args.length && args[idx].startsWith("-")) {
-    const flag = args[idx];
-    if (flag === "-c" && args[idx + 1]) { overrides.push(args[idx + 1]); idx += 2; }
-    else if (flag.startsWith("-c") && flag.length > 2) { overrides.push(flag.slice(2)); idx++; }
-    else idx += (!flag.includes("=") && GIT_FLAGS.global.has(flag)) ? 2 : 1;
+  let i = 0, at = cwd;
+  for (; args[i]?.startsWith("-"); i++) {
+    const flag = args[i], attached = /^(?:-c|--config-env=)([\s\S]+)$/.exec(flag)?.[1], value = attached ?? (GIT_VALUE_FLAGS.has(flag) ? args[++i] : undefined);
+    if (value && (attached || flag === "-c" || flag === "--config-env")) overrides.push(value);
+    if (value !== undefined && flag === "-C") at = path.resolve(at ?? "", expandHomePath(value.replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, os.homedir().replace(/\\/g, "/")));
   }
-  return idx < args.length || overrides.length > 0 ? { args: args.slice(idx), overrides } : null;
+  return { args: args.slice(i), overrides, at };
 }
 
 const isTreeWildcard = (w) => w === ":/" || new Set([".", "..", "*"]).has(w.replace(/\\/g, "/").replace(/\/+$/, ""));
@@ -858,6 +826,12 @@ const gitExecKeyRefusal = (key, value) =>
     ? { ruleId: REFUSAL_RULES.GIT_CONFIG_EXEC, reason: `git config key \`${key}\` makes git run a program or redirect a command; set it by hand if it is really needed` }
     : null;
 const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "-l", "--list", "--get-urlmatch", "get", "list"]);
+// Newer git has subcommands (`git config unset <key>`); options stand in front of the key, behind a subcommand too.
+const GIT_CONFIG_VERB_RE = /^(?:list|get|set|add|edit|unset|(?:rename|remove)-section)$/, GIT_CONFIG_VALUE_FLAGS = new Set(["-f", "--file", "--blob", "-t", "--type", "--default", "--comment", "--value", "--url"]);
+/** The long options the rules below look for. git takes the beginning of one for the whole: `--har` is `--hard`. */
+const GIT_LONG = ("--hard --force --no-verify --all --update --delete --discard-changes --mirror --prune --keep --merge --stdin --apply --repo "
+  + "--expire --expire-unreachable --unset --remove-section --rename-section").split(" ");
+const wholeGitOption = (w) => { const name = /^--\w[\w-]*/.exec(w)?.[0]; return name ? (GIT_LONG.find((o) => o.startsWith(name)) ?? name) + w.slice(name.length) : w; };
 const GIT_SECRET_KEY_RE = /credential|extraheader|token|password|passwd|secret/i;
 
 const PUSH_VALUE_FLAGS = new Set(["--repo", "--receive-pack", "--exec", "-o", "--push-option"]);
@@ -922,7 +896,7 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
   }
   const git = parsedGit.args;
   if (git.length === 0) return null;
-  const sub = git[0]?.toLowerCase(), rest = git.slice(1), restLower = rest.map((w) => w.toLowerCase());
+  const sub = git[0]?.toLowerCase(), rest = git.slice(1).map(wholeGitOption), restLower = rest.map((w) => w.toLowerCase());
   for (const [name, pred, ruleId, reason] of GIT_SIMPLE_RULES) if (sub === name && pred(restLower)) return { ruleId, reason };
   if (sub === "push") {
     if (restLower.includes("--no-verify")) return { ruleId: REFUSAL_RULES.GIT_PUSH_NO_VERIFY, reason: "`--no-verify` bypasses verification hooks" };
@@ -948,10 +922,13 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
   }
   if (sub === "gc" && restLower.some((w) => w === "--prune=now" || w === "--prune=all")) return { ruleId: REFUSAL_RULES.GIT_HISTORY_DESTROY, reason: "`git gc --prune=now` deletes unreachable commits immediately" };
   if (sub === "config") {
-    const reading = restLower.some((w) => GIT_CONFIG_READ_FLAGS.has(w));
-    const pos = rest.filter((w) => !w.startsWith("-") && !["set", "add", "unset"].includes(w.toLowerCase()));
-    if (reading && pos.some((w) => GIT_SECRET_KEY_RE.test(w))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "reading credential settings from git config can print tokens" };
-    if (!reading && pos.length >= 1) { const why = gitExecKeyRefusal(pos[0], pos[1]); if (why) return why; }
+    let at = 0;
+    while (rest[at]?.startsWith("-") || GIT_CONFIG_VERB_RE.test(rest[at] ?? "")) at += GIT_CONFIG_VALUE_FLAGS.has(rest[at]) ? 2 : 1;
+    const flags = restLower.slice(0, at), [key = "", value] = rest.slice(at), reading = flags.some((w) => GIT_CONFIG_READ_FLAGS.has(w));
+    if (reading) return rest.slice(at).some((w) => GIT_SECRET_KEY_RE.test(w)) ? { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "reading credential settings from git config can print tokens" } : null;
+    if (/^core(?:\.hookspath)?$/i.test(key) && flags.some((w) => /^(?:--)?(?:unset|(?:remove|rename)-section)/.test(w))) return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "unsetting `core.hooksPath` disables the repository pre-commit guard" };
+    if (/^core\.hookspath$/i.test(key) && value !== undefined && value !== ".githooks") return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "changing `core.hooksPath` away from `.githooks` disables pre-commit enforcement" };
+    return gitExecKeyRefusal(key, value);
   }
   if (sub === "show" || sub === "cat-file") {
     // `git show HEAD:.env` prints a secret file from history (audit F25).
@@ -974,13 +951,6 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
   }
   if (sub === "branch" && (rest.includes("-D") || restLower.some((w) => /^-[a-z]*d[a-z]*f|^-[a-z]*f[a-z]*d/.test(w)) || (restLower.some((w) => w === "-d" || w === "--delete") && restLower.some((w) => w === "-f" || w === "--force")))) {
     return { ruleId: REFUSAL_RULES.GIT_BRANCH_FORCE_DELETE, reason: "`git branch -D` deletes an unmerged branch" };
-  }
-  if (sub === "config" && restLower.includes("core.hookspath")) {
-    if (restLower.some((w) => w.startsWith("--unset") || w === "--remove-section")) return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "unsetting `core.hooksPath` disables the repository pre-commit guard" };
-    if (!restLower.some((w) => w === "--get" || w === "--get-all" || w === "-l" || w === "--list")) {
-      const pos = rest.filter((w) => !w.startsWith("-")), kIdx = pos.findIndex((w) => w.toLowerCase() === "core.hookspath");
-      if (kIdx !== -1 && pos.length > kIdx + 1 && pos[kIdx + 1] !== ".githooks") return { ruleId: REFUSAL_RULES.GIT_HOOKS_PATH_OVERRIDE, reason: "changing `core.hooksPath` away from `.githooks` disables pre-commit enforcement" };
-    }
   }
   // Audit F37: paths read from a file cannot be checked against docs/PROTECTED.txt.
   const fromFileRule = { rm: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, stash: REFUSAL_RULES.GIT_RESTORE_PROTECTED, restore: REFUSAL_RULES.GIT_RESTORE_PROTECTED, checkout: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED }[sub];
@@ -1138,16 +1108,17 @@ function checkPsEncodedCommandRefusal(bin, args) {
   return null;
 }
 
-function checkDangerousEnv(tokens, { bin, args, argOffset }) {
-  const list = [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args.filter((a) => !a.startsWith("-")) : [])];
-  for (const tok of list) {
-    const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(tok);
-    if (m && (DANGEROUS_ENV_VARS.has(m[1]) || GIT_EXEC_ENV_RE.test(m[1]))) return { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${m[1]}\` bypasses sandbox, git hooks or preloads untrusted code` };
-  }
-  return null;
+/** The names a command sets: those assigned in front of it and those given to `export`, `declare` and the like. */
+const assignedNames = (tokens, { bin, args, argOffset }) =>
+  [...tokens.slice(0, bin ? argOffset - 1 : argOffset), ...(ENV_DECL_BINS.has(bin) ? args : [])].filter((t) => /^\w[^=]*=/.test(t)).map((t) => /^\w+/.exec(t)[0]);
+
+const DANGEROUS_ENV_VARS = setOf("HARNESS_FORCE_USERSPACE_SANDBOX NODE_OPTIONS BASH_ENV ENV SHELLOPTS PYTHONPATH LD_PRELOAD LD_LIBRARY_PATH GIT_SSH_COMMAND GIT_ASKPASS");
+function checkDangerousEnv(tokens, unwrapped) {
+  const name = assignedNames(tokens, unwrapped).find((n) => DANGEROUS_ENV_VARS.has(n) || GIT_EXEC_ENV_RE.test(n));
+  return name ? { ruleId: REFUSAL_RULES.DANGEROUS_ENV_VAR, reason: `setting \`${name}\` bypasses sandbox, git hooks or preloads untrusted code` } : null;
 }
-// `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` inject any git config, including hooks and programs (audit F27).
-const GIT_EXEC_ENV_RE = /^GIT_(?:CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d+|VALUE_\d+)|CONFIG|SSH|EXTERNAL_DIFF|PROXY_COMMAND|EXEC_PATH|TEMPLATE_DIR)$/;
+// `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` inject any git config, including hooks and programs (audit F27); `BASH_FUNC_name%%` holds a function.
+const GIT_EXEC_ENV_RE = /^(?:BASH_FUNC_.*|GIT_(?:CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d+|VALUE_\d+)|CONFIG|SSH|EXTERNAL_DIFF|PROXY_COMMAND|EXEC_PATH|TEMPLATE_DIR))$/;
 
 // Audit F25: names of variables that hold credentials.
 const SECRET_VAR_RE = /\$\{?[A-Za-z0-9_]*(?:_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Za-z0-9_]*\}?/i;
@@ -1172,11 +1143,11 @@ function patternOperandIndex(bin, args) {
 }
 
 /** Destructive remote, infrastructure and data commands, secret dumps and dynamic command names (audit F23–F25). */
-function checkMiscCommand({ part, tokens, unwrapped, root }) {
-  const { bin, args, rawBin } = unwrapped;
+function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
+  const { bin, args, rawBin } = unwrapped, unquoted = withoutSingleQuoted(part, mode);
   const lower = args.map((a) => a.toLowerCase());
-  const firstReal = tokens.find((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
-  if (/^(?:\$\(|`)/.test(String(rawBin ?? "")) || (!bin && /^(?:\$\(|`)/.test(String(firstReal ?? "")))) {
+  const firstReal = tokens.slice(0, tokens.words).find((t) => !ASSIGNMENT_RE.test(t));
+  if (/\$\(|`/.test(rawBin || firstReal || "") && !endsTest(part, mode)) {
     return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: "the command name is computed at run time (`$(…)` or backticks), so the harness cannot tell what runs; write the command out" };
   }
   if (PS_DYNAMIC_CODE_RE.test(deobfuscatePsToken(part).replace(PS_QUOTED_RE, "''"))) {
@@ -1189,9 +1160,9 @@ function checkMiscCommand({ part, tokens, unwrapped, root }) {
   if (ENV_DUMP_BINS.has(bin) && (args.length === 0 || (args.every((a) => a.startsWith("-")) && args.some((a) => /^-[a-z]*[px]/.test(a)) && bin !== "set"))) {
     return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: `\`${bin}\` without names prints every variable, tokens included` };
   }
-  if (SECRET_VAR_RE.test(part.replace(/'[^']*'/g, "''"))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command expands a variable whose name marks it as a secret (…_KEY, …TOKEN, …SECRET, …PASSWORD)" };
+  if (SECRET_VAR_RE.test(unquoted)) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command expands a variable whose name marks it as a secret (…_KEY, …TOKEN, …SECRET, …PASSWORD)" };
   // Audit F33: PowerShell's `env:` drive and `$env:` variables.
-  if (PS_SECRET_ENV_RE.test(part.replace(/'[^']*'/g, "''"))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command reads an `$env:` variable whose name marks it as a secret" };
+  if (PS_SECRET_ENV_RE.test(unquoted)) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the command reads an `$env:` variable whose name marks it as a secret" };
   if (PS_LIST_BINS.has(bin) && args.some((a) => /^env:[\\/]?\*?$/i.test(a))) {
     return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "listing the PowerShell `env:` drive prints every variable, tokens included" };
   }
@@ -1240,7 +1211,7 @@ function checkMiscCommand({ part, tokens, unwrapped, root }) {
 
 function validateSandboxPathArg(flag, val, protectedList, root) {
   if (!val) return `${flag} requires a workspace-relative path`;
-  if (/\$(?!\{?HOME\b\}?)[A-Za-z_]/i.test(val)) return `${flag} cannot use unresolved variable '${val}'`;
+  if (/\$(?!\{?HOME\b\}?)[A-Za-z_({]|`/i.test(val)) return `${flag} cannot use unresolved variable '${val}'`;
   const expanded = expandHomePath(val.replace(/\\/g, "/").replace(/\$\{?HOME\}?/g, os.homedir().replace(/\\/g, "/")));
   const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, expanded), rel = path.relative(baseRoot, abs).split(path.sep).join("/");
   if (rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) return `${flag} path '${val}' escapes workspace root`;
@@ -1304,6 +1275,9 @@ const tooComplexReason = (kind) => {
   if (kind === "grammar") {
     return "shell control constructs (if/for/while/until/case/select, functions, `!`, `{ … }` blocks, PowerShell script blocks such as `if (…) {…}`, `foreach`, `try`, `% {…}`) are not allowed in a one-line command, because the harness does not read them; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
   }
+  if (kind === "ambiguous") {
+    return "shells read the quotes, brackets or heredocs of this command in different ways, so the harness cannot tell what runs; close every quote and heredoc in it, or put the logic in a script under .scratch/";
+  }
   const { maxParts, maxDepth, maxChars, maxMs } = PARSE_LIMITS;
   const what = {
     parts: `more than ${maxParts} commands`, depth: `nesting deeper than ${maxDepth} levels`, length: `more than ${maxChars} characters`, time: `analysis longer than ${maxMs} ms`,
@@ -1312,14 +1286,16 @@ const tooComplexReason = (kind) => {
   return `the command is too complex for the harness to inspect completely (${what}), so it is refused rather than allowed on a partial read; split it into smaller commands`;
 };
 
+const PIPE_CODEC_BINS = setOf("base64 xxd openssl rev gzip"), NET_FETCH_BINS = setOf("curl wget");
+const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
 /**
  * Unified command security analyzer. Returns `{ ruleId, reason }` or null.
  * @param {string} command
- * @param {{ protectedPaths?: string[], root?: string | null, cwd?: string }} [options] `cwd`: the host's working directory
+ * @param {{ protectedPaths?: string[], root?: string | null, cwd?: string, ps?: boolean | "only" }} [options] `cwd`: the
+ *   host's working directory; `ps`: whether PowerShell may get the command (true, the default), gets it ("only") or not (false)
  */
 export function classifyCommandRefusal(command, options = {}) {
   const protectedList = (options.protectedPaths ?? []).filter((p) => p !== "docs/DECISIONS.md"), root = options.root ?? null;
-  const envMap = new Map(), envUnresolved = new Map();
   // Where relative write targets land: the host's working directory, then each `cd` in the command (null: unknown).
   let cwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : null);
   // A tracked `cd` may never run (`false && cd /tmp`, an ambiguous wrapper reading), so a write is judged
@@ -1337,12 +1313,12 @@ export function classifyCommandRefusal(command, options = {}) {
     }
   };
   const direct = visitCommand(command, {
-    envMap, envUnresolved,
+    ps: options.ps ?? true,
     onLimit: (kind) => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason(kind) }),
-    onPipeline: (stages) => {
+    onPipeline: (stages, binsOf) => {
       let sawCodec = false;
-      for (const stage of stages) {
-        const bins = segments(stage).flatMap((s) => commandBins(tokenizeShellArgs(s, envMap))).filter(Boolean);
+      for (const k of stages.keys()) {
+        const bins = binsOf(k);
         if (sawCodec && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) {
           return { ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER, reason: "piping an encoded/compressed decoder stream into a shell or interpreter bypasses static inspection" };
         }
@@ -1350,7 +1326,7 @@ export function classifyCommandRefusal(command, options = {}) {
       }
       return null;
     },
-    onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
+    onPart: ({ part, tokens, unwrapped, unresolvedList, mode, emptied }) => {
       if (tokens.length === 0) return null;
       const envRefusal = checkDangerousEnv(tokens, unwrapped);
       if (envRefusal) return { result: envRefusal };
@@ -1358,12 +1334,10 @@ export function classifyCommandRefusal(command, options = {}) {
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, unwrapped.argOffset, unresolvedList); seenCwds.add(cwd); }
       const psEncRefusal = checkPsEncodedCommandRefusal(bin, args);
       if (psEncRefusal) return { result: psEncRefusal };
-      const winTokens = part.includes("\\") ? rawWinTokens(part) : null;
-      const winUnwrapped = winTokens ? unwrapCommandTokens(winTokens) : null;
-      const protAt = (at) => checkProtectedMutation(tokens, unwrapped, protectedList, root, at) ||
-        (winTokens ? checkProtectedMutation(winTokens, winUnwrapped, protectedList, root, at) : null);
+      // A value may be empty and a file pattern gone: `git ${x} reset --hard` is `git reset --hard`, `cp x AGENTS.md zz*` is `cp x AGENTS.md`.
+      const readings = /[*?[#^~]|(?<!\$)\(/.test(part) || (bin === "git" && /[$`]/.test(part)) ? [unwrapped, emptied()] : [unwrapped];
       let protHit = null;
-      for (const at of seenCwds) if ((protHit = protAt(at))) break;
+      for (const at of seenCwds) for (const reading of readings) protHit ??= checkProtectedMutation(tokens, reading, protectedList, root, at);
       if (protHit) {
         return {
           result: {
@@ -1374,9 +1348,15 @@ export function classifyCommandRefusal(command, options = {}) {
           },
         };
       }
-      const git = normalizeGitSubcommand(unwrapped);
-      if (git) for (const at of seenCwds) { const gitRefusal = checkGitCommand(git, protectedList, root, at); if (gitRefusal) return { result: gitRefusal }; }
-      const miscRefusal = checkMiscCommand({ part, tokens, unwrapped, root });
+      for (const reading of readings) {
+        if (reading.bin !== "git") continue;
+        const git = readGitCommand(reading.args);
+        for (const at of seenCwds) {
+          const hit = checkGitCommand(git, protectedList, root, at);
+          if (hit) return { result: reading === unwrapped ? hit : { ...hit, reason: `where a value or file pattern in it is empty, ${hit.reason}; write it out` } };
+        }
+      }
+      const miscRefusal = checkMiscCommand({ part, tokens, unwrapped, mode, root });
       if (miscRefusal) return { result: miscRefusal };
       const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
       if (sbxWhy) return { result: { ruleId: REFUSAL_RULES.SANDBOX_FLAGS_INVALID, reason: sbxWhy } };
@@ -1384,31 +1364,30 @@ export function classifyCommandRefusal(command, options = {}) {
       if (rmWhy) return { result: { ruleId: REFUSAL_RULES.RECURSIVE_ROOT_DELETE, reason: rmWhy } };
       const findWhy = bin === "find" ? checkFindDelete(args) : null;
       if (findWhy) return { result: { ruleId: REFUSAL_RULES.FIND_BULK_DELETE, reason: findWhy } };
-      if (extractNestedCommands({ ...unwrapped, rawPart: part }).length === 0 && !SQL_NON_EXEC_BINS.has(bin) &&
-          /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(part)) {
+      // The command as it is written, then its words with the values of variables.
+      const said = `${part}\n${[bin, ...args].join(" ")}`;
+      if (extractNestedCommands(unwrapped).length === 0 && !SQL_NON_EXEC_BINS.has(bin) &&
+          /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(said)) {
         return { result: { ruleId: REFUSAL_RULES.DESTRUCTIVE_DB_QUERY, reason: "a destructive database reset, drop, or unbounded delete" } };
       }
-      if ((bin === "docker" || bin === "docker-compose") && /docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(part.toLowerCase())) {
+      if ((bin === "docker" || bin === "docker-compose") && /docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(said.toLowerCase())) {
         return { result: { ruleId: REFUSAL_RULES.DOCKER_VOLUME_DESTROY, reason: "removing Docker volumes destroys stored data" } };
       }
-      for (let i = 0; i < tokens.length - 1; i++) if (tokens[i] === "<" && isSecretPath(deobfuscatePsToken(tokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
-      if (winTokens) for (let i = 0; i < winTokens.length - 1; i++) if (winTokens[i] === "<" && isSecretPath(deobfuscatePsToken(winTokens[i + 1]))) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
       // The first operand of grep/sed/awk is a pattern or program, not a path (audit F07).
-      const patIdx = patternOperandIndex(bin, args);
-      const hasSecretArg =
-        (bin && !SECRET_PRINT_SAFE_BINS.has(bin) && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a))) ||
-        (winUnwrapped?.bin && !SECRET_PRINT_SAFE_BINS.has(winUnwrapped.bin) && winUnwrapped.args.some((a, i) => i !== sbxIdx && i !== patternOperandIndex(winUnwrapped.bin, winUnwrapped.args) && isSecretArg(a)));
+      const patIdx = patternOperandIndex(bin, args), prints = SECRET_PRINT_SAFE_BINS.has(bin);
+      const hasSecretArg = (!prints && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a))) ||
+        redirectionsOf(tokens).some(({ op, target }) => !op.endsWith("<<<") && (!prints || op.includes("<")) && isSecretArg(target));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
-      noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped }));
+      noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList, mode }));
       return null;
     },
-    onHeredoc: (hd, { pipeBins, walk }) => {
+    onHeredoc: (hd, { bins, walk }) => {
       if (!hd.quoted) noteDynamicArith(findDynamicArithmeticInText(hd.body, { heredocBody: true }));
-      if (pipeBins.some((b) => SHELL_BINS.has(b) || b === "eval")) { walk(hd.body); return null; }
-      return pipeBins.some((b) => SCRIPT_INTERPRETER_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
+      if (bins.some((b) => SHELL_BINS.has(b) || b === "eval")) walk();
+      return bins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) && !SHELL_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
     },
   });
   return direct ?? deferredRefusal;
@@ -1453,12 +1432,8 @@ export function foreignCodeDestination(command, { root = null, cwd = null } = {}
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
       let dest = null;
       if (bin === "git") {
-        let i = 0, gitAt = at;
-        for (; i < args.length && args[i].startsWith("-"); i++) {
-          if (args[i] === "-C" && args[i + 1] !== undefined) gitAt = path.resolve(gitAt, expandHomePath(args[++i]));
-          else if (!args[i].includes("=") && GIT_FLAGS.global.has(args[i])) i++;
-        }
-        if (args[i] === "clone") { const d = cloneDest(args.slice(i + 1)); dest = d ? path.resolve(gitAt, expandHomePath(d)) : null; }
+        const git = readGitCommand(args, at), d = git.args[0] === "clone" ? cloneDest(git.args.slice(1)) : null;
+        dest = d ? path.resolve(git.at, expandHomePath(d)) : null;
       } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
         dest = cloneDest(args.slice(2));
       } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
@@ -1873,14 +1848,10 @@ export function hookDisableFindings(root) {
   return out;
 }
 
-/**
- * File-write perimeter guard shared by project `guard-docs` and global `guard-write` hooks.
- * Returns a refusal reason string or null.
- */
-export function writeRefusalFor(target, root, opts = {}) {
-  return classifyWriteRefusal(target, root, opts)?.reason ?? null;
-}
-
+// Not scripts/adopt.mjs and scripts/harness-sync.mjs: they overwrite harness files, so agents run them in the sandbox (audit F18).
+const TRUSTED_REPO_SCRIPTS = setOf("scripts/rules-check.ts scripts/rules-check.mjs scripts/floor-guard.mjs scripts/harness-metrics.mjs "
+  + "scripts/session-compact.mjs scripts/ab-benchmark.mjs scripts/link-agent-skills.mjs scripts/install-global-harness.mjs scripts/sandbox-run.mjs "
+  + "harness/global/critic-gate.mjs scripts/bootstrap.mjs scripts/harness-incident.mjs scripts/verify.mjs scripts/decisions-index.mjs scripts/rlm-slice.mjs");
 /**
  * Audit F20: a repository script is trusted by the file the shell will really open, not by its name.
  * `cwd` is the directory the command runs in (`null` = unknown: nothing relative is trusted).
@@ -1910,9 +1881,6 @@ function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
   if (path.isAbsolute(target) || path.posix.isAbsolute(target)) return path.resolve(target);
   return cwd ? path.resolve(cwd, target) : null;
 }
-
-const assignsPath = (tokens, { bin, args, argOffset }) =>
-  [...tokens.slice(0, bin ? argOffset - 1 : tokens.length), ...(ENV_DECL_BINS.has(bin) ? args : [])].some((t) => /^PATH\+?=/.test(t));
 
 function hasPreloadFlag(bin, args) {
   if (!JS_EVAL_BINS.has(bin)) return false;
@@ -1969,6 +1937,9 @@ const RAW_SOCKET_BINS = new Set(["nc", "ncat", "netcat", "socat", "telnet"]);
 const REMOTE_COPY_BINS = new Set(["scp", "rsync", "sftp"]);
 const DNS_BINS = new Set(["dig", "nslookup", "host", "ping", "ping6", "drill"]);
 
+/** Whether a command reads its input from a file or a here-string. */
+const redirectsInput = (tokens) => redirectionsOf(tokens).some(({ op, target }) => /^0?<(?:<<|>)?$/.test(op) && target !== "/dev/null");
+
 /** Audit F26: a description of how the command uploads local data, or null. */
 function networkUploadOf(bin, args, tokens, part) {
   if (bin === "curl") {
@@ -1984,7 +1955,7 @@ function networkUploadOf(bin, args, tokens, part) {
     }
   }
   if (bin === "wget" && args.some((a) => /^--(?:post|body)-file(?:=|$)/.test(a))) return "`wget --post-file`";
-  if (RAW_SOCKET_BINS.has(bin) && tokens.some((t, i) => /^0?<$/.test(t) && tokens[i + 1] && tokens[i + 1] !== "/dev/null")) return `\`${bin}\` with a file as input`;
+  if (RAW_SOCKET_BINS.has(bin) && redirectsInput(tokens)) return `\`${bin}\` with a file as input`;
   if (REMOTE_COPY_BINS.has(bin) && args.some((a) => !a.startsWith("-") && /^(?:[^/\s]+@)?[A-Za-z0-9.-]+:/.test(a) && !/^[A-Za-z]:[\\/]/.test(a))) return `\`${bin}\` to a remote host`;
   if (DNS_BINS.has(bin) && /\$\(|`/.test(part)) return `\`${bin}\` with a run-time name`;
   return null;
@@ -2137,12 +2108,6 @@ function isSandboxInvocation(bin, args, root = null, cwd = undefined) {
   return eq(abs, real(path.resolve(baseRoot, "scripts", "sandbox-run.mjs"))) || eq(abs, real(path.resolve(harnessHome(), "sandbox-run.mjs")));
 }
 
-function hasProcSub(text) {
-  const str = String(text ?? ""), q = { single: false, double: false, ansiC: false };
-  for (let i = 0; i < str.length - 1; i++) { const s = consumeQuoteOrEscape(str, i, q); if (s > 0) { i += s - 1; continue; } if (!q.double && (str[i] === "<" || str[i] === ">") && str[i + 1] === "(") return true; }
-  return false;
-}
-
 /**
  * The sandbox wrapper for `trimmed`. From the repository root it is `node <script> <net> -- …` as before. From another
  * working directory a relative script path would not load, and sandbox-run would take that directory as its
@@ -2158,6 +2123,8 @@ function sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct
   return `node ${q(fwd(script))} --root ${q(fwd(path.resolve(root)))} ${net} -- bash -c ${q(`cd ${q(fwd(startCwd))} && ${trimmed}`)}`;
 }
 
+const READER_MUTATOR_BINS = setOf("cat head tail less more sed awk cut dd base64 xxd od strings curl wget gc get-content bat tac nl fold rev cp "
+  + "mv rm unlink shred truncate install ln tee chmod chown touch mkdir rmdir remove-item ri del rd tar unzip zip");
 /**
  * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an
  * unverified external script file, sourcing/evaluating dynamic scripts, or passing an
@@ -2169,7 +2136,7 @@ export function sandboxRequirementFor(command, options = {}) {
   const root = options.root ?? null, sandboxScript = options.sandboxScript || "scripts/sandbox-run.mjs";
   // The hook process's environment is the host's: the agent's shell cannot switch this off.
   const strictExec = options.strictExec ?? process.env.HARNESS_STRICT_EXEC === "1";
-  const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed), envMap = new Map(), envUnresolved = new Map();
+  const hasShellOps = /[;|&><\r\n()`]|\$\(/.test(trimmed);
   // Where relative script paths resolve: the host's cwd (Claude Code keeps `cd` between calls), else the root.
   const startCwd = options.cwd ? path.resolve(root ?? process.cwd(), String(options.cwd)) : (root ? path.resolve(root) : process.cwd());
   const wrap = (reason, argOffset = 1, net = "--no-net-if-supported") => ({
@@ -2185,21 +2152,22 @@ export function sandboxRequirementFor(command, options = {}) {
   const secretsFromAny = (b, a) => [...seenCwds].some((at) => recursiveReadOfSecrets(b, a, at));
 
   return visitCommand(trimmed, {
-    envMap, envUnresolved,
+    ps: options.ps ?? true,
     onLimit: (kind) => wrap(`a command the harness cannot inspect completely (${kind} limit) requires OS sandbox confinement`, 0),
-    onPipeline: (stages) => {
+    onPipeline: (stages, binsOf) => {
       let sawNet = false;
-      for (const stage of stages) {
-        const bins = segments(stage).flatMap((s) => commandBins(tokenizeShellArgs(s, envMap))).filter(Boolean);
+      for (const k of stages.keys()) {
+        const bins = binsOf(k);
         if (sawNet && bins.some((b) => PIPE_INTERPRETER_BINS.has(b))) return wrap("piping remote download into an interpreter requires OS sandbox confinement", 0);
         if (bins.some((b) => NET_FETCH_BINS.has(b))) sawNet = true;
       }
       return null;
     },
-    onPart: ({ part, tokens, unwrapped, unresolvedList }) => {
+    onPart: ({ part, tokens, unwrapped, unresolvedList, mode }) => {
       const { bin, rawBin, args, argOffset } = unwrapped;
-      if (assignsPath(tokens, unwrapped)) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
+      if (assignedNames(tokens, unwrapped).includes("PATH")) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
       if (!bin) return null;
+      if (endsTest(part, mode) && /[$`]/.test(rawBin)) return { result: wrap("a value behind `||` in `[[ … ]]`, which dash runs as a command, requires OS sandbox confinement", 0) };
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, argOffset, unresolvedList); seenCwds.add(cwd); return null; }
       if (isSandboxFromAll(bin, args)) return { stopSubtree: true };
       if (strictExec) {
@@ -2210,23 +2178,23 @@ export function sandboxRequirementFor(command, options = {}) {
         }
         if (run) return { result: wrap(`${run} runs project code; HARNESS_STRICT_EXEC=1 requires OS sandbox confinement (network off where supported)`, argOffset) };
       }
-      if (hasProcSub(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
+      if (hasProcessSubstitution(part)) return { result: wrap("process substitution requires OS sandbox confinement", argOffset) };
       if ((bin === "source" || bin === ".") && args[0] && !trustedScript(args[0])) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
       // Audit F11: a bare interpreter reads its commands from input the harness never sees.
       if (REPL_BINS.has(bin) && args.every((a) => a === "-i" || a === "--interactive" || a === "-" || a === "-l" || a === "--login")) {
         return { result: wrap(`an interactive '${bin}' runs commands the harness cannot inspect and requires OS sandbox confinement`, argOffset) };
       }
-      if (SCRIPT_INTERPRETER_BINS.has(bin) && tokens.some((t, i) => /^0?<$/.test(t) && tokens[i + 1] !== "/dev/null")) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
-      if (bin === "eval" || isInlineEvalCommand(bin, args)) {
-        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part).length > 0 || extractBackticks(part).length > 0 || INLINE_RUNTIME_RE.test(args.join(" "));
+      if (SCRIPT_INTERPRETER_BINS.has(bin) && redirectsInput(tokens)) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
+      if (/^(?:eval|trap|alias|emulate)$/.test(bin) || isInlineEvalCommand(bin, args)) {
+        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(part) : extractBalancedSubshells(part, mode).length > 0 || extractBackticks(part, mode).length > 0 || INLINE_RUNTIME_RE.test(args.join(" "));
         if (dyn || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`, argOffset) };
       }
       if (DOTNET_IO_RE.test(part)) return { result: wrap("PowerShell .NET IO invocation requires OS sandbox confinement", argOffset) };
       const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
       if (scriptArg && !trustedScript(scriptArg)) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
-      for (let i = 0; i < tokens.length - 1; i++) if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(tokens[i])) { const b = firstBadVar(unresolvedList?.[i + 1]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
+      for (const { at } of redirectionsOf(tokens)) { const b = firstBadVar(unresolvedList?.[at]); if (b) return { result: wrap(`redirection with unresolved runtime '$${b}' requires OS sandbox confinement`, argOffset) }; }
       if (READER_MUTATOR_BINS.has(bin)) for (let i = 0; i < args.length; i++) { const b = firstBadVar(unresolvedList?.[argOffset + i]); if (b) return { result: wrap(`passing unresolved runtime '$${b}' to '${bin}' requires OS sandbox confinement`, argOffset) }; }
       // Audit F26: sending a local file or a run-time value to the network runs where network is dropped.
       const upload = networkUploadOf(bin, args, tokens, part);
@@ -2246,10 +2214,9 @@ export function sandboxRequirementFor(command, options = {}) {
       }
       return null;
     },
-    onHeredoc: (hd, { pipeBins }) => {
-      const st = unwrapCommandTokens(tokenizeShellArgs(hd.stageText, envMap));
-      if (isSandboxFromAll(st.bin, st.args)) return null;
-      return pipeBins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) || b === "eval") ? wrap("interpreter heredoc requires OS sandbox confinement", 0) : null;
+    onHeredoc: (hd, { bins }) => {
+      if (isSandboxFromAll(hd.stage.bin, hd.stage.args)) return null;
+      return bins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) || b === "eval") ? wrap("interpreter heredoc requires OS sandbox confinement", 0) : null;
     },
   });
 }

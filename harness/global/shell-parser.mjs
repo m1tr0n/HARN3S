@@ -1,609 +1,1045 @@
-// Quote-Aware Shell Tokenizer, Heredoc Stripper & Recursive Command Unwrapper.
-// Extracted from harness/global/core.mjs (v4.3 ARCH-01) and synced globally to ~/.agent-harness/.
+// Reads a command line the way its shell does and walks every command in it (v4.3 ARCH-01; synced to ~/.agent-harness/).
 import path from "node:path";
 
-export const PIPE_CODEC_BINS = new Set(["base64", "xxd", "openssl", "rev", "gzip"]);
-export const NET_FETCH_BINS = new Set(["curl", "wget"]);
-export const SHELL_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-export const ENV_DECL_BINS = new Set(["export", "local", "declare", "readonly", "typeset"]);
-export const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
-export const JS_EVAL_BINS = new Set(["node", "nodejs", "bun", "deno", "perl", "ruby", "tsx"]);
+const setOf = (words) => new Set(words.split(" "));
+export const SHELL_BINS = setOf("sh bash zsh dash ksh");
+export const ENV_DECL_BINS = setOf("export local declare readonly typeset");
+export const JS_EVAL_BINS = setOf("node nodejs bun deno perl ruby tsx");
 export const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", ...JS_EVAL_BINS, "pwsh", "powershell", "cmd"]);
-export const WRAPPER_BINS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "nice", "timeout", "stdbuf", "setsid", "ionice"]);
-export const WRAPPER_VALUE_FLAGS = new Set([
-  "sudo:-u", "sudo:-g", "sudo:-p", "sudo:-C", "sudo:-D", "sudo:-h", "sudo:-r", "sudo:-t", "sudo:-T", "sudo:-U", "sudo:-R",
-  "sudo:--user", "sudo:--group", "sudo:--prompt", "sudo:--close-from", "sudo:--chdir", "sudo:--host", "sudo:--role",
-  "sudo:--type", "sudo:--command-timeout", "sudo:--other-user", "sudo:--chroot",
-  "env:-u", "env:-C", "env:-P", "env:--unset", "env:--chdir",
-  "nice:-n", "nice:--adjustment", "exec:-a",
-  "timeout:-s", "timeout:--signal", "timeout:-k", "timeout:--kill-after",
-  "ionice:-c", "ionice:-n", "ionice:-p", "ionice:-P", "ionice:-u", "ionice:--class", "ionice:--classdata", "ionice:--pid", "ionice:--pgid", "ionice:--uid",
-  "stdbuf:-i", "stdbuf:-o", "stdbuf:-e", "stdbuf:--input", "stdbuf:--output", "stdbuf:--error",
-  "time:-f", "time:-o", "time:--format", "time:--output",
-]);
+// `-`, `noglob` and `nocorrect` stand in front of a command in zsh.
+export const WRAPPER_BINS = setOf("sudo command builtin noglob nocorrect - env nohup time exec nice timeout stdbuf setsid ionice");
+/** The flags of each wrapper as `wrapper:flag`. */
+const flagSet = (flags) => new Set(Object.entries(flags).flatMap(([bin, list]) => list.split(" ").map((flag) => `${bin}:${flag}`)));
+export const WRAPPER_VALUE_FLAGS = flagSet({
+  sudo: "-u -g -p -C -D -h -r -t -T -U -R --user --group --prompt --close-from --chdir --host --role --type --command-timeout --other-user --chroot",
+  env: "-u -C -P --unset --chdir", nice: "-n --adjustment", exec: "-a", timeout: "-s --signal -k --kill-after", time: "-f -o --format --output",
+  ionice: "-c -n -p -P -u --class --classdata --pid --pgid --uid", stdbuf: "-i -o -e --input --output --error",
+});
 /** Wrapper flags known to take no value. Any other flag is ambiguous: the parser reads the command both ways. */
-export const WRAPPER_BOOL_FLAGS = new Set([
-  "sudo:-A", "sudo:-b", "sudo:-B", "sudo:-E", "sudo:-e", "sudo:-H", "sudo:-i", "sudo:-K", "sudo:-k", "sudo:-l", "sudo:-n",
-  "sudo:-P", "sudo:-S", "sudo:-s", "sudo:-V", "sudo:-v", "sudo:--askpass", "sudo:--background", "sudo:--bell",
-  "sudo:--preserve-env", "sudo:--set-home", "sudo:--login", "sudo:--non-interactive", "sudo:--stdin", "sudo:--shell",
-  "env:-", "env:-i", "env:-0", "env:-v", "env:--ignore-environment", "env:--null", "env:--debug",
-  "command:-p", "command:-v", "command:-V", "exec:-c", "exec:-l",
-  "time:-p", "time:-v", "time:-a", "time:-q", "time:--portability", "time:--verbose", "time:--append", "time:--quiet",
-  "timeout:--preserve-status", "timeout:--foreground", "timeout:-v", "timeout:--verbose",
-  "setsid:-c", "setsid:-f", "setsid:-w", "setsid:--ctty", "setsid:--fork", "setsid:--wait",
-  "ionice:-t", "ionice:--ignore",
-]);
-/** Every program a segment's tokens may run: the plain reading and, after an unknown wrapper flag, the other one. */
-export const commandBins = (tokens) => {
-  const u = unwrapCommandTokens(tokens);
-  return u.alt ? [u.bin, u.alt.bin] : [u.bin];
-};
-// Shell control constructs (DECISIONS 2026-12-14, option "б"): the guard does not read loops, conditionals,
-// functions or blocks, so a unit that holds one is refused instead of guessed at. Such logic goes in a script.
-const CONTROL_WORDS = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function", "coproc", "!", "{", "}"]);
-const GIT_REFLOG_BRACE_RE = /^\{[\w.+-]*\}/;
+export const WRAPPER_BOOL_FLAGS = flagSet({
+  sudo: "-A -b -B -E -e -H -i -K -k -l -n -P -S -s -V -v --askpass --background --bell --preserve-env --set-home --login --non-interactive --stdin --shell",
+  env: "- -i -0 -v --ignore-environment --null --debug", command: "-p -v -V", exec: "-c -l", timeout: "--preserve-status --foreground -v --verbose",
+  time: "-p -v -a -q --portability --verbose --append --quiet", setsid: "-c -f -w --ctty --fork --wait", ionice: "-t --ignore",
+});
 
+// --- Reading a text the way its shell does (DECISIONS 2026-12-22) ---------------------------------------------
+// One pass finds where every quoted string, substitution, group, comment and heredoc ends; the functions below use
+// its result and do not follow quotes on their own. The rules are those of bash 5.2 (`parse.y`). Where bash, zsh
+// and dash end a construct in different places the reading is `unsure`, and a command for a POSIX shell is refused.
+
+// After these words the shell still expects a command or a reserved word: `[[` and `((` are syntax there.
+const COMMAND_FOLLOWS = setOf("if then else elif while until do for coproc { ! time");
+const ARRAY_BUILTINS = new Set([...ENV_DECL_BINS, "alias", "eval", "let"]);
+/** A word that sets a variable: `x=1`, `x+=1`, `a[0]=1`, `a=(…)`, and in zsh `1=x`. */
+export const ASSIGNMENT_RE = /^\w+(?:\[[\s\S]*\])?\+?=/;
+const SUBSTITUTIONS = new Set(["$(", "<(", ">(", "=("]), GROUPS = new Set(["(", "@("]);
+// zsh runs code named in the qualifiers of a file pattern (`*(e:'…':)`, `*(+name)`) and has comments inside one.
+const ZSH_QUALIFIER_RE = /[\s'"$`\\#;&<>]|e[^\w|*?.)-]|e.*\/|\+[A-Za-z_]/;
+// `<1-9>` is a file pattern in zsh, and bash starts a new word after `>&-`.
+const ODD_REDIRECTION_RE = /<\d*-\d*>|[<>]&-[^\s;&|<>()]/y;
 // PowerShell also takes typographic quotes as quotes, and any quote of a family closes a string of that family.
-const PS_DQ = "\"“”„", PS_SQ = "'‘’‚‛";
+const PS_DQ = "\"“”„", PS_SQ = "'‘’‚‛", PS_BLANK_RE = /[\s\u0085]/, PS_DOUBLED_RE = /["“”„`](["“”„])/g;
+// More open quotes, substitutions and groups than this are never read to the end.
+const MAX_FRAMES = 100;
 
-/** Index just past the quoted string opened at `i`. `ps`: PowerShell quoting, where `\` escapes nothing. */
-function skipQuoted(s, i, ps, ansiC) {
-  const qc = s[i], closers = ps ? (PS_DQ.includes(qc) ? PS_DQ : PS_SQ) : qc;
-  for (let j = i + 1; j < s.length; j++) {
-    if (s[j] === "\\" && !ps && (qc === '"' || ansiC)) { j++; continue; }
-    if (closers.includes(s[j])) return j + 1;
+/**
+ * Reads `text` for a POSIX shell: bash and zsh ("sh"), "dash", "old" (bash 3.2), or the "body" of an unquoted heredoc. Returns
+ * - `nodes`: start index → `{ kind, from, to, end }` of each construct, its text at `from`–`to` and `end` just past it,
+ *   with `sub`: inside another substitution, `inner`: inside another group, `dq`: in double quotes, `open`: never closed;
+ * - `conds`: start index → end of each `[[ … ]]`;
+ * - `cuts`: comments, heredocs and joined line ends that do not stand in a substitution; `comments`; `heredocs`;
+ * - `open`: where the text of a construct that never closes begins, or -1;
+ * - `unsure`: the shells disagree about this text; `glob`: zsh may read a file pattern in it as code;
+ * - `deep`: too many constructs stand in one another, and the reading stops there.
+ */
+function readShell(text, mode) {
+  const n = text.length, body = mode === "body", dash = mode === "dash";
+  const nodes = new Map(), conds = new Map(), cuts = [], comments = [], heredocs = [], stack = [];
+  let f = null, i = 0, open = -1, unsure = false, glob = false;
+  // A backslash before a newline joins the lines, inside an operator as well.
+  const skip = (j) => { while (text[j] === "\\" && text[j + 1] === "\n") j += 2; return j; };
+  const inQuotes = () => Boolean(f.body || f.dq || f.close === '"');
+  const note = (g, to, end, up = f, never = false) => nodes.set(g.start, {
+    kind: g.kind, from: g.from, to, end, sub: Boolean(up.sub), inner: Boolean(up.sub || up.group), dq: Boolean(up.body || up.dq || up.close === '"'), open: never,
+  });
+  const goTo = (to) => { i = to; return true; };
+  /** Goes on at `to`, behind an operator; joined lines inside it are cut like all others. */
+  const moveTo = (to) => { for (; i < to; i++) if (text[i] === "\\" && !f.sub) cuts.push([i, i + 2, ""]); return true; };
+  const push = (kind, from, props) => {
+    const start = i;
+    moveTo(from);
+    stack.push(f = { kind, start, from, close: ")", count: "", depth: 1, word: -1, condAt: -1, pos: true, first: true, sub: f?.sub, group: f?.group, pattern: f?.pattern, ...props });
+    if (stack.length > MAX_FRAMES) i = n;
+    return true;
+  };
+  const pop = (to) => { const g = stack.pop(); f = stack[stack.length - 1]; note(g, to, ++i); return g; };
+  const leaf = (kind, from, to) => {
+    if (to < 0) { push(kind, from); return goTo(n); }
+    note({ kind, start: i, from }, to, to + 1);
+    moveTo(from);
+    return goTo(to + 1);
+  };
+  const escapedUntil = (quote, j) => { for (; j < n; j++) { if (text[j] === "\\") j++; else if (text[j] === quote) return j; } return -1; };
+  /** The end of the `$(` or `${` whose text begins at `from` for bash 3.2, which counts brackets of that `kind` and quotes and knows no heredocs. */
+  const matched = (from, comments, kind = "(") => {
+    const inside = [{ kind, close: kind === "(" ? ")" : "}", count: 1, comments }];
+    for (let j = from, last = "\n", dollar = false; j < n && inside.length <= MAX_FRAMES; last = text[j++]) {
+      const g = inside[inside.length - 1], group = g.kind !== g.close, was = dollar;
+      if (g.kind !== "'") j = skip(j);
+      const c = text[j];
+      dollar = c === "$";
+      // A backslash before the newline joins the lines of a comment as well.
+      if (c === "#" && g.comments && /[ \t\n]/.test(last)) { do j = text.indexOf("\n", j + 1); while (j > 0 && text[j - 1] === "\\"); if (j < 0) return -1; }
+      else if (c === "\\" && (g.kind !== "'" || g.escapes)) j++;
+      else if (c === g.close) { if (--g.count === 0) { inside.pop(); if (inside.length === 0) return j; } }
+      else if (group ? /['"`]/.test(c) : g.kind === '"' && (c === "`" || (was && /[({[]/.test(c)))) inside.push({ kind: c, close: { "(": ")", "{": "}", "[": "]" }[c] ?? c, count: 1, escapes: was });
+      else if (group && c === g.kind && (c !== "{" || was)) g.count++;
+    }
+    return -1;
+  };
+  /** `$( … )`, `<( … )` and the like, whose text starts at `from`. */
+  const substitution = (kind, from, quoted) => (mode === "old" ? leaf(kind, from, matched(from, !quoted))
+    : push(kind, from, { cmd: true, sub: { joins: false }, group: false, pending: [] }));
+
+  const wordSoFar = () => text.slice(f.word, i).replaceAll("\\\n", "");
+  /** Ends the word at `i`: a heredoc delimiter, or a word that decides whether a command word may follow. */
+  const endWord = () => {
+    const at = f.word, hd = f.heredoc, word = at < 0 || !(hd || f.pos || f.cond) ? "" : wordSoFar();
+    if (at < 0) return;
+    f.word = -1;
+    if (f.redirect) { f.redirect = f.first = false; return; }
+    if (f.array || !word) return;
+    if (hd) {
+      Object.assign(f, { heredoc: null, first: false });
+      Object.assign(hd, { tag: tokenizeShellArgs(word)[0] ?? "", quoted: /['"\\]/.test(word) });
+      // dash does not know `$'…'`, zsh drops the tabs in front of a `<<-` delimiter, and bash 5.1 knows one heredoc a line in a substitution.
+      if (/[$`]/.test(word) || /^\t|\n/.test(hd.tag) || (f.sub && f.pending.length > 0)) unsure = true;
+      // A redirection stays in its place, for a command that has one may behave otherwise.
+      if (!f.sub) cuts.push([hd.at, i, "<&- ", hd]);
+      f.pending.push(hd);
+    } else if (f.cond) {
+      f.regex = word === "=~";
+      f.pos = word === "!";
+      if (word === "]]" && f.condAt >= 0) { conds.set(f.condAt, i); f.cond = false; }
+    } else {
+      // After an assignment or a redirection `[[` is the name of a program.
+      const option = f.timed && (word === "-p" || word === "--");
+      f.cond = word === "[[" && f.first && (!dash || onlyAnds(text, at));
+      if (f.cond) f.condAt = at;
+      f.declares = ARRAY_BUILTINS.has(word);
+      f.timed = word === "time" || (option && word === "-p");
+      f.first = option || COMMAND_FOLLOWS.has(word);
+      f.pos = f.cond || f.first || ASSIGNMENT_RE.test(word);
+    }
+  };
+  const nextCommand = () => { f.pos = f.first = true; f.declares = f.timed = false; };
+  /** Reads the body of `hd` from `i` up to its end word, or to the end of the text. */
+  const readBody = (hd) => {
+    const start = i, lineRe = hd.quoted ? /[^\n]*/y : /(?:[^\\\n]+|\\[\s\S]?)*/y;
+    let to = n, end = n, early = -1;
+    for (let at = start, eol; at < n; at = eol + 1) {
+      const raw = execAt(lineRe, text, at)[0], joined = hd.quoted ? raw : raw.replaceAll("\\\n", "");
+      const tabs = hd.strip ? /^\t*/.exec(joined)[0].length : 0, line = joined.slice(tabs);
+      eol = at + raw.length;
+      if (line === hd.tag) { to = at; end = Math.min(eol + 1, n); break; }
+      // bash ends the heredoc of a substitution at `EOF)` as well, and the code goes on right after the word.
+      if (f.sub && early < 0 && line.startsWith(hd.tag) && line.includes(")", hd.tag.length)) {
+        early = at + tabs + hd.tag.length;
+        to = at;
+        if (!hd.tag || text.slice(at + tabs, early) !== hd.tag || !SUBSTITUTIONS.has(f.kind) || !/^[ \t]*\)/.test(text.slice(early, eol))) unsure = true;
+      }
+    }
+    // zsh and dash go on to a line that is the end word alone.
+    if (early >= 0) { if (end < n || to !== text.lastIndexOf("\n", early - 1) + 1) unsure = true; end = early; } else if (to === n && stack.length === 1) open = start;
+    hd.body = text.slice(start, to).replace(/\n$/, "");
+    if (f.sub) f.sub.joins = true; else { cuts.push([start, end, ""]); heredocs.push(hd); }
+    i = end;
+  };
+  const newline = () => {
+    endWord();
+    Object.assign(f, { heredoc: null, redirect: false });
+    if (f.sub && !f.first) f.sub.joins = false;
+    i++;
+    while (f.pending.length > 0) readBody(f.pending.shift());
+    if (!f.cond && !f.array) nextCommand();
+    return true;
+  };
+  const separator = (c) => {
+    const j = skip(i + 1);
+    // zsh ends a command at `&!` as well.
+    if (f.array || (c === "&" && text[j] === "!" && /\S/.test(text[j + 1] ?? " "))) unsure = true;
+    endWord();
+    Object.assign(f, { heredoc: null, regex: false, redirect: c === "&" && text[j] === ">" && !dash });
+    if (f.redirect) { const k = skip(j + 1); return moveTo(text[k] === ">" ? k + 1 : k); }
+    // In a substitution bash 5.2 loses the first `;` behind a heredoc: `a ; b` runs as `a b`.
+    if (f.sub) { unsure ||= c === ";" && f.sub.joins; f.sub.joins ||= f.pending.length > 0; }
+    nextCommand();
+    return goTo(i + 1);
+  };
+  const redirect = (c) => {
+    const j = skip(i + 1), d = text[j];
+    if (d === "(") { if (f.word < 0) f.word = i; return substitution(`${c}(`, j + 1); }
+    if (f.array || execAt(ODD_REDIRECTION_RE, text, i)) unsure = true;
+    const numbered = f.word >= 0 && /^\d+$/.test(wordSoFar()), at = numbered ? f.word : i;
+    if (numbered) f.word = -1; else endWord();
+    if (f.cond) return goTo(i + 1);
+    f.redirect = true;
+    let to = j;
+    if (c === "<" && d === "<") {
+      const k = skip(j + 1);
+      if (text[k] === "<") to = k + 1;
+      // zsh reads `<<(` as `<` and `<( … )`.
+      else if (text[k] !== "(") { f.redirect = false; f.heredoc = { at, strip: text[k] === "-" }; to = text[k] === "-" ? k + 1 : k; }
+    } else if (d === ">" || d === "&" || (c === ">" && d === "|")) to = j + 1;
+    return moveTo(to);
+  };
+  const paren = () => {
+    const k = skip(i + 1);
+    let j = k;
+    // At an operator in `a=( … )` bash gives up the assignment and goes on to run what follows.
+    if (f.array) unsure = true;
+    while (text[j] === " " || text[j] === "\t") j = skip(j + 1);
+    const empty = text[j] === ")";
+    if (f.word >= 0 && !f.regex) {
+      const word = wordSoFar(), set = (f.pos || f.declares) && !f.cond && !f.array && ASSIGNMENT_RE.exec(word)?.[0].length;
+      // zsh runs the commands in `=( … )`, a word or a value, and puts the name of a file with their output there; bash gives up a value.
+      if (word.slice(set || 0) === "=") { unsure ||= set > 0; return substitution("=(", i + 1); }
+      if (set && set === word.length) return push("a=(", i + 1, { cmd: true, array: true, pos: false, group: true, pending: f.pending });
+      // `if(…)` and `name()`: bash ends the word here.
+      if ((f.pos && COMMAND_FOLLOWS.has(word)) || empty) endWord();
+    }
+    if (f.word < 0 && !f.regex && (f.pos || empty)) {
+      if (!f.cond && !dash && text[k] === "(") return push("((", k + 1, { count: "(", depth: 2 });
+      return push(f.cond ? "=~(" : "(", i + 1, { cmd: true, cond: f.cond, whole: true, group: true, pending: f.pending });
+    }
+    // Anywhere else it is a pattern in `[[ … ]]`; in a command it is an error in bash and a file pattern in zsh.
+    if (f.word < 0) f.word = i;
+    else if (f.pos && !f.cond && !f.redirect && !ASSIGNMENT_RE.test(wordSoFar())) glob = true;
+    return push(f.cond ? "=~(" : "@(", i + 1, { count: "(", group: true, pattern: true, glob: !f.cond });
+  };
+  const closeParen = () => {
+    endWord();
+    // Between backticks dash runs what stands in front of a stray `)`.
+    if (stack.length === 1) { cuts.push([i, i + 1, "\n"]); nextCommand(); return goTo(i + 1); }
+    const g = pop(i);
+    // A heredoc still without a body, or a character right after an array: bash goes on in another place than zsh.
+    if (g.array ? /[^\s;&|<>)]/.test(text[skip(i)] ?? " ") : SUBSTITUTIONS.has(g.kind) && g.pending.length > 0) unsure = true;
+    if (g.whole) { f.word = -1; f.pos = !f.cond; }
+    return true;
+  };
+  /** Quotes and `$` constructs, which read alike in a command, in arithmetic and in a pattern. */
+  const construct = (c) => {
+    if (c === "`") return leaf("`", i + 1, escapedUntil("`", i + 1));
+    if (c === "'") return leaf("'", i + 1, text.indexOf("'", i + 1));
+    if (c === '"') return push('"', i + 1, { close: '"' });
+    if (c !== "$") return false;
+    const j = skip(i + 1), d = text[j], dq = inQuotes();
+    if (d === "(") {
+      const k = skip(j + 1);
+      return text[k] === "(" ? push("$((", k + 1, { count: "(", depth: 2, dq }) : substitution("$(", j + 1, dq);
+    }
+    if (d === "{") return push("${", j + 1, { close: "}", dq, here: Boolean(f.body || f.here), ends: mode === "old" ? matched(j + 1, false, d) : undefined });
+    if (d === "[" && !dash) return push("$[", j + 1, { count: "[", close: "]", dq });
+    if (d === "'" && !dq && !dash) {
+      const to = escapedUntil("'", j + 1);
+      // A zero byte ends the string in bash and the whole word in zsh.
+      if (to > 0 && /\\(?:0|x\{?0|[uU]0|c@)/.test(text.slice(j + 1, to)) && /[^\s;&|<>()]/.test(text[to + 1] ?? " ")) unsure = true;
+      return leaf("$'", j + 1, to);
+    }
+    // bash 3.2 looks at the second `$` of `$${` again while it searches for a closing quote.
+    return d === "$" && goTo(mode === "old" && !f.cmd ? j : j + 1);
+  };
+  const command = (c) => {
+    if (c === " " || c === "\t") { endWord(); return goTo(i + 1); }
+    if (c === "\n") return newline();
+    if (c === "#" && f.word < 0) {
+      const eol = text.indexOf("\n", i), end = eol < 0 ? n : eol;
+      // In a substitution bash 3.2 joins the next line to a comment, and bash 5.1 takes a comment right under another one for text.
+      if (f.pattern || (f.sub && (text[end - 1] === "\\" || (skip(f.noted + 1) === i && /['"`$()\\<]/.test(text.slice(i, end)))))) unsure = true;
+      f.noted = end;
+      if (!f.sub) { comments.push(text.slice(i + 1, end)); cuts.push([i, end, ""]); }
+      return goTo(end);
+    }
+    if (c === ";" || c === "&" || (c === "|" && !f.regex)) return separator(c);
+    if (c === "<" || c === ">") return redirect(c);
+    if (c === "(") return paren();
+    if (c === ")") return closeParen();
+    // The subscript of an assignment is one piece, whatever it holds.
+    if (c === "[" && !dash && !f.cond && (f.array ? f.word < 0 : f.pos && f.word >= 0 && /^[A-Za-z_]\w*$/.test(wordSoFar()))) {
+      if (f.word < 0) f.word = i;
+      return push("[", i + 1, { count: "[", close: "]" });
+    }
+    if (f.word < 0) f.word = i;
+    // zsh loses a `}` that ends a word in front of a joined line; the `}` of a brace list stays.
+    else if (c === "}" && text.startsWith("\\\n", i + 1) && !/^[^{}'"\\$`]*\{[^{}'"\\$`]*$/.test(wordSoFar())) unsure = true;
+    return construct(c);
+  };
+  const pair = (c) => {
+    if (c === f.close) {
+      if (--f.depth > 0) { if (f.depth === 1) f.last = i; return goTo(i + 1); }
+      const arithmetic = f.kind === "((" || f.kind === "$((";
+      // `$((a) | b)` is a substitution that starts with a group; the shells look for its end in different ways.
+      // `${x:}` does not end here in dash, and bash 3.2 ends `${x-$(…)}` at a `}` in the substitution.
+      if (arithmetic ? skip(f.last + 1) !== i : f.kind === "${" && ((f.ends ?? i) !== i || /^(?:\w+|\W):$/.test(text.slice(f.from, i).replaceAll("\\\n", "")))) unsure = true;
+      const g = pop(arithmetic ? f.last : i);
+      if (g.kind === "((") { f.word = -1; f.pos = true; }
+      if (g.glob && ZSH_QUALIFIER_RE.test(text.slice(g.from, i - 1))) glob = true;
+      return true;
+    }
+    if (c === f.count) { f.depth++; return false; }
+    if (f.body || f.close === '"') return c === "$" || c === "`" ? construct(c) : false;
+    // zsh counts the braces in `${ … }` and runs `=( … )` there; the shells end an odd subscript, and a pattern with ` #` in it, in different places.
+    if (f.kind === "${" ? c === "{" || (c === "=" && !f.dq && text[skip(i + 1)] === "(") : f.kind === "[" ? /[\s;&|<>()#]/.test(c) : f.pattern && !f.glob && c === "#" && /\s/.test(text[i - 1])) unsure = true;
+    if ((c === "<" || c === ">") && (f.kind === "${" || f.kind === "[") && text[skip(i + 1)] === "(") {
+      if (f.dq) unsure = true;
+      return substitution(`${c}(`, skip(i + 1) + 1, f.dq);
+    }
+    if (f.dq && (c === "'" || (c === '"' && f.here))) {
+      // In `"${x:-'…'}"` bash looks for the closing quote; zsh and dash take the quote as text.
+      if (f.literal !== c) { const to = text.indexOf(c, i + 1); if (to < 0 || /["'}\\`]|\$[({[]/.test(text.slice(i + 1, to))) unsure = true; }
+      f.literal = f.literal === c ? "" : c;
+      return false;
+    }
+    return construct(c);
+  };
+
+  push("", 0, { cmd: !body, body, close: "", pending: [] });
+  while (i < n) {
+    const c = text[i];
+    if (c === "\\") {
+      if (text[i + 1] !== "\n") { if (f.cmd && f.word < 0) f.word = i; } else if (!f.sub) cuts.push([i, i + 2, ""]);
+      i += 2;
+    } else if (!(f.cmd ? command(c) : pair(c))) i++;
   }
-  return s.length;
+  i = n;
+  if (f.cmd) endWord();
+  if (stack.length > 1) open = stack[1].from;
+  // In dash and zsh an open heredoc delimiter or file pattern ends before the text does.
+  unsure ||= stack.some((g) => g.heredoc || g.ends > 0);
+  glob ||= stack.some((g) => g.glob);
+  for (let k = 1; k < stack.length; k++) note(stack[k], n, n, stack[k - 1], true);
+  return { nodes, conds, cuts, comments, heredocs, open, unsure, glob: glob && !dash, deep: stack.length > MAX_FRAMES };
 }
 
-/** The first control construct in `s` under one quoting reading (bash, or PowerShell when `ps`), or null. */
-function findControl(s, ps) {
-  let cmdPos = true, afterTime = false;
-  for (let i = 0; i < s.length;) {
-    const c = s[i];
-    if ("\n\r;&|(".includes(c) || (!ps && c === "`")) { cmdPos = true; afterTime = false; i++; continue; }
-    if (c === ")") { cmdPos = false; i++; continue; }
-    if (c === "<" || c === ">" || /\s/.test(c)) { i++; continue; }
+const PS_KEYWORD_RE = /(?:return|throw|exit)(?=[\s\u0085&(),;{|}]|$)/iy;
+// A PowerShell statement that begins so is an expression; any other is a command.
+const PS_EXPRESSION_RE = new RegExp(String.raw`[@([,${PS_DQ}${PS_SQ}]|\$[\p{L}\p{Nd}_?:$^({]|!(?![\p{L}_\d.])|\+(?![=\d.])|[-\u2013-\u2015](?:(?![\p{L}_?=\d.])|(?:b?not|join|[ci]?split)(?![\p{L}_]))`
+  + String.raw`|[!+\-\u2013-\u2015]?(?:0x[\da-f]*|0b[01]+|(?:\d+(?:\.(?!\.)\d*|(?!\.(?!\.)))|\.\d+)(?:e[+-]?\d+)?)(?:u?[slyn]|[ud])?(?:[kmgtp]b)?(?=[\s\u0085!#%&()*+,\-./;<=>\]{|}]|$)`, "iuy");
+const PS_HERE_RE = /^@["“”„'‘’‚‛][^\S\r\n]*(?:\r\n?|\n)/, PS_REDIRECTION_RE = /[1-6*]>&[12]|[1-6*]?>>?/y;
+const PS_MEMBER_RE = /\??[.[]|::/y, PS_PARAMETER_RE = /[-\u2013-\u2015][\p{L}_?]/uy, PS_NAME_RE = /[\p{L}\p{Nd}_?:]/u, PS_AT_RE = /[({$^\p{L}\p{Nd}_?:]/u;
+const PS_LABEL_RE = /:[\p{L}_][\p{L}\p{Nd}_]*[^\s\u0085&(),;{|}]?/uy, PS_CALLED_RE = new RegExp(`[\\s$({${PS_DQ}${PS_SQ}]`);
+
+/**
+ * Reads `text` for PowerShell: its own quotes and escape character, block comments, here-strings, no heredocs. `invalid`:
+ * PowerShell parses the whole text before it runs any of it, and does not accept `<` at the start of a word, an `@`
+ * without a name, `|` or `&&` with nothing in front of it, or a string that never closes.
+ */
+function readPowerShell(text) {
+  const n = text.length, nodes = new Map(), cuts = [], stack = [];
+  let i = 0, word = -1, sub = 0, invalid = false, unsure = false;
+  // `args`: a command reads its arguments, where `#`, `>` and `@'` in a word are characters. In an expression they are not.
+  // `begin`: what may start here: a "statement", its "value" after `return`, a "pipeline" (after `(` and `&&`), a "command"
+  // (after `|`) or "", nothing; `called`: the name of the command follows `&` or a dot; `comma`: the last word was one;
+  // `idle`: the statement has no word yet.
+  let args = false, begin = "statement", called = false, comma = false, idle = true;
+  // What the word at hand is: a "parameter" (`-name`), a "variable" (`$x`), a "member" (`$x.y`, `(…).y`, `"…"[0]`) or "".
+  // `after`: where the string or group before it ended.
+  let shape = "", after = -1;
+  const note = (kind, start, from, to, end) => nodes.set(start, { kind, from, to, end, sub: sub > 0, inner: stack.some((g) => g.kind !== "{"), dq: false, open: to >= n });
+  const cut = (to, put) => { if (sub === 0) cuts.push([i, to, put]); i = to; };
+  /**
+   * `$( … )` in a string or a word ends at the matching parenthesis, whatever quotes stand there, and is a `text` of its
+   * own. Outside here-strings two double quotes in it count as one, and a backtick in front of one is dropped.
+   */
+  const subexpression = (at, here = false) => {
+    let depth = 1, j = at + 2;
+    for (; j < n && depth > 0; j++) if (text[j] === "(") depth++; else if (text[j] === ")") depth--;
+    const to = depth > 0 ? n : j - 1, raw = text.slice(at + 2, to), inner = here ? raw : raw.replace(PS_DOUBLED_RE, "$1");
+    // PowerShell 7 gets the words wrong where that happens twice.
+    if (inner !== raw && inner.includes("$(") && inner.replace(PS_DOUBLED_RE, "$1") !== inner) unsure = true;
+    note("$(", at, at + 2, to, j);
+    nodes.get(at).text = inner;
+    return j;
+  };
+  /** `${name}`: any character but `}` may stand in the name. */
+  const braced = (at) => {
+    let j = at + 2;
+    while (j < n && text[j] !== "}") j += text[j] === "`" ? 2 : 1;
+    note("${", at, at + 2, Math.min(j, n), Math.min(j + 1, n));
+    return Math.min(j + 1, n);
+  };
+  while (i < n) {
+    const c = text[i], d = text[i + 1], start = i, starts = word < 0 || !args;
+    if (c === "`" && starts && PS_BLANK_RE.test(d ?? "")) { word = -1; cut(i + (d === "\r" && text[i + 2] === "\n" ? 3 : 2), " "); continue; }
+    if (c === "{" || (c === "}" && stack[stack.length - 1]?.kind === "{")) {
+      if (c === "{") stack.push({ kind: "{", args });
+      args = c === "}" && stack.pop().args;
+      begin = c === "{" ? "statement" : "";
+      idle = false;
+      word = -1;
+      i = after = stack.length > MAX_FRAMES ? n : i + 1;
+      continue;
+    }
+    if (/[\s\u0085;|&,}]/.test(c)) {
+      const stops = /[^\S\r\n]/.test(c) && word >= 0 && text.slice(word, i) === "--%";
+      word = -1;
+      i++;
+      if (/[\r\n]/.test(c)) {
+        // A line end after a comma, a pipe or an open parenthesis ends nothing.
+        if (!comma && begin !== "pipeline" && begin !== "command") { args = called = false; begin = "statement"; }
+      } else if (/[;|&}]/.test(c)) {
+        // `&` in front of a command calls it; behind one it runs it in the background.
+        const twice = c !== ";" && d === c;
+        if (idle && (twice || c === "|")) invalid = true;
+        idle = true;
+        args = called = Boolean(begin) && c === "&" && !twice;
+        begin = args ? "" : twice ? "pipeline" : c === "|" ? "command" : "statement";
+        if (twice) i++;
+      } else if (c === "," && begin) begin = "";
+      if (/\S/.test(c)) comma = c === ",";
+      if (!stops) continue;
+      // After `--%` the rest of the line, up to a pipe or `&&`, goes to the program as it stands.
+      for (let quoted = false; i < n && !/[\r\n]/.test(text[i]) && (quoted || (text[i] !== "|" && !(text[i] === "&" && text[i + 1] === "&"))); i++) if (PS_DQ.includes(text[i])) quoted = !quoted;
+      note("--%", start, start + 1, i, i);
+      continue;
+    }
+    const comment = c === "#" || (c === "<" && d === "#"), here = c === "@" && PS_HERE_RE.test(text.slice(i, i + 200));
+    if (starts && comment) {
+      if (c === "<") { const to = text.indexOf("#>", i + 2); cut(to < 0 ? n : to + 2, " "); continue; }
+      const eol = text.slice(i).search(/[\r\n]/);
+      cut(eol < 0 ? n : i + eol, "");
+      continue;
+    }
+    // Behind a member they may start something new even here.
+    if (!starts && shape === "member" && (comment || here || c === ">" || (c === "$" && d === "(") || (c === "`" && /[\r\n]/.test(d ?? "")))) unsure = true;
+    comma = idle = false;
+    if (c === "@" && starts && !here && !PS_AT_RE.test(d ?? "")) invalid = true;
+    const heads = Boolean(begin) || called;
+    called = false;
+    if (begin) {
+      const keyword = begin === "statement" ? execAt(PS_KEYWORD_RE, text, i)?.[0] : null;
+      if (keyword) { i += keyword.length; begin = "value"; continue; }
+      args = begin === "command" || !execAt(PS_EXPRESSION_RE, text, i);
+      begin = "";
+    } else if (c === "=" && !args) { begin = "statement"; word = -1; i++; continue; }
+    // Words of their own: `]`, `@$` before a bracket, `<` as the name of a command, and the dot of `. $x` and `."x"`,
+    // which runs what the next word names.
+    if (args && word < 0 && (c === "]" || (c === "<" && heads) || (c === "@" && d === "$" && /[({]/.test(text[i + 2] ?? "")) || (c === "." && PS_CALLED_RE.test(d ?? "")))) {
+      called = heads && c === ".";
+      i += c === "@" ? 2 : 1;
+      continue;
+    }
+    // The character after `:name` is only a character, even a quote.
+    const label = args && word < 0 && c === ":" ? execAt(PS_LABEL_RE, text, i)?.[0] : null;
+    if (label) { word = i; shape = ""; i += label.length; continue; }
+    const redirection = starts ? execAt(PS_REDIRECTION_RE, text, i)?.[0] : null;
+    // The name of the file is read as an argument is, behind an expression as well.
+    if (redirection) { i += redirection.length; note(">", start, start, i, i); word = -1; args ||= !redirection.includes("&"); continue; }
+    if (c === "<" && word < 0 && /[\s\u0085;|&({,]/.test(text[i - 1] ?? " ")) invalid = true;
+    if ((here && starts) || PS_DQ.includes(c) || PS_SQ.includes(c)) {
+      const at = c === "@" ? i + 1 : i, family = PS_DQ.includes(text[at]) ? PS_DQ : PS_SQ;
+      let j = at + 1, end = -1;
+      for (; j < n && end < 0; j++) {
+        if (family === PS_DQ && text[j] === "`") j++;
+        else if (family === PS_DQ && text[j] === "$" && /[({$?^]/.test(text[j + 1] ?? "")) j = (text[j + 1] === "(" ? subexpression(j, at !== i) : text[j + 1] === "{" ? braced(j) : j + 2) - 1;
+        else if (family.includes(text[j]) && (at === i || (/[\r\n]/.test(text[j - 1]) && text[j + 1] === "@"))) end = at === i ? j + 1 : j + 2;
+      }
+      // Typographic quotes in the text leave a doubt about what somebody meant to run.
+      if (end < 0 && !/[“”„‘’‚‛]/.test(text)) invalid = true;
+      note(family === PS_DQ ? '"' : "'", start, at + 1, end < 0 ? n : end - (at === i ? 1 : 2), end < 0 ? n : end);
+      i = after = end < 0 ? n : end;
+      if (shape !== "member") shape = "";
+      continue;
+    }
+    // `$( … )` in a word; the name of a parameter ends at the parenthesis.
+    if (c === "$" && d === "(" && !starts && shape !== "parameter") { i = subexpression(i); if (shape !== "member") shape = ""; continue; }
+    if (c === "(" || ((c === "$" || c === "@") && d === "(")) {
+      stack.push({ kind: c === "(" ? "(" : `${c}(`, start, from: c === "(" ? i + 1 : i + 2, args });
+      if (c === "$") sub++;
+      args = false;
+      begin = c === "(" ? "pipeline" : "statement";
+      word = -1;
+      i = stack.length > MAX_FRAMES ? n : stack[stack.length - 1].from;
+      continue;
+    }
+    if (c === ")") {
+      while (stack[stack.length - 1]?.kind === "{") stack.pop();
+      const g = stack.pop();
+      if (g?.kind === "$(") sub--;
+      after = ++i;
+      if (g) note(g.kind, g.start, g.from, i - 1, i);
+      args = Boolean(g?.args);
+      begin = "";
+      word = -1;
+      continue;
+    }
+    if (word < 0) {
+      word = i;
+      shape = after === i && execAt(PS_MEMBER_RE, text, i) ? "member" : args && execAt(PS_PARAMETER_RE, text, i) ? "parameter" : c === "$" || c === "@" ? "variable" : "";
+    } else if (shape === "parameter") {
+      // The value of `-name:value` is a word of its own; `-name.x` and `-name[x` are two words.
+      if (/[:.[]/.test(c)) { word = -1; if (c === ":") i++; continue; }
+    } else if (shape === "variable") shape = execAt(PS_MEMBER_RE, text, i) ? "member" : PS_NAME_RE.test(c) ? shape : "";
+    // In the name of a parameter a backtick and `$` are characters like any other; `$$`, `$^` and `$?` are variables.
+    if (shape === "parameter") i++;
+    else if (c === "$" && d === "{") i = braced(i);
+    else i += c === "`" || (c === "$" && /[$^?]/.test(d ?? "")) ? 2 : 1;
+  }
+  const deep = stack.length > MAX_FRAMES;
+  while (stack.length > 0) { const g = stack.pop(); if (g.kind === "$(") sub--; if (g.kind !== "{") note(g.kind, g.start, g.from, n, n); }
+  return { nodes, conds: new Map(), cuts, comments: [], heredocs: [], open: -1, unsure, glob: false, deep, invalid: invalid && !unsure };
+}
+
+const TEXTS_KEPT = 200, readings = new Map();
+/** The reading of `text` as `mode`: "sh", "dash", "body" (an unquoted heredoc body) or "ps" (PowerShell). */
+function read(text, mode = "sh") {
+  let kept = readings.get(text);
+  if (!kept) { if (readings.size >= TEXTS_KEPT) readings.clear(); readings.set(text, (kept = {})); }
+  return (kept[mode] ??= mode === "ps" ? readPowerShell(text) : readShell(text, mode));
+}
+
+/** Whether `&&` is the only operator of the `[[ … ]]` that starts at `at` for bash: dash has no `[[`, so it runs nothing behind that. */
+function onlyAnds(text, at) {
+  const { nodes, conds } = read(text), end = conds.get(at) ?? 0;
+  let plain = "";
+  for (let i = at; i < end; i = nodes.get(i)?.end ?? i + 1) if (!nodes.has(i)) plain += text[i];
+  return end > at && !/[|;&\n<>\\]/.test(plain.replaceAll("&&", ""));
+}
+
+/** `text` without `cuts`; each heredoc learns where it stood in the result. */
+function cutText(text, cuts) {
+  let out = "", pos = 0;
+  for (const [from, to, put, hd] of cuts.sort((a, b) => a[0] - b[0])) {
+    if (from < pos) continue;
+    out += text.slice(pos, from) + put;
+    pos = to;
+    if (hd) hd.cut = out.length;
+  }
+  return out + text.slice(pos);
+}
+
+// Shell control constructs (DECISIONS 2026-12-14, option "б"): the guard does not read loops, conditionals,
+// functions or blocks, so a unit that holds one is refused instead of guessed at. Such logic goes in a script.
+const CONTROL_WORDS = setOf("if then else elif fi for while until do done case esac select function coproc ! { }"), ZSH_CONTROL_WORDS = setOf("foreach repeat");
+const GIT_REFLOG_BRACE_RE = /^\{[\w.+-]*\}/;
+
+/** The match of the sticky `re` at `i` of `text`, or null. */
+const execAt = (re, text, i) => { re.lastIndex = i; return re.exec(text); };
+const REDIRECTION_RE = /(?:&>>?|>>?&?|<>)[|!]?|<<<|<<-?|<&?/y;
+/** The redirection operator at `i` of `text`, or "". dash has no `&>`; zsh adds `!` and `|` for "overwrite"; those of PowerShell are nodes. */
+function redirectionAt(text, i, mode) {
+  const c = text[i];
+  return mode !== "ps" && (c === "<" || c === ">" || (c === "&" && text[i + 1] === ">" && mode !== "dash")) ? execAt(REDIRECTION_RE, text, i)[0] : "";
+}
+
+/** bash 5.3 `${ cmd; }` and `${| cmd; }` run commands, even inside double quotes; a parameter name never starts so. */
+const hasBraceCommand = (text, mode) => [...read(text, mode).nodes.values()].some((g) => g.kind === "${" && !g.sub && /[\s|]/.test(text[g.from] ?? ""));
+
+/**
+ * A shell control construct in `text` (its comments and heredocs already cut out), or null: a reserved word in command
+ * position, a function, `time (`, or an unquoted `{` other than `${`, `{}` and `@{…}`. Substitutions and groups are
+ * looked at when they are walked. `posix`: the text is surely not PowerShell, where `$x.Name()` and `(…).Name()` call a method.
+ */
+function controlConstruct(text, mode, posix) {
+  const { nodes, conds } = read(text, mode), ps = mode === "ps", escape = ps ? "`" : "\\", stop = ps ? /[\s;&|]/ : /[\s;&|<>]/;
+  if (!ps && hasBraceCommand(text, mode)) return "${ … }";
+  let first = true, timed = false, target = false, last = null, named = false;
+  for (let i = 0; i < text.length;) {
+    const c = text[i], g = nodes.get(i);
+    if (g?.kind === "(" || g?.kind === "((") {
+      if (first && timed) return "time (";
+      // An empty group makes the words before it functions; zsh runs one without a name at once.
+      if (!ps && !text.slice(g.from, g.to).trim() && (posix || (last ? named : first))) return `${last ?? ""}()`;
+      first = timed = false;
+      i = g.end;
+      continue;
+    }
+    const operator = g ? (g.kind === ">" ? text.slice(i, g.end) : "") : redirectionAt(text, i, mode);
+    if (operator) { target = !/&\d/.test(operator); i += operator.length; continue; }
+    if (!g && /[\n\r;&|]/.test(c)) { first = true; timed = target = false; last = null; i++; continue; }
+    if (!g && /\s/.test(c)) { i++; continue; }
     const start = i;
     let plain = true;
-    while (i < s.length && !/[\s;&|()<>]/.test(s[i]) && (ps || s[i] !== "`")) {
-      const d = s[i];
-      if (d === "'" || d === '"' || (ps && (PS_DQ.includes(d) || PS_SQ.includes(d)))) { plain = false; i = skipQuoted(s, i, ps, false); continue; }
-      if (!ps && d === "$" && s[i + 1] === "'") { plain = false; i = skipQuoted(s, i + 1, ps, true); continue; }
-      if ((!ps && d === "\\") || (ps && d === "`")) { plain = false; i += 2; continue; }
+    while (i < text.length && (nodes.has(i) || !stop.test(text[i]))) {
+      const d = text[i], inner = nodes.get(i), end = inner?.end ?? conds.get(i) ?? 0;
+      if (inner && ["(", "((", ">"].includes(inner.kind)) break;
+      if (end > i || d === escape) { plain = false; i = end > i ? end : i + 2; continue; }
       // `${…}`, `{}` (find -exec) and git's `@{u}` / `stash@{0}` are words; any other `{` opens a block.
-      if (d === "{" && s[i - 1] !== "$" && s[i + 1] !== "}" && !(s[i - 1] === "@" && GIT_REFLOG_BRACE_RE.test(s.slice(i, i + 64)))) return "{";
+      if (d === "{" && text[i + 1] !== "}" && !(text[i - 1] === "@" && GIT_REFLOG_BRACE_RE.test(text.slice(i, i + 64)))) return "{";
       if (d === "$") plain = false;
       i++;
     }
-    if (!cmdPos) continue;
-    const word = s.slice(start, i), rest = s.slice(i, i + 64);
-    if (plain && CONTROL_WORDS.has(word)) return word;
-    if (plain && word === "time" && /^\s*(?:-p\s+)?\(/.test(rest)) return "time (";
-    if (plain && !word.endsWith("=") && /^[ \t]*\(\s*\)/.test(rest)) return `${word}()`;
-    // bash's `time` / `time -p` prefix a pipeline: the word after them is still in command position.
-    afterTime = plain && (word === "time" || (afterTime && (word === "-p" || word === "--")));
-    cmdPos = afterTime || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+    if (target) { target = false; continue; }
+    last = text.slice(start, i);
+    named = first && !/[$(]/.test(last);
+    // dash reads `[[ a && ! -f b ]]` as two commands.
+    if (first && plain && (CONTROL_WORDS.has(last) || (!ps && ZSH_CONTROL_WORDS.has(last))) && !(mode === "dash" && last === "!")) return last;
+    // `time` and `time -p` prefix a pipeline: the word after them is still in command position.
+    timed = first && plain && (last === "time" || (timed && (last === "-p" || last === "--")));
+    first = first && (timed || ASSIGNMENT_RE.test(last));
   }
   return null;
 }
 
-/**
- * A shell control construct in `unit` (heredoc bodies already removed), or null: a reserved word in command
- * position, `name()`, `time (`, or an unquoted `{` other than `${`, `{}` and `@{…}`. Read with bash quoting and
- * again with PowerShell quoting, where `\"` does not escape the quote (DECISIONS 2026-12-14).
- */
-export function shellControlConstruct(unit) {
-  const s = String(unit ?? "");
-  // bash 5.3 `${ cmd; }` / `${| cmd; }` run commands, even inside double quotes; a parameter name never starts so.
-  if (/\$\{[\s|]/.test(s)) return "${ … }";
-  return findControl(s, false) ?? findControl(s, true);
-}
+/** The texts of the constructs of `kinds` in `text` that are not inside another one (`within`). In a heredoc body bash 5.1 runs one that never closes. */
+const textsOf = (text, kinds, within, mode) => [...read(text, mode).nodes]
+  .filter(([, g]) => kinds.has(g.kind) && !g[within] && (!g.open || mode === "ps" || mode === "body"))
+  .sort(([a], [b]) => a - b).map(([, g]) => (g.text ?? text.slice(g.from, g.to)).trim()).filter(Boolean);
 
-/** Adds to `out` the inner text of each top-level `( … )` group of `s` under one quoting reading. One pass. */
-function collectParenGroups(s, ps, out) {
-  const open = [];
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "'" || c === '"' || (ps && (PS_DQ.includes(c) || PS_SQ.includes(c)))) { i = skipQuoted(s, i, ps, false) - 1; continue; }
-    if (!ps && c === "$" && s[i + 1] === "'") { i = skipQuoted(s, i + 1, ps, true) - 1; continue; }
-    if ((!ps && c === "\\") || (ps && c === "`")) { i++; continue; }
-    if (c === "(") open.push(i);
-    else if (c === ")" && open.length > 0) {
-      const at = open.pop();
-      const inner = open.length === 0 ? s.slice(at + 1, i).trim() : "";
-      if (inner) out.add(inner);
+/** The commands of every `$( … )`, `<( … )` and `>( … )` the shell runs; one inside another is found when that one is walked. */
+export const extractBalancedSubshells = (text, mode = "sh") => textsOf(String(text ?? ""), SUBSTITUTIONS, "sub", mode);
+
+/** Whether `text` has a process substitution: `<( … )`, `>( … )` or `=( … )` of zsh. */
+export const hasProcessSubstitution = (text) => [...read(String(text ?? "")).nodes.values()].some((g) => g.kind !== "$(" && SUBSTITUTIONS.has(g.kind));
+
+/** `text` as it is and without its joined lines: some shells join them first, even in a comment, where they have no meaning later. */
+const joinedOrNot = (text) => [...new Set([text, text.replace(/\\([\\\n])/g, (pair) => (pair === "\\\n" ? "" : pair))])];
+
+/** The commands between backticks. */
+export function extractBackticks(text, mode = "sh") {
+  const str = String(text ?? ""), out = new Set();
+  for (const [, g] of read(str, mode).nodes) {
+    if (g.kind !== "`" || g.sub || g.open) continue;
+    for (const raw of joinedOrNot(str.slice(g.from, g.to))) {
+      // In double quotes `\"` is a quote; in a heredoc body only dash reads it so.
+      if (!g.dq || mode === "body") out.add(raw.replace(/\\([`\\$])/g, "$1").trim());
+      if (g.dq) out.add(raw.replace(/\\([`\\$"])/g, "$1").trim());
     }
   }
+  return [...out].filter(Boolean);
 }
 
-/**
- * Inner text of every unquoted top-level `( … )` group in a segment, read with bash quoting and again with
- * PowerShell quoting. PowerShell runs a group anywhere in a command (`Write-Output (…)`, `@(…)`, `$x = (…)`),
- * so `visitCommand` walks each one as a command (DECISIONS 2026-12-14).
- */
-export function extractParenGroups(text) {
-  const s = String(text ?? ""), out = new Set();
-  collectParenGroups(s, false, out);
-  collectParenGroups(s, true, out);
-  return [...out];
-}
+const PS_INNER = new Set(["$(", "(", "@("]), SH_GROUPS = new Set(["("]);
+/** The texts in a command that run as commands of their own. PowerShell runs a group wherever it stands (DECISIONS 2026-12-14). */
+const innerTexts = (part, mode) => (mode === "ps" ? textsOf(part, PS_INNER, "inner", mode)
+  : [...extractBalancedSubshells(part, mode), ...extractBackticks(part, mode), ...textsOf(part, SH_GROUPS, "inner", mode)]);
 
-const HEX_LITERAL_RE = /\b0[xX][0-9a-fA-F]+\b/g;
-const PURE_ARITH_RE = /^[\d\s+\-*/%()<>!=&|^~?:,]*$/;
-const PURE_INT_RE = /^\s*[+-]?\d+\s*$/;
-const ARITH_TEST_OPS = new Set(["-eq", "-ne", "-lt", "-le", "-gt", "-ge"]);
-const READ_VALUE_FLAGS = new Set(["-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"]);
+/** `text` with every single-quoted string emptied. */
+export const withoutSingleQuoted = (text, mode = "sh") =>
+  cutText(text, [...read(text, mode).nodes.values()].filter((g) => g.kind === "'" && !g.open).map((g) => [g.from, g.to, ""]));
+
+const HEX_LITERAL_RE = /\b0[xX][0-9a-fA-F]+\b/g, PURE_ARITH_RE = /^[\d\s+\-*/%()<>!=&|^~?:,]*$/, PURE_INT_RE = /^\s*[+-]?\d+\s*$/;
+const ARITH_TEST_OPS = setOf("-eq -ne -lt -le -gt -ge");
 
 const isPureNumericArith = (expr) => PURE_ARITH_RE.test(String(expr ?? "").replace(HEX_LITERAL_RE, "0"));
-const isSafeSubscript = (sub, allowWildcard = true) => {
-  const s = String(sub ?? "").trim();
-  return (allowWildcard && (s === "@" || s === "*")) || PURE_INT_RE.test(s);
-};
-
-function scanDoubleParenClose(str, startIdx) {
-  const q = { single: false, double: false, ansiC: false };
-  let depth = 0;
-  for (let j = startIdx; j < str.length; j++) {
-    const step = consumeQuoteOrEscape(str, j, q);
-    if (step > 0) { j += step - 1; continue; }
-    if (q.double) continue;
-    if (str[j] === "(") depth++;
-    else if (str[j] === ")") {
-      if (depth > 0) depth--;
-      else if (str[j + 1] === ")") return j;
-    }
-  }
-  return -1;
-}
-
-function scanBalancedClose(str, startIdx, openCh, closeCh) {
-  const q = { single: false, double: false, ansiC: false };
-  let depth = 1;
-  for (let j = startIdx; j < str.length; j++) {
-    const step = consumeQuoteOrEscape(str, j, q);
-    if (step > 0) { j += step - 1; continue; }
-    if (q.double) continue;
-    if (str[j] === openCh) depth++;
-    else if (str[j] === closeCh && --depth === 0) return j;
-  }
-  return -1;
-}
-
-function splitTopLevelColons(s) {
-  const parts = [], q = { single: false, double: false, ansiC: false };
-  let start = 0, depth = 0;
-  for (let i = 0; i < s.length; i++) {
-    const step = consumeQuoteOrEscape(s, i, q);
-    if (step > 0) { i += step - 1; continue; }
-    if (q.double) continue;
-    const c = s[i];
-    if (c === "(" || c === "[" || c === "{") depth++;
-    else if ((c === ")" || c === "]" || c === "}") && depth > 0) depth--;
-    else if (c === ":" && depth === 0) { parts.push(s.slice(start, i)); start = i + 1; }
-  }
-  parts.push(s.slice(start));
-  return parts;
-}
+const isSafeSubscript = (sub, allowWildcard) => PURE_INT_RE.test(sub ?? "") || (allowWildcard && /^\s*[@*]\s*$/.test(sub ?? ""));
+/** Whether `word` names an array element whose subscript bash evaluates. */
+const evaluatesSubscript = (word, allowWildcard = false) => { const m = /^[A-Za-z_]\w*\[([\s\S]+)\]$/.exec(word); return m !== null && !isSafeSubscript(m[1], allowWildcard); };
 
 function checkParamExpansionArith(body) {
   // Indirect expansion reads a name from a value, subscript included; only name lists and keys pass.
   if (body[0] === "!") return /^!(?:[A-Za-z_][A-Za-z0-9_]*(?:[*@]|\[[*@]\])|#)$/.test(body) ? null : "${!name}";
-  const m = /^#?([A-Za-z_][A-Za-z0-9_]*|[@*])/.exec(body);
+  // The flag `e` of zsh expands what the value holds, and `P` takes it for the name of a variable.
+  if (/^\([^)]*[eP]/.test(body)) return "${(e)name}";
+  const m = /^#?(?:[A-Za-z_]\w*|\d+|[@*])(\[\s*(?:[@*]|[+-]?\d+)\s*\])?/.exec(body);
   if (!m) return null;
-  let pos = m[0].length;
-  if (body[pos] === "[") {
-    const closeBr = scanBalancedClose(body, pos + 1, "[", "]");
-    if (closeBr < 0 || !isSafeSubscript(body.slice(pos + 1, closeBr), true)) return "${var[…]}";
-    pos = closeBr + 1;
-  }
-  if (body.startsWith("@P", pos)) return "${var@P}";
-  if (body[pos] === ":") {
-    const next = body[pos + 1];
-    if (next !== undefined && !"-=+?".includes(next)) {
-      const parts = splitTopLevelColons(body.slice(pos + 1));
-      if (parts.length === 0 || parts.some((p) => !isPureNumericArith(p))) return "${var:offset}";
-    }
-  }
-  return null;
+  const rest = body.slice(m[0].length);
+  if (rest[0] === "[") return "${var[…]}";
+  if (rest.startsWith("@P")) return "${var@P}";
+  return /^:[^=+?-]/.test(rest) && !isPureNumericArith(rest.slice(1)) ? "${var:offset}" : null;
 }
 
 /**
- * Detects non-literal bash arithmetic expansions (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`) and
- * leading `((…))` arithmetic commands where bash recursively evaluates variable values as commands
- * (DECISIONS 2026-12-15). Pure numeric literals (`$((1+2))`, `${arr[0]}`, `${arr[@]}`) return null.
+ * The first arithmetic in `text` whose variables bash evaluates as code (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`,
+ * `((…))`; DECISIONS 2026-12-15), or null. Numbers are harmless; what stands in a substitution is judged when that is walked.
  */
 export function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false } = {}) {
   const str = String(text ?? "");
-  const firstNonWs = str.search(/\S/);
-  const q = { single: false, double: false, ansiC: false };
-  for (let i = 0; i < str.length; i++) {
-    if (heredocBody) {
-      if (str[i] === "\\" && i + 1 < str.length) { i++; continue; }
-    } else {
-      if (q.single || q.ansiC) {
-        const step = consumeQuoteOrEscape(str, i, q);
-        if (step > 0) i += step - 1;
-        continue;
-      }
-      if (str[i] === "\\" && i + 1 < str.length) { i++; continue; }
-      if (!q.double && str[i] === "$" && str[i + 1] === "'") { q.ansiC = true; i++; continue; }
-      if (!q.double && str[i] === "'") { q.single = true; continue; }
-      if (str[i] === '"') { q.double = !q.double; continue; }
-    }
-    if (str[i] === "$" && str[i + 1] === "(" && str[i + 2] === "(") {
-      const close = scanDoubleParenClose(str, i + 3);
-      if (close < 0 || !isPureNumericArith(str.slice(i + 3, close))) return "$(( … ))";
-      i = close + 1;
-      continue;
-    }
-    if (str[i] === "$" && str[i + 1] === "[") {
-      const close = scanBalancedClose(str, i + 2, "[", "]");
-      if (close < 0 || !isPureNumericArith(str.slice(i + 2, close))) return "$[ … ]";
-      i = close;
-      continue;
-    }
-    if (str[i] === "$" && str[i + 1] === "{") {
-      const close = scanBalancedClose(str, i + 2, "{", "}");
-      if (close >= 0) {
-        const body = str.slice(i + 2, close);
-        // The word of `${x:-…}` is expanded too; it is read with quotes ignored, failing closed.
-        const hit = checkParamExpansionArith(body) ?? (/[$`]/.test(body) ? findDynamicArithmeticInText(body, { heredocBody: true }) : null);
-        if (hit) return hit;
-        i = close;
-        continue;
-      }
-    }
-    if (allowCmdArith && !heredocBody && !q.double && i === firstNonWs && str[i] === "(" && str[i + 1] === "(") {
-      const close = scanDoubleParenClose(str, i + 2);
-      if (close < 0 || !isPureNumericArith(str.slice(i + 2, close))) return "(( … ))";
-      i = close + 1;
-      continue;
-    }
+  for (const g of read(str, heredocBody ? "body" : "sh").nodes.values()) {
+    if (g.sub) continue;
+    const body = str.slice(g.from, g.to), dynamic = g.open || !isPureNumericArith(body);
+    if (g.kind === "$((" && dynamic) return "$(( … ))";
+    if (g.kind === "$[" && dynamic) return "$[ … ]";
+    if (g.kind === "((" && allowCmdArith && dynamic) return "(( … ))";
+    const hit = g.kind === "${" ? checkParamExpansionArith(body) : null;
+    if (hit) return hit;
   }
   return null;
 }
 
 const CODE_VARS_RE = /^(?:PS[0-4]|PROMPT_COMMAND|IFS)$/;
+// A PowerShell statement that begins with a variable, and neither sets it nor calls a method, prints a value or is no
+// valid command at all: `$x foo` does not run what `$x` names.
+const PS_VALUE_RE = /^\$\w+(?:\.\w+|\[-?\d+\])*(?![\w.:[])[^(){}=]*$/;
+/** Whether `part` is what dash makes of the end of `[[ … || … ]]`: surely written for bash, so it is confined, not refused. */
+export const endsTest = (part, mode) => mode === "dash" && part.endsWith("]]");
 
 /**
- * Detects bash arithmetic-evaluation constructs in a parsed command segment: `$((…))`, `$[…]`, `((…))`,
- * `let`, `[[ … -eq/-ne/-lt/-le/-gt/-ge … ]]`, `[[ -v arr[…] ]]`, `declare`/`typeset`/`local`/`readonly -i`,
- * and non-integer array subscripts in assignments, `${arr[…]}`, `unset`, `printf -v`, and `read`.
+ * What makes a shell run a value as code in one command, or null: arithmetic in the text, `let`, `[[ … -eq … ]]`, `declare -i`,
+ * computed subscripts, prompt strings, a command name in a variable. PowerShell (`mode` "ps") has only the last.
  */
-export function findDynamicArithmetic({ part, tokens, unwrapped }) {
-  const textHit = findDynamicArithmeticInText(part, { allowCmdArith: true });
+export function findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList = null, mode = "sh" }) {
+  const { bin, args, argOffset } = unwrapped, rawBin = String(unwrapped.rawBin ?? ""), ps = mode === "ps";
+  const textHit = ps ? null : findDynamicArithmeticInText(part, { allowCmdArith: true });
   if (textHit) return textHit;
-  const { bin, args, argOffset, rawBin } = unwrapped;
   // A command name still held in a variable the command did not set runs whatever the value is.
   // A PowerShell scoped name (`$env:PATH`) as a statement only prints the value.
-  for (const vm of String(rawBin ?? "").matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*(?![\w:])|[0-9@*#?!$-])/g)) {
-    if (!SAFE_RUNTIME_VARS.has(vm[1])) return "$variable as the command";
-  }
+  const unknown = rawBin && [...(unresolvedList?.[argOffset - 1] ?? [])].some((name) => !SAFE_RUNTIME_VARS.has(name));
+  if ((unknown || /\$\{\w*[^\w}]|\$[0-9@*#?!$-]/.test(rawBin)) && !/^\$\{?[A-Za-z_]\w*::?[A-Za-z_]/.test(rawBin) && !(ps && PS_VALUE_RE.test(part)) && !endsTest(part, mode)) return "$variable as the command";
+  // A git command that is computed, or in PowerShell taken from a group, may be any of them.
+  if (bin === "git" && (/[$`]/.test(gitCommandOf(args) ?? "") || (ps && /\bgit(?:\.exe)?['"]?\s+(?:-\S+\s+)*[$@]?\(/i.test(part)))) return "git $…";
+  if (ps) return null;
+  // The shell replaces a pattern in the command name with a file it finds; `[int]::…` and `(…)[0]` are PowerShell.
+  const name = rawBin.replace(/^\[[\w.]+\]::|^\(.*|^\?$/s, ""), at = name.indexOf("[");
+  if (/[*?]/.test(name) || (at >= 0 && name.indexOf("]", at + 2) > 0)) return "a file pattern as the command";
   if (bin === "let" && args.some((a) => a !== "--" && !isPureNumericArith(a))) return "let";
   if (bin === "enable" && args.some((a) => /^-[a-zA-Z]*f/.test(a))) return "enable -f";
+  // With these options bash takes words such as `x=1` out of later commands, or puts words of earlier commands into them.
+  const options = SHELL_BINS.has(bin) ? args.slice(0, operandAt(args)) : bin === "set" ? args : [];
+  if (options.some((a) => /^-[a-zA-Z]*[kH]|^(?:keyword|history|histexpand)$/.test(a))) return "set -k or -H";
+  // With this option zsh runs the `$( )` in a text that is printed as a prompt; the names of options ignore `_` and case.
+  if (args.some((a) => /^promptsubst$/i.test(a.replaceAll("_", ""))) && /^(?:setopt|set|emulate|zsh)$/.test(bin)) return "setopt promptsubst";
   if (ENV_DECL_BINS.has(bin) && args.some((a) => /^-[a-zA-Z]*i/.test(a))) return `${bin} -i`;
-  if (ENV_DECL_BINS.has(bin) && bin !== "export" && args.some((a) => /^-[a-zA-Z]*n/.test(a))) {
-    for (const a of args) {
-      const nm = /^[A-Za-z_][A-Za-z0-9_]*=([\s\S]*)$/.exec(a);
-      if (nm && !/^[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[0-9]+|[@*])\])?$/.test(nm[1])) return `${bin} -n`;
-    }
+  if (ENV_DECL_BINS.has(bin) && bin !== "export" && args.some((a) => /^-[a-zA-Z]*n/.test(a))
+    && args.some((a) => /^[A-Za-z_]\w*=(?![A-Za-z_]\w*(?:\[(?:[0-9]+|[@*])\])?$)/.test(a))) return `${bin} -n`;
+  for (const g of read(part).nodes.values()) {
+    if (g.kind === "[" && !g.sub && g.inner && /^\+?=/.test(part.slice(g.end, g.end + 2)) && !isSafeSubscript(part.slice(g.from, g.to), false)) return "array=([…]=…)";
   }
-  for (const cm of part.matchAll(/(?:^|[\s;&|])[A-Za-z_][A-Za-z0-9_]*\+?=\(([^)]*)\)/g)) {
-    for (const sm of cm[1].matchAll(/\[([^\]]*)\]\+?=/g)) if (!isSafeSubscript(sm[1], false)) return "array=([…]=…)";
-  }
-  const assignTokens = [];
-  for (let i = 0; i < tokens.length; i++) {
-    if (/^[A-Za-z_][A-Za-z0-9_]*(?:\[[\s\S]+\])?\+?=/.test(tokens[i])) assignTokens.push(tokens[i]);
-    else if (i >= Math.max(0, argOffset - 1)) break;
-  }
-  if (ENV_DECL_BINS.has(bin)) {
-    for (const a of args) if (!a.startsWith("-")) assignTokens.push(a);
-  }
-  for (const tok of assignTokens) {
+  for (const tok of [...tokens.slice(0, argOffset), ...(ENV_DECL_BINS.has(bin) ? args : [])]) {
     const am = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]\+?=/.exec(tok);
-    if (am && !isSafeSubscript(am[1], false)) return "array[…]=";
+    if (am && (!isSafeSubscript(am[1], false) || /^(?:BASH_(?:ALIASES|CMDS)|[gs]?aliases)\[/.test(tok))) return "array[…]=";
     // Prompt strings run `$( )` when expanded (`set -x` expands PS4); IFS decides how values split.
     const pm = /^(PS[0-4]|PROMPT_COMMAND|IFS)\+?=([\s\S]*)$/.exec(tok);
     if (pm && (pm[1] === "PROMPT_COMMAND" ? pm[2] !== "" : /[$`]/.test(pm[2]))) return `${pm[1]}=…`;
   }
-  if (bin === "[[" || bin === "[" || bin === "test") {
-    for (let i = 0; i < args.length; i++) {
-      if (bin === "[[" && ARITH_TEST_OPS.has(args[i])) {
-        if (!PURE_INT_RE.test(args[i - 1] ?? "") || !PURE_INT_RE.test(args[i + 1] ?? "")) {
-          return `[[ … ${args[i]} … ]]`;
-        }
-      } else if (args[i] === "-v" && args[i + 1]) {
-        const vm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(args[i + 1]);
-        if (vm && !isSafeSubscript(vm[1], true)) return `${bin} -v array[…]`;
-      }
-    }
+  if (/^(?:\[\[?|test)$/.test(bin)) for (const [i, a] of args.entries()) {
+    if (bin === "[[" && ARITH_TEST_OPS.has(a) && !(PURE_INT_RE.test(args[i - 1] ?? "") && PURE_INT_RE.test(args[i + 1] ?? ""))) return `[[ … ${a} … ]]`;
+    if (a === "-v" && evaluatesSubscript(args[i + 1], true)) return `${bin} -v array[…]`;
   }
-  if (bin === "unset") {
-    for (const a of args) {
-      if (a.startsWith("-")) continue;
-      const um = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(a);
-      if (um && !isSafeSubscript(um[1], true)) return "unset array[…]";
-    }
-  }
-  if (bin === "printf") {
-    for (let i = 0; i < args.length; i++) {
-      if (args[i] === "--") break;
-      let target = null;
-      if (args[i] === "-v") target = args[++i];
-      else if (args[i].startsWith("-v") && args[i].length > 2) target = args[i].slice(2);
-      if (target) {
-        if (CODE_VARS_RE.test(target)) return `printf -v ${target}`;
-        const pm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(target);
-        if (pm && !isSafeSubscript(pm[1], false)) return "printf -v array[…]";
-      }
-    }
-  }
-  if (bin === "read") {
-    let afterOpts = false;
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-      if (!afterOpts && a === "--") { afterOpts = true; continue; }
-      if (!afterOpts && READ_VALUE_FLAGS.has(a)) { i++; continue; }
-      if (!afterOpts && a.startsWith("-")) continue;
-      if (CODE_VARS_RE.test(a)) return `read ${a}`;
-      const rm = /^[A-Za-z_][A-Za-z0-9_]*\[([\s\S]+)\]$/.exec(a);
-      if (rm && !isSafeSubscript(rm[1], false)) return "read array[…]";
-    }
-  }
-  return null;
+  if (bin === "unset" && args.some((a) => evaluatesSubscript(a, true))) return "unset array[…]";
+  // `printf -v name` and `read name` may set a variable whose value is code, and evaluate the subscript of an element.
+  const ends = args.includes("--") ? args.indexOf("--") : args.length, targets = bin === "read" ? args.filter((a, i) => i > ends || !a.startsWith("-"))
+    : bin === "printf" ? args.slice(0, ends).map((a, i) => (args[i - 1] === "-v" ? a : /^-v(.+)$/s.exec(a)?.[1] ?? "")) : [];
+  const target = targets.find((t) => CODE_VARS_RE.test(t) || evaluatesSubscript(t));
+  return target ? `${bin === "read" ? bin : "printf -v"} ${CODE_VARS_RE.test(target) ? target : "array[…]"}` : null;
 }
 
-/** Removes backslash-newline line continuations outside single quotes, as the shell does before reading words. */
-export function joinLineContinuations(text) {
-  const s = String(text ?? "");
-  if (!/\\\r?\n/.test(s)) return s;
-  const q = { single: false, double: false, ansiC: false };
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    if (!q.single && !q.ansiC && s[i] === "\\") {
-      if (s[i + 1] === "\n") { i += 1; continue; }
-      if (s[i + 1] === "\r" && s[i + 2] === "\n") { i += 2; continue; }
-    }
-    const step = consumeQuoteOrEscape(s, i, q);
-    if (step > 0) { out += s.slice(i, i + step); i += step - 1; continue; }
-    out += s[i];
+export const SAFE_RUNTIME_VARS = setOf("HOME PWD TMPDIR");
+/** The options of git itself that take the next word. */
+export const GIT_VALUE_FLAGS = setOf("-c -C --git-dir --work-tree --namespace --config-env --attr-source");
+/** The subcommand in the arguments of git, or undefined. */
+const gitCommandOf = (args) => { let i = 0; while (args[i]?.startsWith("-")) i += GIT_VALUE_FLAGS.has(args[i]) ? 2 : 1; return args[i]; };
+
+/** `text` without the blanks around it. Other white space, such as a carriage return, is a character like any other for a POSIX shell. */
+const trimBlanks = (text) => /^[ \t\n]*((?:[\s\S]*[^ \t\n])?)/.exec(text)[1];
+const SEPARATOR_RE = /&&|\|\||\|&|[;&|\n]/y;
+/**
+ * Splits `text` outside quotes, substitutions, groups and `[[ … ]]`: "list" at `;`, line ends, `&`, `&&` and `||`,
+ * "pipe" at `|` and `|&`, "all" at both. `rangesOut` receives `[start, end, separator]` of each part.
+ */
+export function splitTopLevel(text, what = "all", rangesOut = null, mode = "sh") {
+  const str = String(text ?? ""), { nodes, conds } = read(str, mode), ps = mode === "ps", parts = [];
+  let start = 0, blank = true;
+  const take = (end, separator) => {
+    const part = ps ? str.slice(start, end).trim() : trimBlanks(str.slice(start, end));
+    if (/[^\r]/.test(part)) { parts.push(part); rangesOut?.push([start, end, separator]); }
+  };
+  for (let i = 0; i < str.length;) {
+    const c = str[i], past = nodes.get(i)?.end ?? conds.get(i) ?? 0;
+    if (past > i || c === (ps ? "`" : "\\")) { i = past > i ? past : i + 2; blank = false; continue; }
+    const operator = redirectionAt(str, i, mode);
+    if (operator) { i += operator.length; continue; }
+    const separator = ps && c === "\r" ? c : execAt(SEPARATOR_RE, str, i)?.[0];
+    // `&` in front of a PowerShell command is the call operator, and a line that starts with `|` goes on with the pipeline.
+    if (!separator || (ps && ((separator === "&" && blank) || (/\s/.test(c) && /^\s*\|/.test(str.slice(i, i + 200)))))) { blank &&= /\s/.test(c); i++; continue; }
+    const pipe = separator === "|" || separator === "|&";
+    let next = i + separator.length;
+    // The command after `|`, `&&` or `||` may stand on a later line.
+    if (pipe || separator.length === 2) while (/\s/.test(str[next] ?? "")) next++;
+    if (what === "all" || (what === "pipe") === pipe) { take(i, separator); start = next; }
+    blank = true;
+    i = next;
   }
-  return out;
-}
-
-export const DANGEROUS_ENV_VARS = new Set([
-  "HARNESS_FORCE_USERSPACE_SANDBOX", "NODE_OPTIONS", "BASH_ENV", "ENV",
-  "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
-]);
-export const TRUSTED_REPO_SCRIPTS = new Set([
-  "scripts/rules-check.ts", "scripts/rules-check.mjs", "scripts/floor-guard.mjs",
-  "scripts/harness-metrics.mjs", "scripts/session-compact.mjs", "scripts/ab-benchmark.mjs",
-  "scripts/link-agent-skills.mjs", "scripts/install-global-harness.mjs", "scripts/sandbox-run.mjs",
-  "harness/global/critic-gate.mjs", "scripts/bootstrap.mjs",
-  "scripts/harness-incident.mjs", "scripts/verify.mjs", "scripts/decisions-index.mjs",
-  "scripts/rlm-slice.mjs",
-  // scripts/adopt.mjs and scripts/harness-sync.mjs overwrite harness files: sandboxed for agents (audit F18).
-]);
-export const SAFE_RUNTIME_VARS = new Set(["HOME", "PWD", "TMPDIR"]);
-export const XARGS_VALUE_FLAGS = new Set(["-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-s", "-a"]);
-export const COPY_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix"]);
-export const READER_MUTATOR_BINS = new Set([
-  "cat", "head", "tail", "less", "more", "sed", "awk", "cut", "dd", "base64", "xxd", "od",
-  "strings", "curl", "wget", "gc", "get-content", "bat", "tac", "nl", "fold", "rev", "cp",
-  "mv", "rm", "unlink", "shred", "truncate", "install", "ln", "tee", "chmod", "chown", "touch",
-  "mkdir", "rmdir", "remove-item", "ri", "del", "rd", "tar", "unzip", "zip",
-]);
-export const GIT_FLAGS = {
-  global: new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]),
-  commit: new Set(["-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--pathspec-from-file"]),
-  checkout: new Set(["-U", "--unified", "--conflict", "--recurse-submodules", "--pathspec-from-file"]),
-  switch: new Set(["--conflict", "--recurse-submodules"]),
-};
-
-export function consumeQuoteOrEscape(str, i, q) {
-  const c = str[i];
-  if (q.ansiC) { if (c === "\\" && i + 1 < str.length) return 2; if (c === "'") q.ansiC = false; return 1; }
-  if (q.single) { if (c === "'") q.single = false; return 1; }
-  if (c === "\\" && i + 1 < str.length) return 2;
-  if (q.double) { if (c === '"') { q.double = false; return 1; } return 0; }
-  if (c === "$" && str[i + 1] === "'") { q.ansiC = true; return 2; }
-  if (c === "'") { q.single = true; return 1; }
-  if (c === '"') { q.double = true; return 1; }
-  return 0;
-}
-
-function assignHeredocOwners(kept, lineHeredocs) {
-  const listRanges = [];
-  splitTopLevel(kept, "list", listRanges);
-  for (const hd of lineHeredocs) {
-    const lr = listRanges.find(([s, e]) => hd.keptPos >= s && hd.keptPos <= e) ?? [0, kept.length];
-    const rawPipe = kept.slice(lr[0], lr[1]), pipeRanges = [];
-    hd.pipeText = rawPipe.trim();
-    splitTopLevel(rawPipe, "pipe", pipeRanges);
-    const sr = pipeRanges.find(([s, e]) => hd.keptPos - lr[0] >= s && hd.keptPos - lr[0] <= e);
-    hd.stageText = sr ? rawPipe.slice(sr[0], sr[1]).trim() : hd.pipeText;
-  }
-}
-
-/** Strip terminated unquoted heredoc bodies (`<< EOF ... EOF`) tracking quotes across lines, optionally recording bodies. */
-export function stripHeredocs(command, heredocsOut = null) {
-  const lines = String(command ?? "").split(/\r?\n/), out = [], pending = [], q = { single: false, double: false, ansiC: false };
-  let heldBody = [];
-  for (const line of lines) {
-    if (pending.length > 0) {
-      heldBody.push(line);
-      const cur = pending[0];
-      if ((cur.stripTabs ? line.replace(/^\t+/, "") : line) === cur.tag) {
-        if (heredocsOut) heredocsOut.push({ tag: cur.tag, quoted: cur.quoted, body: cur.bodyLines.join("\n"), pipeText: cur.pipeText, stageText: cur.stageText });
-        pending.shift();
-        if (pending.length === 0) heldBody = [];
-      } else cur.bodyLines.push(line);
-      continue;
-    }
-    let kept = "";
-    const lineHeredocs = [];
-    for (let i = 0; i < line.length; i++) {
-      const step = consumeQuoteOrEscape(line, i, q);
-      if (step > 0) { kept += line.slice(i, i + step); i += step - 1; continue; }
-      if (!q.double && line[i] === "#") { kept += line.slice(i); break; }
-      if (!q.double && line[i] === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
-        const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line.slice(i));
-        // Fail closed (DECISIONS 2026-12-14): a delimiter that goes on past the tag read here (`<<EOF"x"`,
-        // `<<'EO'F`) or a `<<` inside open `((` arithmetic is not a heredoc we can match to bash's, so the
-        // lines after it stay in the text and are inspected as commands.
-        const tagEnds = m && /^$|^[\s;&|<>)]/.test(line.slice(i + m[0].length, i + m[0].length + 1));
-        const inArith = (kept.match(/\(\(/g)?.length ?? 0) > (kept.match(/\)\)/g)?.length ?? 0);
-        if (m && tagEnds && !inArith) { const hd = { tag: m[3], stripTabs: m[1] === "-", quoted: Boolean(m[2]), bodyLines: [], keptPos: kept.length, pipeText: "", stageText: "" }; pending.push(hd); lineHeredocs.push(hd); i += m[0].length - 1; continue; }
-      }
-      kept += line[i];
-    }
-    if (heredocsOut && lineHeredocs.length > 0) assignHeredocOwners(kept, lineHeredocs);
-    out.push(kept);
-  }
-  if (pending.length > 0 && heldBody.length > 0) out.push(...heldBody);
-  return out.join("\n");
-}
-
-/** Extracts all balanced `$(...)`, `<(...)`, and `>(...)` subshell expressions outside single/`$'...'` quotes. */
-export function extractBalancedSubshells(text) {
-  const results = [], str = String(text ?? ""), q = { single: false, double: false, ansiC: false };
-  for (let i = 0; i < str.length - 2; i++) {
-    const step = consumeQuoteOrEscape(str, i, q);
-    if (step > 0) { i += step - 1; continue; }
-    if ((str[i] === "$" || (!q.double && (str[i] === "<" || str[i] === ">"))) && str[i + 1] === "(") {
-      const iq = { single: false, double: false, ansiC: false };
-      let depth = 1, j = i + 2;
-      for (; j < str.length && depth > 0; j++) {
-        const s = consumeQuoteOrEscape(str, j, iq);
-        if (s > 0) { j += s - 1; continue; }
-        if (!iq.double) { if (str[j] === "(") depth++; else if (str[j] === ")") depth--; }
-      }
-      // Top-level only: nested subshells are reached by walking `inner`, which keeps the cost
-      // linear in nesting depth and lets `visitCommand` enforce PARSE_LIMITS.maxDepth (audit F31).
-      if (depth === 0) { const inner = str.slice(i + 2, j - 1).trim(); if (inner) results.push(inner); i = j - 1; }
-    }
-  }
-  return results;
-}
-
-const PS_SEGMENT_RE = /^\s*(?:[A-Za-z]+-[A-Za-z]+|(?:gc|sc|ac|ri|cpi|mi|rni|clc|ni|pwsh|powershell)(?:\.exe)?)\b/i;
-
-export function extractBackticks(text) {
-  const results = [], str = String(text ?? ""), q = { single: false, double: false, ansiC: false };
-  const isPs = PS_SEGMENT_RE.test(str);
-  for (let i = 0; i < str.length; i++) {
-    const step = consumeQuoteOrEscape(str, i, q);
-    if (step > 0) { i += step - 1; continue; }
-    if (str[i] !== "`") continue;
-    let j = i + 1, buf = "";
-    for (; j < str.length; j++) {
-      if (str[j] === "\\" && j + 1 < str.length) { buf += (str[j + 1] === "`" || str[j + 1] === "\\" || str[j + 1] === "$") ? str[++j] : str[j]; continue; }
-      if (str[j] === "`") break;
-      buf += str[j];
-    }
-    if (j < str.length && buf.trim()) {
-      if (!(isPs && buf.length === 1 && !/\s/.test(buf))) results.push(buf.trim());
-    }
-    i = j;
-  }
-  return results;
-}
-
-export function splitTopLevel(text, mode = "all", rangesOut = null) {
-  const str = String(text ?? ""), parts = [], q = { single: false, double: false, ansiC: false };
-  let start = 0, parenDepth = 0, braceDepth = 0;
-  const splitList = mode !== "pipe", splitPipe = mode !== "list";
-  const pushSlice = (end) => { const seg = str.slice(start, end).trim(); if (seg) { parts.push(seg); if (rangesOut) rangesOut.push([start, end]); } };
-  for (let i = 0; i < str.length; i++) {
-    const step = consumeQuoteOrEscape(str, i, q);
-    if (step > 0) { i += step - 1; continue; }
-    if (q.double) continue;
-    const c = str[i];
-    if (c === "(") { parenDepth++; continue; }
-    if (c === ")" && parenDepth > 0) { parenDepth--; continue; }
-    if (c === "{" && (i === 0 || /[\s;|&(\n]/.test(str[i - 1])) && /[\s\n]/.test(str[i + 1] ?? "")) { braceDepth++; continue; }
-    if (c === "}" && braceDepth > 0 && /[\s;\n]/.test(str[i - 1] ?? "")) { braceDepth--; continue; }
-    if (parenDepth > 0 || braceDepth > 0) continue;
-    let sepWidth = 0;
-    if (splitList && (c === ";" || c === "\n" || c === "\r")) sepWidth = 1;
-    else if (splitList && ((c === "&" && str[i + 1] === "&") || (c === "|" && str[i + 1] === "|"))) sepWidth = 2;
-    else if (splitPipe && c === "|" && str[i + 1] !== "|" && str[i - 1] !== "|" && str[i - 1] !== ">") sepWidth = str[i + 1] === "&" ? 2 : 1;
-    else if (splitList && c === "&" && str[i - 1] !== ">" && str[i - 1] !== "<" && str[i - 1] !== "|" && str[i + 1] !== ">") sepWidth = 1;
-    if (sepWidth > 0) { pushSlice(i); i += sepWidth - 1; start = i + 1; }
-  }
-  pushSlice(str.length);
+  take(str.length, "");
   return parts;
 }
 
-/** Splits a shell string by top-level `;`, `\n`, `&`, `&&`, `||`, `|` outside quotes and compound groups. */
-export const splitShellPipeline = (text) => splitTopLevel(text, "all");
-
-const ANSI_ESC = { n: "\n", t: "\t", r: "\r" };
-
-/** Tokenizes a shell segment into unquoted words, decoding ANSI-C `$'...'` escapes and substituting `envMap`. */
-export function tokenizeShellArgs(segment, envMap = null, unresolvedOut = null, envUnresolved = null) {
-  const str = String(segment ?? ""), tokens = [];
-  let cur = "", hasToken = false, inSingle = false, inDouble = false, curUnresolved = new Set();
-  const flush = () => { if (!hasToken) return; tokens.push(cur); if (unresolvedOut) unresolvedOut.push(curUnresolved); cur = ""; curUnresolved = new Set(); hasToken = false; };
-  const consumeVarAt = (idx, quoted = false) => {
-    if (str[idx] !== "$") return 0;
-    const m = /^\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|^([A-Za-z_][A-Za-z0-9_]*)/.exec(str.slice(idx + 1));
-    if (!m) return 0;
-    const name = m[1] || m[3], mod = m[2] ?? "";
-    if (envMap?.has(name) && (!mod || (/^:?[-=]/.test(mod) && Boolean(envMap.get(name))))) {
-      // An unquoted value is split into words by IFS, as bash does (DECISIONS 2026-12-18).
-      const val = envMap.get(name), ifs = envMap.has("IFS") ? envMap.get("IFS") : " \t\n";
-      const pieces = quoted || !ifs ? [val] : val.split(new RegExp(`[${ifs.replace(/[\]\\^-]/g, "\\$&")}]+`));
-      if (pieces.length === 1) { cur += val; hasToken = true; }
-      else pieces.forEach((p, k) => { if (k > 0) flush(); cur += p; if (p) hasToken = true; });
-      if (envUnresolved?.has(name)) for (const u of envUnresolved.get(name)) curUnresolved.add(u);
-    } else { cur += `$${m[0]}`; curUnresolved.add(name); hasToken = true; }
-    return m[0].length;
-  };
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (inSingle) { if (c === "'") inSingle = false; else cur += c; hasToken = true; continue; }
-    if (inDouble) {
-      if (c === "\\" && i + 1 < str.length && /["\\$`\n]/.test(str[i + 1])) cur += str[++i];
-      else if (c === '"') inDouble = false;
-      else { const adv = consumeVarAt(i, true); if (adv > 0) i += adv; else cur += c; }
-      hasToken = true; continue;
-    }
-    if (c === "\\" && i + 1 < str.length) { cur += str[++i]; hasToken = true; continue; }
-    if (c === "$" && str[i + 1] === "'") {
-      hasToken = true;
-      for (i += 2; i < str.length && str[i] !== "'"; i++) {
-        if (str[i] === "\\" && i + 1 < str.length) {
-          const esc = str[++i];
-          if (ANSI_ESC[esc]) cur += ANSI_ESC[esc];
-          else if (esc === "x" && /^[0-9a-fA-F]{2}/.test(str.slice(i + 1, i + 3))) { cur += String.fromCharCode(parseInt(str.slice(i + 1, i + 3), 16)); i += 2; }
-          else if (esc === "u" && /^[0-9a-fA-F]{4}/.test(str.slice(i + 1, i + 5))) { cur += String.fromCodePoint(parseInt(str.slice(i + 1, i + 5), 16)); i += 4; }
-          else if (/^[0-7]/.test(esc)) { const oct = /^[0-7]{1,3}/.exec(str.slice(i, i + 3))[0]; cur += String.fromCharCode(parseInt(oct, 8) & 0xff); i += oct.length - 1; }
-          else cur += esc;
-        } else cur += str[i];
-      }
-      continue;
-    }
-    if (c === "'") { inSingle = true; hasToken = true; continue; }
-    if (c === '"') { inDouble = true; hasToken = true; continue; }
-    if (/\s/.test(c)) { flush(); continue; }
-    if (c === ">" || c === "<") {
-      const extra = c === ">" && (str[i + 1] === ">" || str[i + 1] === "|") ? str[++i] : "";
-      if (hasToken && /^[012&]$/.test(cur)) { cur += c + extra; flush(); }
-      else { flush(); tokens.push(c + extra); if (unresolvedOut) unresolvedOut.push(new Set()); }
-      continue;
-    }
-    const adv = consumeVarAt(i);
-    if (adv > 0) { i += adv; continue; }
-    cur += c; hasToken = true;
-  }
-  flush();
-  return tokens;
+/** The group `( … )` a command consists of, with the redirections after it, or null. */
+function groupOf(part, mode) {
+  const { nodes } = read(part, mode), g = nodes.get(0);
+  if (g?.kind !== "(" || g.open) return null;
+  const rest = part.slice(g.end).trimStart(), redirected = nodes.get(part.length - rest.length)?.kind === ">" || redirectionAt(rest, /^\d*/.exec(rest)[0].length, mode);
+  return !rest || redirected ? { inner: part.slice(g.from, g.to).trim(), rest } : null;
 }
 
+const ANSI_ESCAPES = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+const ANSI_ESCAPE_RE = /\\(?:x\{([\da-fA-F]*)\}?|x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|c([\s\S])|([\s\S]))/g;
+/** The text of a `$'…'` string; a zero byte ends it. */
+const ansiC = (raw) => raw.replace(ANSI_ESCAPE_RE, (_, braced, hex, short, long, octal, control, other) => {
+  if (other !== undefined) return ANSI_ESCAPES[other] ?? other;
+  const wide = short ?? long, byte = octal === undefined ? parseInt((braced ?? hex) || "0", 16) : parseInt(octal, 8);
+  return String.fromCodePoint(wide !== undefined ? Math.min(parseInt(wide, 16), 0x10ffff) : control !== undefined ? control.charCodeAt(0) & 31 : byte & 255);
+}).replace(/\0[\s\S]*$/, "");
+
+/**
+ * Collects the words of a command and, apart from them, its redirections; `names`: the variables in a word nobody can tell.
+ * `prefix`: only assignments so far; `assigns`: the word at hand is one of them, `assigned` their number, `own` what they give;
+ * `split`: zsh reads other words; `bare`: the characters of the word that may form a file pattern, which goes where no file fits.
+ */
+class WordList {
+  words = []; redirections = []; text = ""; bare = ""; names = new Set(); open = false; operator = ""; both = false; prefix = true; assigns = false; assigned = 0; own = new Map(); split = false;
+  /** What an assignment sees: what those in front of it set, then `known`. The words behind them do not see that. */
+  lookup = (name) => { const key = name === "*" ? "@" : name; return (this.assigns && this.own.get(key)) || this.known?.(key); };
+  constructor(known = null) { this.known = known; }
+  add(text, plain = false) { this.bare += plain ? text : "\0"; this.text += text; this.open = true; }
+  /** Adds `text` as a word of its own. */
+  put(text) { this.flush(); this.add(text); this.flush(); }
+  drop() { this.text = this.bare = ""; this.names = new Set(); this.open = false; }
+  flush() {
+    if (this.open && (!GLOB_RE.test(this.bare) || this.operator)) {
+      const word = [this.text, this.names], set = this.assigns && !this.operator && assignmentOf(...word, this.lookup);
+      if (!this.operator || this.both) this.words.push(word);
+      if (this.operator) this.redirections.push([this.operator, new Set()], word); else if (this.assigns) this.assigned++;
+      if (set) this.own.set(...set);
+      Object.assign(this, { operator: "", both: false });
+    }
+    this.drop();
+  }
+  /** The words, then the operator and the target of each redirection; `words` on the result counts the words. */
+  result(namesOut) {
+    this.flush();
+    if (this.operator) this.redirections.push([this.operator, new Set()], ["", new Set()]);
+    const all = [...this.words, ...this.redirections], { words, assigned, own, split } = this;
+    if (namesOut) for (const [, names] of all) namesOut.push(names);
+    return Object.defineProperties(all.map(([text]) => text), { words: { value: words.length }, assigned: { value: assigned }, own: { value: own }, split: { value: split } });
+  }
+}
+
+/** Notes in `list` the redirection `operator` of a POSIX shell found at `i` of `str`; returns where its target begins. */
+function redirect(list, str, i, operator) {
+  const fd = /(?:^|[\s;&|<>()])(\d+)$/.exec(str.slice(Math.max(0, i - 12), i))?.[1] ?? "", kind = operator.replace(/[!|]$/, "");
+  const numbered = fd !== "" && list.open && list.text === fd && !kind.startsWith("&");
+  if (numbered) list.drop(); else list.flush();
+  let j = i + operator.length;
+  while (str[j] === " " || str[j] === "\t") j++;
+  // `2>&1` points at another descriptor; `>&word` writes both streams to a file.
+  const copies = kind.endsWith("&") && (kind[0] === "<" || /^(?:\d+-?|-)(?![^\s;&|<>()])/.test(str.slice(j, j + 24)));
+  list.operator = kind.endsWith("&") && !copies ? "&>" : (numbered ? fd : "") + (copies ? kind.slice(0, -1) : kind);
+  // `>! word` writes to `word` in zsh; for bash `!` is the file and `word` an argument.
+  list.both = operator.endsWith("!") && j > i + operator.length;
+  if (copies) list.add("&");
+  return j;
+}
+
+/** The redirections in the words of a command: `{ op, target, at }`, `at` being the index of the target. */
+export const redirectionsOf = (tokens) => tokens.flatMap((op, i) => (i >= (tokens.words ?? tokens.length) && (i - tokens.words) % 2 === 0 ? [{ op, target: tokens[i + 1], at: i + 1 }] : []));
+
+// In zsh `=`, `~` and `^` in front of a name are options (`$=x` splits the value) and give nothing without one; `${:-word}` is the word.
+const PLAIN_RE = /[^\s\\$'"`<>&|;([]+/y, VARIABLE_RE = /\$(?:[=~^]{0,2}([A-Za-z_]\w*)|[0-9@*#?!$-]|[=~^]{1,2})/y, NAME_RE = /\$\{?[#!=~^]*([A-Za-z_]\w*)/y;
+const PARAMETER_RE = /^[=~^]{0,2}([A-Za-z_]\w*|\d+|[@*#?!$-]|(?=:-))(?:\[([@*]|-?\d+)\])?(?:(?<=[@*]\]?):(\d+|\s+-\d+)(?::(\d+))?)?(?:(:?)([-=+?])([\s\S]*))?$/;
+const NAME_HEAD_RE = /\w+/y, ASSIGN_RE = /\+?=/y, NO_WORD_RE = /[\s<>&|;]|\d+[<>]/y, GLOB_RE = /[*?(#^]|\[.*\]|.~/s;
+// In a value: a blank in the text of a substitution, where nothing is split, and the start of each element of an array.
+const SOLID = "\ue000", ELEMENT = "\ue001";
+// What these give is known only when the command runs.
+const RUNTIME_VALUES = new Set(["`", "$(", "<(", ">(", "=(", "${", "$((", "$["]);
+
+/**
+ * The words of a command, without quotes and with the values of variables, then its redirections (`redirectionsOf`).
+ * A substitution stays in its word as written. `known(name)` gives `{ value, unknown }` of a variable or nothing; `names`
+ * receives for each word the variables whose value nobody can tell. `empty`: read those and substitutions as empty, which
+ * is what they often are. `whole`: as zsh does, which splits no value and counts the elements of an array from 1.
+ * `elements`: the text of an array, where nothing is an assignment. No shell splits the value of an assignment.
+ */
+export function tokenizeShellArgs(segment, { known = null, names = null, mode = "sh", empty = false, whole = false, elements = false } = {}) {
+  const str = String(segment ?? ""), { nodes, conds } = read(str, mode), list = Object.assign(new WordList(known), { prefix: !elements }), { lookup } = list;
+  let condEnd = 0;
+  const assignsAt = (i) => {
+    const end = i + (execAt(NAME_HEAD_RE, str, i)?.[0].length ?? 0);
+    return end > i && execAt(ASSIGN_RE, str, str[end] === "[" ? nodes.get(end)?.end ?? end : end) !== null;
+  };
+  /** Adds the value of a variable, as several words where the shell splits it (DECISIONS 2026-12-18), or else its name. */
+  const parameter = (name, source, quoted, index = "", from = "", length = "", found = lookup(name)) => {
+    const every = /[@*]/.test(name + index);
+    if (!found) {
+      if (!empty) list.add(source);
+      // `$?`, `$$`, `$#`, `$!` and `$-` never hold text of somebody else.
+      if (!empty && !/^[?$#!-]$/.test(name)) list.names.add(name);
+      return;
+    }
+    const { value, unknown } = found, array = value.includes(ELEMENT), ifs = lookup("IFS")?.value ?? " \t\n";
+    let items = value.split(ELEMENT);
+    if (array && !items[0]) items.shift();
+    if (empty && unknown.size > 0) items = items.map((item) => (/[$`]/.test(item) ? tokenizeShellArgs(item, { mode, empty }).join(" ") : ""));
+    // `$x` is the first element of an array in bash and all of them in zsh; the place of an element may be unknown.
+    if (/\d/.test(index) && !found.partial) items = [items[index < 0 ? items.length + +index : index - whole] ?? (unknown.size > 0 ? items.at(-1) : "")];
+    else if (from) items = (index ? items : ["$0", ...items]).slice(from).slice(0, length || undefined);
+    else if (array && !every && !whole && !found.partial) items.length = 1;
+    if (list.assigns || (quoted && (!every || /\*/.test(name + index)))) items = [items.join(ifs[0] ?? "")];
+    else if (!quoted && (!whole || !name) && ifs) items = items.flatMap((item) => item.split(new RegExp(`[${ifs.replace(/[\]\\^-]/g, "\\$&")}]+`)));
+    if (array || items.length > 1) list.split = true; else if (empty && !quoted) list.bare += value;
+    items.forEach((item, k) => {
+      if (k > 0) list.flush();
+      if (!item) return;
+      list.add(item.replaceAll(SOLID, " "), empty && !quoted);
+      for (const part of unknown) list.names.add(part);
+    });
+  };
+  /** Keeps a construct as it is written; its variables count as unresolved unless the command set them. */
+  const keep = (i, g) => {
+    if (empty && RUNTIME_VALUES.has(g.kind)) return;
+    list.add(list.assigns || elements ? str.slice(i, g.end).replace(/\s/g, SOLID) : str.slice(i, g.end));
+    for (let j = i; j < g.end; j++) {
+      const inner = nodes.get(j), name = str[j] === "$" ? execAt(NAME_RE, str, j)?.[1] : null;
+      if (inner?.kind === "'" || inner?.kind === "$'") j = inner.end - 1;
+      else if (name) for (const part of lookup(name)?.unknown ?? [name]) list.names.add(part);
+    }
+  };
+  /** What `$(echo …)` gives when its words are known, or null; a program named this way stays unread, and so refused. */
+  const echoed = (g) => {
+    const inner = str.slice(g.from, g.to), names = [], named = list.assigns || elements || list.words.length > list.assigned;
+    if (!named || g.open || !/^(?:\$\(|`)$/.test(g.kind) || !/^\s*echo\s[^\\#]*$/.test(inner) || splitTopLevel(inner, "all", null, mode).length > 1) return null;
+    const all = tokenizeShellArgs(inner, { known: lookup, names, mode, whole }), words = all.slice(1, all.words).join(" ");
+    return /[$`]/.test(words) || names.some((set) => set.size > 0) || redirectionsOf(all).some(({ op }) => op[0] !== "2") ? null : words.replace(/^(?:-[neE]+(?: |$))+/, "");
+  };
+  /** `${name}` and its forms with a default value; what the other forms give is unknown. */
+  const expansion = (i, g, quoted) => {
+    const m = g.open ? null : PARAMETER_RE.exec(str.slice(g.from, g.to));
+    if (!m) { keep(i, g); if (!empty) list.names.add(/\w+|$/.exec(str.slice(g.from, g.from + 200))[0] || "unknown"); return; }
+    const [, name, index, from, length, colon, operator, word] = m, found = lookup(name), sure = found?.unknown.size === 0, isSet = sure && (found.value !== "" || !colon);
+    if (!operator || operator === "?" || (isSet && operator !== "+")) { parameter(name, str.slice(i, g.end), quoted, index, from, length); return; }
+    if (operator === "+" && (sure ? !isSet : empty)) return;
+    if (!sure && !empty) list.names.add(name);
+    scan(g.to - word.length, g.to, quoted, true);
+  };
+  const construct = (i, g, quoted) => {
+    if (g.kind === "'") list.add(str.slice(g.from, g.to));
+    else if (g.kind === "$'") list.add(ansiC(str.slice(g.from, g.to)));
+    else if (g.kind === "${") expansion(i, g, quoted);
+    else if (g.kind === "a=(") {
+      const inner = [];
+      for (const word of tokenizeShellArgs(str.slice(g.from, g.to), { known: lookup, names: inner, mode, empty, elements: true })) list.add(ELEMENT + word);
+      for (const name of inner.flatMap((set) => [...set])) list.names.add(name);
+    } else if (g.kind === '"') { list.add(""); scan(g.from, g.to, true, false); }
+    else if (GROUPS.has(g.kind)) { list.add("(", empty); scan(g.from, g.to, false, false); if (!g.open) list.add(")"); }
+    // bash puts nothing in the place of `<()`.
+    else if (!/^[<>]\($/.test(g.kind) || g.to > g.from) {
+      const value = echoed(g);
+      if (value === null) keep(i, g); else parameter("", "", quoted, "", "", "", { value, unknown: new Set() });
+    }
+  };
+  /** Reads `from`–`to`; `plain`: the text of a default value, where operators are characters. */
+  const scan = (from, to, quoted, plain) => {
+    for (let i = from; i < to;) {
+      const run = execAt(PLAIN_RE, str, i)?.[0].length ?? 0, g = nodes.get(i), c = str[i];
+      if (!list.open && !quoted && !plain && !list.operator && !execAt(NO_WORD_RE, str, i)) list.prefix = list.assigns = list.prefix && assignsAt(i);
+      if (run > 0) { const next = Math.min(i + run, to); list.add(str.slice(i, next), empty && !quoted); i = next; continue; }
+      if (g) { construct(i, g, quoted); i = g.end; continue; }
+      if (conds.has(i)) condEnd = conds.get(i);
+      if (c === "\\") {
+        // At the very end of the text zsh and bash 3.2 drop a backslash.
+        const d = i + 1 < to ? str[i + 1] : "\n", literal = quoted && !/["\\$`\n]/.test(d);
+        if (literal) list.add(c); else if (d !== "\n") list.add(d);
+        i += literal ? 1 : 2;
+        continue;
+      }
+      if (c === "$") {
+        const m = execAt(VARIABLE_RE, str, i);
+        if (m) parameter(m[1] ?? m[0][1], m[0], quoted);
+        // The `$` of `$"…"` asks bash and zsh for a translation.
+        else if (quoted || mode === "dash" || nodes.get(i + 1)?.kind !== '"') list.add(c);
+        i += m ? m[0].length : 1;
+        continue;
+      }
+      if (!quoted && (c === " " || c === "\t" || c === "\n")) {
+        i++;
+        if (plain && (whole || list.assigns)) list.add(c); else { list.split ||= plain; list.flush(); }
+        continue;
+      }
+      if (!quoted && i < condEnd && /[<>&|;]/.test(c)) {
+        const operator = /^[<>&|;]+/.exec(str.slice(i, condEnd))[0];
+        list.put(operator);
+        i += operator.length;
+        continue;
+      }
+      const operator = quoted || plain ? "" : redirectionAt(str, i, mode);
+      if (operator) { i = redirect(list, str, i, operator); continue; }
+      list.add(c, empty && !quoted);
+      i++;
+    }
+  };
+  scan(0, str.length, false, false);
+  return list.result(names);
+}
+
+const PS_VARIABLE_RE = /\$(?:(?:\w+:)?(\w+)|[$?^])/y, PS_CODEPOINT_RE = /`u\{([\da-fA-F]{1,6})\}/y;
+// A `$( … )` in a string is read again at each level; the walk refuses such nesting far earlier.
+const MAX_WORD_DEPTH = 40;
+const PS_LEAD_RE = new RegExp(String.raw`^\s*(?:(?:&|\.(?=${PS_CALLED_RE.source})|${PS_KEYWORD_RE.source})\s*)*`, "i");
+/**
+ * The words of a PowerShell command, listed as `tokenizeShellArgs` does. Call operators and `return` are left out, commas
+ * separate words, and `( … )`, `@( … )` and `$( … )` are read in place: `git ('reset', '--hard')` runs `git reset --hard`.
+ */
+function powerShellWords(part, unresolvedOut = null, empty = false, level = 0) {
+  // What a word such as `x=1` sets for a POSIX shell is decided in the reading for that shell.
+  const list = Object.assign(new WordList(), { assigned: Infinity }), text = String(part ?? "");
+  const variable = (source, name) => {
+    if (/^\$null$/i.test(source)) { if (list.operator) list.add(""); return; }
+    if (empty) return;
+    list.add(source);
+    if (!/^\$(?:true|false|[$?^])$/i.test(source)) list.names.add(name);
+  };
+  const construct = (str, nodes, i, quoted, depth) => {
+    const g = nodes.get(i), starts = !list.open && !quoted;
+    if (depth > MAX_WORD_DEPTH) list.add(str.slice(i, g.end));
+    else if (g.kind === "${") variable(str.slice(i, g.end), str.slice(g.from, g.to).replace(/^\w+:/, ""));
+    else if (g.kind === "--%") {
+      for (const word of str.slice(g.from, g.to).match(/(?:"[^"]*"?|[^\s"])+/g) ?? []) { list.flush(); list.add(word.replace(empty ? /"|%\w+%/g : /"/g, "")); }
+    } else if (g.kind === ">") {
+      const [, operator, stream] = /^(.*?)(&\d)?$/.exec(str.slice(i, g.end));
+      list.flush();
+      list.operator = operator;
+      if (stream) { list.add(stream); list.flush(); }
+    } else if (GROUPS.has(g.kind)) { list.flush(); scan(str, nodes, g.from, g.to, false, depth + 1); list.flush(); }
+    else if (g.text !== undefined) {
+      const names = [];
+      list.add(powerShellWords(g.text.trim(), names, empty, depth + 1).join(" "));
+      for (const name of names.flatMap((set) => [...set])) list.names.add(name);
+    } else if (g.kind === "$(") {
+      const inner = str.slice(g.from, g.to).trim(), from = str.indexOf(inner, g.from);
+      scan(str, nodes, from, from + inner.length, false, depth + 1);
+      if (starts) list.flush();
+    } else {
+      // Two strings side by side are one string with a quote in it; a word that starts with a string ends with it.
+      for (let s = g; s;) {
+        list.add("");
+        if (s.kind === "'") list.add(str.slice(s.from, s.to)); else scan(str, nodes, s.from, s.to, true, depth + 1);
+        i = s.end;
+        const next = str[i] === "@" ? null : nodes.get(i);
+        s = next?.kind === s.kind ? next : null;
+        if (s) list.add(str[i]);
+      }
+      if (starts) list.flush();
+      return i;
+    }
+    return g.end;
+  };
+  const scan = (str, nodes, from, to, quoted, depth) => {
+    for (let i = from; i < to;) {
+      const c = str[i];
+      if (nodes.has(i)) { i = construct(str, nodes, i, quoted, depth); continue; }
+      if (c === "`" && i + 1 < to) {
+        const m = execAt(PS_CODEPOINT_RE, str, i);
+        list.add(m ? String.fromCodePoint(Math.min(parseInt(m[1], 16), 0x10ffff)) : str[i + 1]);
+        i += m ? m[0].length : 2;
+        continue;
+      }
+      const m = c === "$" ? execAt(PS_VARIABLE_RE, str, i) : null;
+      if (m) { variable(m[0], m[1] ?? ""); i += m[0].length; continue; }
+      if (!quoted && (PS_BLANK_RE.test(c) || ",;|&{}".includes(c))) { list.flush(); i++; continue; }
+      // `a>b` is one word; it counts as a write to `b` as well.
+      const target = c === ">" && !quoted ? /^>+([^\s;|&(){},'"]+)/.exec(str.slice(i, i + 300))?.[1] : null;
+      if (target) list.redirections.push([c, new Set()], [target, new Set()]);
+      list.add(!quoted && !list.open && /[\u2013-\u2015]/.test(c) ? "-" : c);
+      i++;
+    }
+  };
+  scan(text, read(text, "ps").nodes, level > 0 ? 0 : PS_LEAD_RE.exec(text)[0].length, text.length, false, level);
+  return list.result(unresolvedOut);
+}
+
+/** The program a word names; zsh replaces `=git` with the path of `git`. */
 export const baseBin = (tok) =>
-  path.posix.basename(String(tok ?? "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  path.posix.basename(String(tok ?? "").replace(/^=(?=.)/, "").replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
 
 /**
  * Skips assignments, `!` and wrapper programs (`sudo`, `env`, …) with their flags to find the program that runs.
@@ -611,125 +1047,62 @@ export const baseBin = (tok) =>
  * then carries `alt`: the reading where the first such flag takes one (DECISIONS 2026-12-14, fail closed).
  */
 export function unwrapCommandTokens(tokens, forceValueAt = -1) {
-  let idx = 0, envSplitCmd = null, ambiguousAt = -1, ambiguousCount = 0;
-  while (idx < tokens.length) {
+  const end = tokens.words ?? tokens.length;
+  let idx = 0, envSplitCmd = null, ambiguousAt = -1, ambiguousCount = 0, assignment = ASSIGNMENT_RE;
+  while (idx < end) {
     const tok = tokens[idx];
-    if (tok === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx++; continue; }
+    if (tok === "!" || assignment.test(tok)) { idx++; continue; }
     const base = baseBin(tok);
     if (!WRAPPER_BINS.has(base)) break;
+    // `env` and `sudo` take any word with `=` for a variable, whatever its name.
+    if (base === "env" || base === "sudo") assignment = /=/;
     idx++;
-    while (idx < tokens.length && tokens[idx].startsWith("-")) {
+    while (idx < end && tokens[idx].startsWith("-")) {
       const fl = tokens[idx], key = `${base}:${fl}`;
       if (fl === "--") { idx++; break; }
-      if (base === "env" && (fl === "-S" || fl === "--split-string") && tokens[idx + 1]) { envSplitCmd = tokens[idx + 1]; idx += 2; continue; }
+      // `env -S` splits its value into more words for itself; one with other characters than these is not read.
+      const split = base === "env" ? /^(?:-[iv0]*S|--s[a-z-]*(?:=|$))([\s\S]*)$/.exec(fl) : null;
+      if (split) {
+        const value = split[1] || (tokens[++idx] ?? "");
+        envSplitCmd = ["env", value, ...tokens.slice(idx + 1, end).map(quoteWord)].join(" ");
+        if (/[^\w@%+=:,./"' -]/.test(value)) ambiguousCount = 2;
+        idx = end;
+        break;
+      }
       if (WRAPPER_VALUE_FLAGS.has(key) || idx === forceValueAt) { idx += 2; continue; }
       // getopt: a short value flag with its value attached (`stdbuf -oL`, `sudo -uroot`) is one token.
       const attached = /^-[^-]./.test(fl) && WRAPPER_VALUE_FLAGS.has(`${base}:${fl.slice(0, 2)}`);
-      const known = attached || WRAPPER_BOOL_FLAGS.has(key) || fl.includes("=") || (base === "nice" && /^-\d+$/.test(fl)) || (base === "env" && (fl === "-S" || fl === "--split-string"));
+      const known = attached || WRAPPER_BOOL_FLAGS.has(key) || fl.includes("=") || (base === "nice" && /^-\d+$/.test(fl));
       if (!known) { ambiguousCount++; if (ambiguousAt < 0) ambiguousAt = idx; }
       idx++;
     }
     // `timeout [flags] DURATION cmd …` (audit F23): skip the duration operand too.
-    if (base === "timeout" && idx < tokens.length && /^\d/.test(tokens[idx])) idx++;
+    if (base === "timeout" && idx < end && /^\d/.test(tokens[idx])) idx++;
   }
-  const res = idx >= tokens.length
-    ? { bin: "", rawBin: "", args: [], all: [], argOffset: tokens.length, envSplitCmd }
-    : { bin: baseBin(tokens[idx]), rawBin: tokens[idx], args: tokens.slice(idx + 1), all: tokens.slice(idx), argOffset: idx + 1, envSplitCmd };
+  const all = tokens.slice(idx, end), res = { bin: baseBin(all[0]), rawBin: all[0] ?? "", args: all.slice(1), all, argOffset: Math.min(idx + 1, end), envSplitCmd };
   if (forceValueAt < 0 && ambiguousAt >= 0) res.alt = unwrapCommandTokens(tokens, ambiguousAt);
   // Two or more unknown flags, in either reading, give 2^n readings; `visitCommand` refuses instead of guessing.
   if (ambiguousCount >= (forceValueAt < 0 ? 2 : 1) || res.alt?.tooAmbiguous) res.tooAmbiguous = true;
   return res;
 }
 
-function extractCompoundBody(part) {
-  const opener = part[0], closer = opener === "(" ? ")" : opener === "{" && /^\{\s/.test(part) ? "}" : null;
-  if (!closer || part.startsWith("((")) return null;
-  let depth = 0, inS = false, inD = false;
-  for (let i = 0; i < part.length; i++) {
-    const c = part[i];
-    if (c === "\\" && !inS) { i++; continue; }
-    if (c === "'" && !inD) inS = !inS;
-    else if (c === '"' && !inS) inD = !inD;
-    else if (!inS && !inD) {
-      if (c === opener) depth++;
-      else if (c === closer && --depth === 0) {
-        const rest = part.slice(i + 1).trim();
-        return !rest || /^[012&]?[><]/.test(rest) ? { inner: part.slice(1, i).trim(), rest } : null;
-      }
-    }
-  }
-  return null;
-}
-
-export const PS_NO_VAL_FLAGS = new Set([
-  "-nop", "-noprofile", "-noni", "-noninteractive", "-nol", "-nologo",
-  "-sta", "-mta", "-b", "-bypass", "-sshs", "-login", "-l", "-v",
-  "-noe", "-noexit",
-]);
-export const PS_VAL_FLAGS = new Set([
-  "-ep", "-executionpolicy", "-w", "-windowstyle", "-inputformat", "-if",
-  "-outputformat", "-of", "-configurationname", "-version",
-  "-wd", "-workingdirectory", "-settingsfile", "-custompipename", "-configurationfile",
-]);
-export const PS_ENCODED_FLAG_RE = /^-(?:e|ec|enc|encoded|encodedcommand)(?:[:=](.*))?$/i;
-export const PS_COMMAND_FLAG_RE = /^-(?:c|command)(?:[:=](.*))?$/i;
-export const PS_FILE_FLAG_RE = /^-(?:f|file)(?:[:=](.*))?$/i;
-export const CMD_NO_VAL_FLAGS = new Set([
-  "/d", "/q", "/v:on", "/v:off", "/e:on", "/e:off", "/f:on", "/f:off", "/s", "/u", "/a",
-]);
+const PS_NO_VAL_FLAGS = setOf("-nop -noprofile -noni -noninteractive -nol -nologo -sta -mta -b -bypass -sshs -login -l -v -noe -noexit");
+const PS_VAL_FLAGS = setOf("-ep -executionpolicy -w -windowstyle -inputformat -if -outputformat -of -configurationname -version -wd -workingdirectory -settingsfile -custompipename -configurationfile");
+const CMD_NO_VAL_FLAGS = setOf("/d /q /v:on /v:off /e:on /e:off /f:on /f:off /s /u /a");
 export const CMD_SWITCH_RE = /^\/-?[a-z](?::[^\s/\\]*)?$/i;
-
-/** Tokenizes a Windows/PowerShell command segment while preserving literal backslashes. */
-export function rawWinTokens(part) {
-  const str = String(part ?? ""), out = [];
-  let cur = "", inS = false, inD = false, has = false;
-  const flush = () => { if (!has) return; out.push(cur); cur = ""; has = false; };
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i];
-    if (inS) { if (c === "'") inS = false; else cur += c; has = true; continue; }
-    if (inD) { if (c === '"') inD = false; else cur += c; has = true; continue; }
-    if (c === "'") { inS = true; has = true; continue; }
-    if (c === '"') { inD = true; has = true; continue; }
-    if (/\s/.test(c)) { flush(); continue; }
-    if (c === ">" || c === "<") {
-      const extra = c === ">" && (str[i + 1] === ">" || str[i + 1] === "|") ? str[++i] : "";
-      if (has && /^[012&]$/.test(cur)) { cur += c + extra; flush(); }
-      else { flush(); out.push(c + extra); }
-      continue;
-    }
-    cur += c; has = true;
-  }
-  flush();
-  return out;
-}
 
 /** Parses PowerShell (`powershell`/`pwsh`) CLI flags into `{ kind: 'command'|'encoded'|'file'|'positional'|'none', ... }`. */
 export function parsePowerShellCli(args) {
+  const operand = (list) => (/\.ps1$/i.test(list[0]) ? { kind: "file", file: list[0] } : { kind: "positional", command: list.join(" ") });
   for (let i = 0; i < args.length; i++) {
-    const a = String(args[i] ?? "");
-    if (a === "--") {
-      const next = args[i + 1];
-      if (!next) return { kind: "none" };
-      if (/\.ps1$/i.test(next)) return { kind: "file", file: next };
-      return { kind: "positional", command: args.slice(i + 1).join(" ") };
-    }
-    const sep = a.search(/[:=]/);
-    const flag = (sep === -1 ? a : a.slice(0, sep)).toLowerCase();
-    const hasAttached = sep !== -1;
+    const a = String(args[i] ?? ""), [, name, attached] = /^([^:=]*)(?:[:=]([\s\S]*))?$/.exec(a), flag = name.toLowerCase(), rest = args.slice(i + 1);
+    if (a === "--") return rest[0] ? operand(rest) : { kind: "none" };
     if (PS_NO_VAL_FLAGS.has(flag)) continue;
-    if (PS_VAL_FLAGS.has(flag)) { if (!hasAttached) i++; continue; }
-    const encMatch = PS_ENCODED_FLAG_RE.exec(a);
-    if (encMatch) return { kind: "encoded", payload: encMatch[1] !== undefined ? encMatch[1] : args[i + 1] };
-    const cmdMatch = PS_COMMAND_FLAG_RE.exec(a);
-    if (cmdMatch) {
-      const head = cmdMatch[1] !== undefined ? (cmdMatch[1] ? [cmdMatch[1]] : []) : [];
-      return { kind: "command", command: [...head, ...args.slice(i + 1)].join(" ") };
-    }
-    const fileMatch = PS_FILE_FLAG_RE.exec(a);
-    if (fileMatch) return { kind: "file", file: fileMatch[1] !== undefined ? fileMatch[1] : (args[i + 1] ?? "") };
-    if (!a.startsWith("-")) {
-      return /\.ps1$/i.test(a) ? { kind: "file", file: a } : { kind: "positional", command: args.slice(i).join(" ") };
-    }
+    if (PS_VAL_FLAGS.has(flag)) { if (attached === undefined) i++; continue; }
+    if (/^-(?:e|ec|enc|encoded|encodedcommand)$/.test(flag)) return { kind: "encoded", payload: attached ?? rest[0] };
+    if (/^-(?:c|command)$/.test(flag)) return { kind: "command", command: (attached ? [attached, ...rest] : rest).join(" ") };
+    if (/^-(?:f|file)$/.test(flag)) return { kind: "file", file: attached ?? rest[0] ?? "" };
+    if (!a.startsWith("-")) return operand(args.slice(i));
   }
   return { kind: "none" };
 }
@@ -739,93 +1112,168 @@ export function parseCmdCli(args) {
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i] ?? ""), low = a.toLowerCase();
     if (CMD_NO_VAL_FLAGS.has(low)) continue;
-    if (/^\/[ck]$/i.test(a)) return { kind: "command", command: args.slice(i + 1).join(" ") };
-    const m = /^\/[ck](.+)$/i.exec(a);
-    if (m) return { kind: "command", command: [m[1], ...args.slice(i + 1)].join(" ") };
-    if (a === "--") {
-      const next = args[i + 1];
-      return next && next !== "-" ? { kind: "file", file: next } : { kind: "none" };
-    }
-    if (!a.startsWith("-") && !CMD_SWITCH_RE.test(a)) return a === "-" ? { kind: "none" } : { kind: "file", file: a };
+    const m = /^\/[ck](.*)$/i.exec(a);
+    if (m) return { kind: "command", command: [...(m[1] ? [m[1]] : []), ...args.slice(i + 1)].join(" ") };
+    if (a === "--") return args[i + 1] && args[i + 1] !== "-" ? { kind: "file", file: args[i + 1] } : { kind: "none" };
+    if (!a.startsWith("-") && !CMD_SWITCH_RE.test(a)) return { kind: "file", file: a };
   }
   return { kind: "none" };
 }
 
-function decodePsUtf16Le(b64) {
-  if (!b64 || b64.length < 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null;
-  const decoded = Buffer.from(b64, "base64").toString("utf16le").replace(/^\uFEFF/, "").replace(/\0/g, "").trim();
-  return decoded || null;
+/** The command in the `payload` of `pwsh -EncodedCommand`, or "". */
+const decodePsUtf16Le = (payload) => (/^(?=.{4})[A-Za-z0-9+/]+={0,2}$/.test(payload ?? "") ? Buffer.from(payload, "base64").toString("utf16le").replace(/^\uFEFF|\0/g, "").trim() : "");
+
+/**
+ * Where the options of a shell end: at the script, or at the code after `-c`. Each `o` takes an option name from the next
+ * word in bash; in zsh (`attached`) the name may be the rest of the word.
+ */
+function operandAt(args, from = 0, attached = false) {
+  let i = from;
+  for (; /^[-+]/.test(args[i] ?? ""); i++) {
+    const a = args[i];
+    if (a === "-" || a === "--") return i + 1;
+    if (a.startsWith("--")) { if (/^--(?:rcfile|init-file|emulate)$/.test(a)) i++; continue; }
+    i += attached ? Number(/o$/.test(a)) : (a.match(/o/gi) ?? []).length;
+  }
+  return i;
 }
 
-function extractPsOrCmdNested(bin, args) {
-  if (bin === "powershell" || bin === "pwsh") {
-    const parsed = parsePowerShellCli(args);
-    if ((parsed.kind === "command" || parsed.kind === "positional") && parsed.command) return parsed.command;
-    if (parsed.kind === "encoded") return decodePsUtf16Le(parsed.payload);
-  } else if (bin === "cmd") {
-    const parsed = parseCmdCli(args);
-    if (parsed.kind === "command" && parsed.command) return parsed.command;
-  }
-  return null;
-}
+/** `word` as one word of a command line; the variables and substitutions in it stay what they are. */
+const quoteWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `"${word.replace(/["\\]/g, "\\$&")}"`);
+const XARGS_LONG_VALUE = ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"];
+/** Whether an option of xargs takes the next word; `-i`, `-l` and `-e` take only what is attached to them. */
+const xargsTakesValue = (a) => /^-[0oprtx]*[adEILnPsJRS]$/.test(a) || (/^--\w/.test(a) && !a.includes("=") && XARGS_LONG_VALUE.some((flag) => flag.startsWith(a)));
 
-export function extractNestedCommands({ bin, args, envSplitCmd, rawPart = null }) {
-  const nested = envSplitCmd ? [envSplitCmd] : [];
-  if (SHELL_BINS.has(bin)) {
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i], att = /^-[a-zA-Z]*c(.+)$/.exec(a);
-      if (/^-[a-zA-Z]*c$/.test(a)) { const cmdArg = args[i + 1] === "--" ? args[i + 2] : args[i + 1]; if (cmdArg) nested.push(cmdArg); break; }
-      if (att) { nested.push(att[1]); break; }
-    }
-  } else if (bin === "powershell" || bin === "pwsh" || bin === "cmd") {
-    const posixChild = extractPsOrCmdNested(bin, args);
-    let winChild = null;
-    if (rawPart && rawPart.includes("\\")) {
-      const winUnwrapped = unwrapCommandTokens(rawWinTokens(rawPart));
-      if (winUnwrapped.bin === bin) winChild = extractPsOrCmdNested(winUnwrapped.bin, winUnwrapped.args);
-    }
-    if (winChild) {
-      nested.push(winChild);
-      if (posixChild && posixChild !== winChild && (rawPart.includes("$") || rawPart.includes('\\"') || rawPart.includes("$'"))) {
-        nested.push(posixChild);
-      }
-    } else if (posixChild) {
-      nested.push(posixChild);
-    }
-  } else if (bin === "eval" && args.length > 0) nested.push(args.join(" "));
-  else if (bin === "trap") {
-    // bash runs the action string of `trap ACTION SIGNAL…` as code (DECISIONS 2026-12-18).
-    const rest = args[0] === "--" ? args.slice(1) : args;
-    if (rest.length >= 2 && rest[0] !== "" && !rest[0].startsWith("-")) nested.push(rest[0]);
+/** The command lines a command hands to a shell, to `eval` or to the program it starts. */
+export function extractNestedCommands({ bin, args, envSplitCmd }) {
+  const nested = envSplitCmd ? [envSplitCmd] : [], rest = args[0] === "--" ? args.slice(1) : args;
+  if (SHELL_BINS.has(bin) || bin === "emulate") {
+    const at = args.findIndex((a) => /^-[a-zA-Z]*c/.test(a)), attached = at < 0 ? "" : args[at].slice(args[at].indexOf("c") + 1);
+    if (/[^a-zA-Z]/.test(attached)) nested.push(attached);
+    if (at >= 0) nested.push(args[operandAt(args, at)], args[operandAt(args, at, true)]);
+    return [...new Set(nested.filter(Boolean))];
   }
-  else if (bin === "xargs" && args.length > 0) {
-    let i = 0;
-    while (i < args.length && args[i].startsWith("-")) i += XARGS_VALUE_FLAGS.has(args[i]) ? 2 : 1;
-    if (i < args.length) nested.push(args.slice(i).join(" "));
+  if (bin === "powershell" || bin === "pwsh" || bin === "cmd") {
+    const cli = bin === "cmd" ? parseCmdCli(args) : parsePowerShellCli(args), child = cli.kind === "encoded" ? decodePsUtf16Le(cli.payload) : cli.command;
+    if (child) nested.push(child);
+  } else if (bin === "eval") nested.push(rest.join(" "));
+  // bash runs the action string of `trap ACTION SIGNAL…` as code (DECISIONS 2026-12-18).
+  else if (bin === "trap" && rest.length >= 2 && /^[^-]/.test(rest[0])) nested.push(rest[0]);
+  // These two start a program with the words as they stand, so a word keeps its blanks (DECISIONS 2026-12-22).
+  else if (bin === "xargs") {
+    let i = 0, mark = "";
+    for (let m; args[i]?.startsWith("-"); i += xargsTakesValue(args[i]) ? 2 : 1) {
+      if ((m = /^(?:-[0oprtx]*([IJi])|--r[a-z]*=?)([\s\S]*)$/.exec(args[i]))) mark = m[2] || (/[IJ]/.test(m[1]) ? args[i + 1] : "{}");
+    }
+    // What xargs reads is unknown: it stands in the place of the mark, or behind a command that lacks its program, subcommand or script, and behind a shell.
+    const words = args.slice(i).map((word) => (mark ? word.replaceAll(mark, "$(xargs)") : word)), run = unwrapCommandTokens(words);
+    const lacks = run.bin === "git" ? gitCommandOf(run.args) === undefined
+      : (!mark && SHELL_BINS.has(run.bin)) || ((!run.bin || run.bin === bin || SCRIPT_INTERPRETER_BINS.has(run.bin)) && run.args.every((a) => a.startsWith("-")));
+    if (words.length > 0 && lacks) words.push("$(xargs)");
+    nested.push(words.map(quoteWord).join(" "));
   } else if (bin === "find") {
-    const ex = args.findIndex((a) => a === "-exec" || a === "-execdir");
-    if (ex !== -1) {
-      const end = args.findIndex((a, idx) => idx > ex && (a === ";" || a === "+"));
-      const slice = args.slice(ex + 1, end === -1 ? undefined : end);
-      if (slice.length > 0) nested.push(slice.join(" "));
+    for (let i = 0, from = -1; i <= args.length; i++) {
+      const ends = i === args.length || args[i] === ";" || (args[i] === "+" && args[i - 1] === "{}");
+      if (from >= 0 && ends) { nested.push(args.slice(from, i).map(quoteWord).join(" ")); from = -1; } else if (from < 0 && /^-(?:exec|ok)(?:dir)?$/.test(args[i] ?? "")) from = i + 1;
     }
   }
-  return nested;
+  return nested.filter(Boolean);
 }
 
-function recordLocalEnv(tokens, { bin, args, argOffset }, unresolvedList, envMap, envUnresolved) {
-  const setVar = (tok, tokIdx) => {
-    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
-    if (!m) return;
-    envMap.set(m[1], m[2]);
-    const u = unresolvedList?.[tokIdx];
-    if (u?.size > 0) envUnresolved.set(m[1], new Set(u)); else envUnresolved.delete(m[1]);
-  };
-  if (!bin) tokens.forEach((tok, idx) => setVar(tok, idx));
-  else if (ENV_DECL_BINS.has(bin)) args.forEach((a, i) => { if (!a.startsWith("-")) setVar(a, argOffset + i); });
-  else if (bin === "unset") args.forEach((a) => { if (!a.startsWith("-")) { envMap.delete(a); envUnresolved.delete(a); } });
-  else if (SHELL_BINS.has(bin) || bin === "eval" || bin === "env") for (let i = 0; i < argOffset - 1; i++) setVar(tokens[i], i);
+// Builtins that put a value in the variables they name, or in one of these.
+const SETTER_BINS = setOf("read printf print mapfile readarray getopts set vared wait zparseopts strftime"), SETTER_DEFAULTS = setOf("REPLY reply MAPFILE OPTARG");
+// Variables the shell sets on its own.
+const SHELL_SET_RE = /^(?:_|BASH_REMATCH|MATCH|match)$/;
+/**
+ * What the assignment `word` gives a variable, as `[name, { value, unknown, partial }]`, or null; `names`: what nobody can
+ * tell in the word. `partial`: nobody can tell the order of elements set one by one, or what the shell puts there itself.
+ */
+function assignmentOf(word, names, known) {
+  const [, name, subscript, append, text] = /^(\w+|@)(\[[\s\S]*?\])?(\+?)=([\s\S]*)$/.exec(word) ?? [];
+  if (!name) return null;
+  const mark = SAFE_RUNTIME_VARS.has(name) ? "unknown" : name, old = append || subscript ? known(name) ?? { value: `$${mark}`, unknown: [mark] } : { value: "", unknown: [] };
+  const value = text.replace(/\ue001\[[^\]]*\]\+?=/g, ELEMENT), partial = Boolean(subscript) || value !== text || SHELL_SET_RE.test(name);
+  // What a substitution gives, and whether `$((1/0))` gives anything, is known only when the command runs.
+  const unknown = new Set([...names, ...old.unknown, ...(partial || /`|\$[([]|[<>=]\(/.test(value) ? [mark] : [])]);
+  return [name, { value: old.value + (subscript ? ELEMENT : "") + value, unknown, partial }];
 }
+/** Whether a builtin or an assignment surely takes effect in the shell itself: no redirection that may fail, no other program in front. */
+const runsHere = (tokens, { bin, rawBin, argOffset }) => tokens.assigned === Infinity
+  || (tokens.length === tokens.words && bin === rawBin && tokens.assigned === argOffset - (bin ? 1 : 0));
+
+/**
+ * What is known about the variables while a command is read. `last` holds for each the `{ value, unknown }` it got last,
+ * `unknown` being the names in it whose value nobody can tell. That assignment may have failed, as one of a read-only
+ * variable does, or not have run, so a command is read with every value its variables were `given` so far.
+ */
+class Variables {
+  last = new Map(); given = new Map(); exported = new Set(); loose = new Set();
+  get = (name) => this.last.get(name);
+  /** The variables for another process, whose changes stay there. */
+  copy() { return Object.assign(new Variables(), { last: new Map(this.last), given: this.given, loose: this.loose, exported: new Set(this.exported) }); }
+  /** Notes a value that a variable may have, or each element of an array set one by one; more than can be tried are refused where they are used. */
+  add(name, entry) {
+    const list = this.given.get(name) ?? [], same = list.find((e) => e.value === entry.value && e.unknown.size === entry.unknown.size && !e.partial === !entry.partial);
+    if (!same && list.length <= PARSE_LIMITS.maxParts) this.given.set(name, (list.push(entry), list));
+    if (!same && entry.partial) for (const value of entry.value.split(ELEMENT).slice(1)) this.add(name, { value, unknown: /[$`]/.test(value) ? entry.unknown : new Set(), partial: true });
+    return same ?? entry;
+  }
+  set(name, entry) { this.last.set(name, this.add(name, entry)); if (entry.partial) this.forget(name); }
+  forget(name) { const mark = SAFE_RUNTIME_VARS.has(name) ? "unknown" : name; this.set(name, { value: `$${mark}`, unknown: new Set([mark]) }); }
+  /** What changed since `before` may not have; a variable that had no value then may have none. */
+  settle(before) { for (const [name, entry] of before ? this.last : []) if (before.get(name) !== entry) { this.loose.add(name); if (!before.has(name)) this.forget(name); } }
+  /** Runs `fn`, whose changes may not last. */
+  joined(fn) { const before = new Map(this.last); fn(); this.settle(before); }
+  /** Reads one assignment word; returns the name it sets. */
+  assign(word, names) { const [name, entry] = assignmentOf(word, names, this.get) ?? []; if (name) this.set(name, entry); return name; }
+  /** Sets `$1`, `$2`, … and `$@`. */
+  assignWords(words, names) {
+    for (const [i, word] of words.entries()) this.assign(`${i + 1}=${word}`, names[i] ?? []);
+    this.assign(`@=${words.map((word) => ELEMENT + word).join("")}`, names.flatMap((set) => [...set]));
+  }
+  /** Notes what the words of a command may set, in a reading where its variables have the values in `chosen`. */
+  give(tokens, names, chosen) {
+    const sets = tokens.slice(tokens.assigned).map((word, i) => assignmentOf(word, names[tokens.assigned + i], (name) => chosen.get(name) ?? this.get(name)));
+    // `x="$x y"` read with every value of x would double their number each time.
+    for (const [name, entry] of [...tokens.own, ...sets.filter(Boolean)]) if (!chosen.has(name) || chosen.get(name) === this.get(name) || this.loose.has(name)) this.add(name, entry);
+  }
+  /** Follows what the command itself does to the variables of its shell. */
+  record(tokens, reading, names) {
+    const { bin, args, argOffset } = reading, sure = runsHere(tokens, reading), before = sure || bin ? null : new Map(this.last);
+    if (!bin) for (const [name, entry] of tokens.own) this.set(name, entry);
+    this.settle(before);
+    const operand = operandAt(args), words = this.get("@"), declares = ENV_DECL_BINS.has(bin) || bin === "unset", computed = (a) => /^[^=]*[$`]/.test(a);
+    if (bin === "set" && (operand < args.length || args.includes("--"))) this.assignWords(args.slice(operand), names.slice(argOffset + operand, tokens.words));
+    if (bin === "shift" && words) this.assignWords(words.value.split(ELEMENT).slice(1 + Number(args[0] ?? 1) || 1), Array(words.value.length).fill(words.unknown));
+    if (declares && sure && !/^(?:declare|local|typeset)$/.test(bin) && !args.some((a) => computed(a) || /^[-+](?!-$)./.test(a))) {
+      for (const [i, a] of args.entries()) {
+        const name = this.assign(bin === "unset" ? `${a}=` : a, names[argOffset + i]) ?? a;
+        if (bin === "export") this.exported.add(name);
+      }
+    } else if (declares || (SETTER_BINS.has(bin) && (bin !== "set" || args.some((a) => /^[-+]\w*A/.test(a))))) {
+      // dash knows no `declare`, an option may fail or tie two names together, and a computed name may be any of them.
+      const named = args.filter((a, i) => !bin.startsWith("print") || /^-v./.test(a) || args[i - 1] === "-v"), text = named.join(" "), any = named.some(computed);
+      for (const name of [...this.last.keys(), ...SAFE_RUNTIME_VARS]) if (any || text.includes(name) || SETTER_DEFAULTS.has(name)) this.forget(name);
+      if (declares) for (const [name] of text.matchAll(/(?<![-+\w])[A-Za-z_]\w*/g)) this.forget(name);
+      // `read x <<< a` and `printf -v x a` give a word of the command.
+      else for (const value of [...new Set(tokens.slice(argOffset))].slice(0, PARSE_LIMITS.maxParts + 1)) { const entry = { value, unknown: new Set() }; for (const name of named) this.add(name, entry); }
+    }
+  }
+}
+
+/** `text` as cmd reads it: `'` and `#` mean nothing there, `^` escapes the next character and `\` stands in paths. */
+const cmdText = (text) => text.replace(/\^\r?\n?/g, "").replace(/['#]/g, " ").replace(/\\/g, "/");
+
+// Where dash reads a text otherwise than bash does.
+const DASH_RE = /\$['"[]|\[\[|&>|\(\(/;
+/** Whether bash 3.2 ends a string or a substitution of `text` elsewhere: it only counts brackets and quotes in one. */
+function differsInOldBash(text) {
+  if (!/[$<>](?:\\\n)*\(|\$(?:\\\n)*\$/.test(text)) return false;
+  const { nodes, unsure } = read(text, "old");
+  return unsure || [...read(text).nodes].some(([start, g]) => !g.sub && nodes.get(start)?.to !== g.to);
+}
+const PS_TARGET = String.raw`(?:\[[^\]]*\]\s*)*(?:\$\{[^}]*\}|\$|(?<=\])::)[^\s'"=(;|&,]*`;
+const PS_ASSIGN_RE = new RegExp(String.raw`^\s*${PS_TARGET}(?:\s*,\s*${PS_TARGET})*\s*(?:[-+*/%]|\?\?)?=(?!=)\s*`);
 
 /**
  * Inspection limits for `visitCommand`. When a limit would leave part of the command unread,
@@ -834,134 +1282,219 @@ function recordLocalEnv(tokens, { bin, args, argOffset }, unresolvedList, envMap
  */
 export const PARSE_LIMITS = Object.freeze({ maxParts: 150, maxDepth: 32, maxChars: 65536, maxMs: 2000 });
 
-export function visitCommand(command, { envMap = null, envUnresolved = null, onPipeline = null, onPart = null, onHeredoc = null, onLimit = null } = {}) {
-  const visiting = new Set(), t0 = Date.now();
-  let count = 0, depth = 0, stopped = null, exhausted = null;
+/**
+ * Walks every command that `command` runs. `ps`: false for text a POSIX shell gets, "only" for PowerShell, true when
+ * either may get it: then both readings count. A text that dash reads otherwise than bash is read both ways as well.
+ * - `onPart({ part, tokens, unwrapped, unresolvedList, mode, emptied })`: a simple command; `emptied()` unwraps it with
+ *   every unknown part read as empty. `{ result }` stops the walk, `{ stopSubtree }` skips the commands it starts;
+ * - `onPipeline(stages, binsOf)`: a pipeline; `binsOf(k)` lists the programs of stage `k`;
+ * - `onHeredoc(hd, { bins, walk })`: a heredoc, the programs that may read it, and `walk()` to read it as shell code.
+ */
+export function visitCommand(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, ps = true } = {}) {
+  const visiting = new Set(), aliases = new Map(), expanding = new Set(), t0 = Date.now();
+  let vars = variables, count = 0, depth = 0, stopped = null, exhausted = null;
   const exhaust = (kind) => {
     if (exhausted === null) { exhausted = kind; if (stopped === null && onLimit) stopped = onLimit(kind) ?? null; }
     return true;
   };
-  const over = () => exhausted !== null ||
-    (count >= PARSE_LIMITS.maxParts && exhaust("parts")) ||
-    (Date.now() - t0 > PARSE_LIMITS.maxMs && exhaust("time"));
+  const over = () => exhausted !== null || (count >= PARSE_LIMITS.maxParts && exhaust("parts")) || (Date.now() - t0 > PARSE_LIMITS.maxMs && exhaust("time"));
   if (String(command ?? "").length > PARSE_LIMITS.maxChars) { exhaust("length"); return stopped; }
-  function walkUnit(unit) {
-    if (!unit || stopped !== null || visiting.has(unit) || over()) return;
+  /** The programs `text` runs, those in its groups, substitutions and nested shells included. */
+  const programsIn = (text, as) => {
+    const bins = [];
+    visitCommand(text, { variables: vars.copy(), ps: as, onPart: ({ unwrapped }) => { bins.push(unwrapped.bin); } });
+    return bins.filter(Boolean);
+  };
+  const walkApart = (texts, as) => { for (const text of texts) vars.joined(() => walkUnit(text, as)); };
+
+  /** Reads `unit` in every way its shell may read it; `as` is `ps` for this text. */
+  function walkUnit(unit, as) {
+    const key = `${as} ${unit}`;
+    if (!unit || stopped !== null || visiting.has(key) || over()) return;
     if (depth >= PARSE_LIMITS.maxDepth) { exhaust("depth"); return; }
-    visiting.add(unit);
+    visiting.add(key);
     depth++;
+    const readings = [], seen = new Set();
+    // Some shells drop the carriage returns of a text with Windows line ends, others keep them in the words.
+    if (as !== "only") for (const text of new Set([unit, unit.replace(/\r(?=\n|$)/g, "")])) {
+      readings.push([text, "sh"]);
+      if (DASH_RE.test(text.replaceAll("\\\n", ""))) readings.push([text, "dash"]);
+      if (differsInOldBash(text)) readings.push([text, "old"]);
+    }
+    // PowerShell runs nothing of a text it cannot parse, and where a POSIX shell may get it that reading is there already.
+    if (as === "only" || (as && !read(unit, "ps").invalid)) readings.push([unit, "ps"]);
     try {
-      const heredocs = [];
-      const clean = joinLineContinuations(unit.includes("<<") ? stripHeredocs(unit, heredocs) : unit);
-      // Fail closed (DECISIONS 2026-12-14): loops, conditionals, functions and blocks are not read, so refused.
-      if (shellControlConstruct(clean)) { exhaust("grammar"); return; }
-      for (const pipeline of splitTopLevel(clean, "list")) {
-        if (stopped !== null || over()) return;
-        const stages = splitTopLevel(pipeline, "pipe");
-        if (onPipeline && stages.length >= 2) { const hit = onPipeline(stages); if (hit) { stopped = hit; return; } }
-        for (const part of stages) {
-          if (stopped !== null || over()) return;
-          const compound = extractCompoundBody(part);
-          if (compound) { walkUnit(compound.inner); if (stopped === null && compound.rest) walkUnit(`: ${compound.rest}`); continue; }
-          const subshells = extractBalancedSubshells(part);
-          for (const inner of subshells) walkUnit(inner);
-          for (const inner of extractBackticks(part)) walkUnit(inner);
-          // PowerShell runs a `( … )` group anywhere in a command (DECISIONS 2026-12-14).
-          for (const inner of extractParenGroups(part)) if (!subshells.includes(inner)) walkUnit(inner);
-          if (stopped !== null) return;
-          count++;
-          const unresolvedList = envMap ? [] : null, tokens = tokenizeShellArgs(part, envMap, unresolvedList, envUnresolved);
-          const unwrapped = unwrapCommandTokens(tokens);
-          // Fail closed (DECISIONS 2026-12-14): several unknown wrapper flags give too many readings.
-          if (unwrapped.tooAmbiguous) { exhaust("wrapper-flags"); return; }
-          if (envMap) recordLocalEnv(tokens, unwrapped, unresolvedList, envMap, envUnresolved);
-          // An unknown wrapper flag gives two readings of the same tokens; the caller checks both.
-          for (const reading of unwrapped.alt ? [unwrapped, unwrapped.alt] : [unwrapped]) {
-            let skipChildren = false;
-            if (onPart) {
-              const res = onPart({ part, tokens, unwrapped: reading, unresolvedList });
-              if (res?.stopSubtree) skipChildren = true;
-              else if (res?.result !== undefined && res?.result !== null) { stopped = res.result; return; }
-            }
-            if (!skipChildren) for (const child of extractNestedCommands({ ...reading, rawPart: part })) walkUnit(child);
-            if (stopped !== null) return;
-          }
-        }
-      }
-      // An unquoted heredoc body expands `$( )`, backticks and bash 5.3 `${ …; }` (DECISIONS 2026-12-14).
-      for (const hd of heredocs) {
-        if (stopped !== null) return;
-        if (hd.quoted) continue;
-        if (/\$\{[\s|]/.test(hd.body)) { exhaust("grammar"); return; }
-        for (const inner of [...extractBalancedSubshells(hd.body), ...extractBackticks(hd.body)]) walkUnit(inner);
-      }
-      if (stopped === null && onHeredoc && heredocs.length) {
-        const binsOf = (txt) => segments(txt).flatMap((s) => commandBins(tokenizeShellArgs(s, envMap))).filter(Boolean);
-        for (const hd of heredocs) {
-          if (stopped !== null) return;
-          const hit = onHeredoc(hd, { stageBins: binsOf(hd.stageText), pipeBins: splitTopLevel(hd.pipeText, "pipe").flatMap(binsOf), walk: walkUnit });
-          if (hit) { stopped = hit; return; }
-        }
-      }
-    } finally { visiting.delete(unit); depth--; }
+      readings.forEach(([text, mode], k) => {
+        let repeats = k > 0;
+        // A later reading skips what an earlier one has walked, up to the first difference between them.
+        const again = (...what) => {
+          if (readings.length === 1) return false;
+          const at = JSON.stringify(what);
+          repeats &&= seen.has(at);
+          seen.add(at);
+          return repeats;
+        };
+        if (k === 0) walkText(text, mode, as, again); else vars.joined(() => walkText(text, mode, as, again));
+      });
+    } finally { visiting.delete(key); depth--; }
   }
-  walkUnit(command);
+
+  function walkText(text, mode, as, again) {
+    const { cuts, comments, heredocs, open, unsure, glob, deep } = read(text, mode), clean = cutText(text, cuts), ranges = [], waiting = new Set(heredocs);
+    if (deep) { exhaust("depth"); return; }
+    // The text is read once more without its cuts, which must not change what is unclear in it.
+    if (unsure || (glob && as === false) || read(clean, mode).unsure) { exhaust("ambiguous"); return; }
+    // Fail closed (DECISIONS 2026-12-14): loops, conditionals, functions and blocks are not read, so refused.
+    if (controlConstruct(clean, mode, as === false)) { exhaust("grammar"); return; }
+    let before = "", maybe = null, either = false;
+    for (const [k, pipeline] of splitTopLevel(clean, "list", ranges, mode).entries()) {
+      const [from, to, after] = ranges[k];
+      // After `&&` and `||` a command may not run: what it sets is certain only for the rest of an `&&` list.
+      if (before !== "&&" && before !== "||") { vars.settle(maybe); maybe = null; either = false; }
+      else { either ||= before === "||"; if (either) vars.settle(maybe); maybe ??= new Map(vars.last); }
+      before = after;
+      for (const hd of waiting) if (hd.cut >= from && hd.cut <= to) { waiting.delete(hd); walkHeredoc(hd, pipeline, hd.cut - from, mode, as, again); }
+      const stages = splitTopLevel(pipeline, "pipe", null, mode);
+      if (stopped !== null || over()) return;
+      if (onPipeline && stages.length > 1 && !again("|", pipeline)) {
+        const bins = [], hit = onPipeline(stages, (n) => (bins[n] ??= programsIn(stages[n], as)));
+        if (hit) { stopped = hit; return; }
+      }
+      for (const part of stages) {
+        if (stopped !== null || over()) return;
+        // A stage of a pipeline and a background command run in a process of their own; in zsh a pipeline may end with `|`.
+        if (stages.length > 1 || after === "&" || /\|&?\s*$/.test(pipeline)) vars.joined(() => walkPart(part, mode, as, again)); else walkPart(part, mode, as, again);
+      }
+    }
+    vars.settle(maybe);
+    for (const hd of waiting) walkHeredoc(hd, "", 0, mode, as, again);
+    if (mode === "ps" || mode === "old" || stopped !== null) return;
+    // Nothing runs behind a quote that never closes, unless this reading is wrong. PowerShell reads such text by itself.
+    if (open >= 0 && (!as || heredocs.length > 0) && !again("open", text.slice(open))) walkApart([text.slice(open)], as);
+    // cmd knows no comments and runs what stands behind `&` or `|` in one.
+    if (as) walkApart(comments.filter((c) => !again("#", c)).map((c) => `: ${cmdText(c.replace(/["`$(){};]/g, " "))}`), false);
+  }
+
+  function walkPart(part, mode, as, again) {
+    // PowerShell reads what stands inside its own text.
+    const inside = mode === "ps" ? "only" : as, group = groupOf(part, mode);
+    if (group) { walkApart([group.inner, group.rest && `: ${group.rest}`], inside); return; }
+    walkApart(innerTexts(part, mode).filter((text) => !again("inner", text)), inside);
+    // The right side of a PowerShell assignment is a command as well.
+    const assigned = mode === "ps" ? PS_ASSIGN_RE.exec(part)?.[0].length ?? 0 : 0;
+    if (assigned > 0) walkApart([part.slice(assigned)], inside);
+    if (walkWords(part, mode, as, again, false) && stopped === null) vars.joined(() => walkWords(part, mode, as, again, true));
+  }
+
+  /** Walks a command as the words of one reading (`whole`: no value is split); returns whether the other gives more. */
+  function walkWords(part, mode, as, again, whole) {
+    // The words with the last values of the variables come first, then those with the others they were given; the same words count once.
+    const ways = new Map(), queue = [new Map()];
+    for (const chosen of queue) {
+      const known = (name) => {
+        const last = vars.get(name);
+        if (!chosen.has(name)) for (const other of vars.given.get(name) ?? []) if (other !== last) queue.push(new Map(chosen).set(name, other));
+        return chosen.has(name) ? chosen.get(name) : chosen.set(name, last) && last;
+      };
+      const words = (names, empty) => (mode === "ps" ? powerShellWords(part, names, empty) : tokenizeShellArgs(part, { known, names, mode, empty, whole }));
+      const names = [], tokens = words(names, false), key = tokens.join("\0");
+      if (key.length > PARSE_LIMITS.maxChars) exhaust("length"); else if (queue.length > PARSE_LIMITS.maxParts) exhaust("parts");
+      if (over()) return false;
+      const emptied = () => { const list = words(null, true); return unwrapCommandTokens(list.slice(0, list.words).filter(Boolean)); };
+      if (!ways.has(key)) ways.set(key, { tokens, names, chosen, emptied, unwrapped: unwrapCommandTokens(tokens) });
+    }
+    const all = [...ways.values()], [{ tokens, unwrapped, names }] = all, split = all.some((way) => way.tokens.split), repeated = again(part, [...ways.keys()]);
+    if (as !== "only") {
+      for (const way of all) vars.give(way.tokens, way.names, way.chosen);
+      vars.record(tokens, unwrapped, names);
+      // `D=x; ls $D` is text for a POSIX shell, whatever else may read it.
+      if (mode === "ps") for (const set of names) for (const name of set) if (vars.get(name)?.unknown.size === 0) set.delete(name);
+      // `${x:=1}` sets x, and so do `${x::=1}` and `${#x:=1}` in zsh.
+      for (const g of read(part, mode).nodes.values()) if (g.kind === "${" && !g.sub) for (const m of part.slice(g.from, g.to).matchAll(/([A-Za-z_]\w*)(?:\[[^\]]*\])?:{0,2}=/g)) {
+        vars.forget(m[1]);
+        vars.add(m[1], { value: tokenizeShellArgs(m.input.slice(m.index + m[0].length), { known: vars.get }).join(" "), unknown: new Set() });
+      }
+    }
+    if (repeated) return split;
+    count++;
+    for (const way of all) {
+      // Fail closed (DECISIONS 2026-12-14): several unknown wrapper flags give too many readings.
+      if (way.unwrapped.tooAmbiguous) { exhaust("wrapper-flags"); return false; }
+      // An unknown wrapper flag gives two readings of the same tokens; the caller checks both.
+      for (const reading of way.unwrapped.alt ? [way.unwrapped, way.unwrapped.alt] : [way.unwrapped]) {
+        const res = onPart?.({ part, tokens: way.tokens, unwrapped: reading, unresolvedList: way.names, mode, emptied: way.emptied });
+        if (res?.stopSubtree) continue;
+        if (res?.result !== undefined && res?.result !== null) { stopped = res.result; return false; }
+        walkChildren(reading, way.tokens, way.names, as);
+        if (stopped !== null) return false;
+      }
+    }
+    return split;
+  }
+
+  /** Walks the command lines a command hands on, with the variables they see. */
+  function walkChildren(reading, tokens, names, as) {
+    const { bin, rawBin, args, argOffset } = reading, inShell = as === "only" ? false : as;
+    if (bin === "alias" || bin === "hash") {
+      // zsh replaces a global or suffix alias in any place of a command; a backslash at the end of a line in one joins the next line; `[[` is no name.
+      if (bin === "alias" && args.some((a) => /^-\w*[gs]|\\(?:\n|$)|^\[\[=/.test(a))) { exhaust("grammar"); return; }
+      for (const a of bin === "hash" && args[0] === "-p" ? args.slice(2).map((name) => `${name}=${args[1]}`) : args) {
+        const m = /^([^-=][^=]*)=([\s\S]+)$/.exec(a);
+        if (m) { aliases.set(m[1], m[2]); walkApart([m[2]], inShell); }
+      }
+    } else if (aliases.has(rawBin) && !expanding.has(rawBin)) {
+      expanding.add(rawBin);
+      walkApart([[aliases.get(rawBin), ...args.map(quoteWord)].join(" ")], inShell);
+      expanding.delete(rawBin);
+    }
+    const children = extractNestedCommands(reading), outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
+    if (children.length === 0) return;
+    if (!here) vars = outer.copy();
+    const prefix = tokens.slice(0, argOffset - 1).map((word, i) => vars.assign(word, names[i])).filter(Boolean);
+    if (here) {
+      for (const child of children) walkUnit(child, inShell);
+      if (bin === "trap" || prefix.length > 0 || !runsHere(tokens, reading)) vars.settle(before);
+      return;
+    }
+    // Another program sees only the variables that were exported to it, less behind `env -i`, and changes none here.
+    for (const name of [...vars.last.keys()]) if (tokens.assigned < argOffset - 1 || (!vars.exported.has(name) && !prefix.includes(name))) vars.forget(name);
+    for (const child of children) {
+      // The word behind the code of a shell is `$0` there, then come `$1` and the others.
+      const zero = SHELL_BINS.has(bin) ? args.indexOf(child) + 1 : 0;
+      if (zero > 0) { vars.assign(`0=${args[zero] ?? bin}`, names[argOffset + zero] ?? []); vars.assignWords(args.slice(zero + 1), names.slice(argOffset + zero + 1, tokens.words)); }
+      walkUnit(child, bin === "pwsh" || bin === "powershell" ? "only" : false);
+      if (bin === "cmd") walkUnit(cmdText(child), false);
+    }
+    vars = outer;
+  }
+
+  /** `pipeline`: the text of the pipeline the heredoc belongs to, which had it at `at`. */
+  function walkHeredoc(hd, pipeline, at, mode, as, again) {
+    if (stopped !== null || again("<<", hd.body, pipeline)) return;
+    // The shell expands `$( )`, backticks and bash 5.3 `${ …; }` in an unquoted body (DECISIONS 2026-12-14).
+    for (const body of hd.quoted ? [] : joinedOrNot(hd.body)) {
+      const { unsure, deep } = read(body, "body");
+      if (deep || unsure) { exhaust(deep ? "depth" : "ambiguous"); return; }
+      if (hasBraceCommand(body, "body")) { exhaust("grammar"); return; }
+      walkApart([...extractBalancedSubshells(body, "body"), ...extractBackticks(body, "body")], as);
+    }
+    if (stopped !== null || !onHeredoc) return;
+    const stages = [];
+    splitTopLevel(pipeline, "pipe", stages, mode);
+    const [from, to] = stages.find(([s, e]) => at >= s && at <= e) ?? [0, pipeline.length];
+    hd.stage = unwrapCommandTokens(tokenizeShellArgs(pipeline.slice(from, to).trim(), { known: vars.get }));
+    const code = hd.quoted ? hd.body : hd.body.replace(/\\([\\$`]|\n)/g, (_, c) => c.trim());
+    const hit = onHeredoc(hd, { bins: programsIn(pipeline, as), walk: () => walkApart([code], false) });
+    if (hit) stopped = hit;
+  }
+
+  walkUnit(String(command ?? ""), ps);
   return stopped;
 }
 
-/**
- * Recursively extracts all executable command segments, including nested `$(...)` subshells,
- * backticks `` `...` ``, process substitutions, and dynamic evaluators (`bash -c`, `eval`, `xargs`, `find -exec`).
- */
+/** The text of every simple command that `command` runs, nested ones included. */
 export function segments(command) {
   const result = [];
   visitCommand(command, { onPart: ({ part }) => { result.push(part); } });
   return result;
-}
-
-/** Regex source for glob path segments; a `**` segment spans directories. */
-export function globSegmentsToRegex(segs) {
-  let out = "";
-  segs.forEach((seg, idx) => {
-    if (idx) out += "/";
-    if (seg === "**") { out += ".*"; return; }
-    for (let i = 0; i < seg.length; i++) {
-      const c = seg[i];
-      if (c === "*") out += "[^/]*";
-      else if (c === "?") out += "[^/]";
-      else if (c === "[") {
-        const end = seg.indexOf("]", i + 2);
-        if (end === -1) { out += "\\["; continue; }
-        let body = seg.slice(i + 1, end);
-        if (body.startsWith("!")) body = `^${body.slice(1)}`;
-        out += `[${body.replace(/\\/g, "\\\\")}]`;
-        i = end;
-      } else out += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
-    }
-  });
-  return out;
-}
-
-/** Case-insensitive RegExp for a whole shell glob; an invalid class matches literally. */
-export function globToRegExp(glob) {
-  let out = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === "*") out += "[^/]*";
-    else if (c === "?") out += "[^/]";
-    else if (c === "[") {
-      const end = glob.indexOf("]", i + 2);
-      if (end < 0) { out += "\\["; continue; }
-      let cls = glob.slice(i + 1, end);
-      if (cls.startsWith("!")) cls = `^${cls.slice(1)}`;
-      out += `[${cls.replace(/\\/g, "\\\\")}]`;
-      i = end;
-    } else out += c.replace(/[.+^${}()|\\/\]]/g, "\\$&");
-  }
-  try {
-    return new RegExp(`^${out}$`, "i");
-  } catch {
-    // An invalid class such as `[z-a]` is not a glob to the shell either: match it literally.
-    return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "i");
-  }
 }

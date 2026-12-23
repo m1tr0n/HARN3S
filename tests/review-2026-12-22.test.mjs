@@ -7,8 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { handle as handleAgy } from "../.claude/hooks/agy-adapter.mjs";
+import { decide as decideBash } from "../.claude/hooks/guard-bash.mjs";
 import { decideHost, render, toChecks } from "../.claude/hooks/host-adapter.mjs";
-import { decisionCoversPath, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
+import { classifyCommandRefusal, decisionCoversPath, loadProtectedPaths, pendingDecisionText } from "../harness/global/core.mjs";
 
 const ROOT = process.cwd();
 // A protected root document that no pending DECISIONS entry names (see tests/audit-fixes.test.mjs).
@@ -251,5 +252,213 @@ describe("Codex on its real payloads (2026-12-22)", () => {
       assert.match(cursor.deny, /Rerun using/);
       assert.equal(cursor.rewrite, undefined);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("Commands are read as bash reads them (2026-12-22)", () => {
+  // What each text runs was checked in bash 5.2 with stub programs.
+  const RESET = "git reset --hard";
+  const ruleOf = (command, extra = {}) => classifyCommandRefusal(command, { root: ROOT, protectedPaths: loadProtectedPaths(ROOT), ...extra })?.ruleId ?? null;
+
+  it("sees a command after a comment, a heredoc or a nested quote", () => {
+    for (const command of [
+      `echo hi # don't\n${RESET}`,
+      `# don't stop\n${RESET} # it's`,
+      `echo "a" # "b\n${RESET}`,
+      `echo a;#don't\n${RESET}`,
+      `(#don't\n${RESET})`,
+      `a=(x # don't\ny); ${RESET}`,
+      `echo hi # \\\n${RESET}`,
+      `echo "\${x:-"a"}" # "\n${RESET}`,
+      `echo \${x:-'}'} # '\n${RESET}`,
+      `echo $'it\\'s' # '\n${RESET}`,
+      `cat <<EOF # don't\nx\nEOF\n${RESET}`,
+      `x=$(ls # don't\n${RESET})`,
+      `x="$(ls # don't\n${RESET})"`,
+      `x="$(ls # say "x\n)"; ${RESET}; echo ""`,
+      `git commit -m "$(cat <<'EOF'\ndon't\nEOF\n${RESET})"`,
+      `git commit -m "$(cat <<'EOF'\nsay "hi\nEOF\n)"; ${RESET}; echo ""`,
+      `cat <<'END-1'\ndon't\nEND-1\n${RESET}`,
+      `cat <<\\EOF\ndon't\nEOF\n${RESET}`,
+      `cat <<''\ndon't\n\n${RESET}`,
+      `cat <<A <<B\ndon't\nA\nit's\nB\n${RESET}`,
+      `cat <<<foo\n${RESET}\nfoo`,
+      `cat <<EOF\nE\\\nOF\n${RESET}\nEOF`,
+      `x=$(cat <<EOF\nit's\nEOF)\n${RESET}`,
+      `cat <<EOF\ndon't $(${RESET})\nEOF`,
+      `cat <<EOF\ndon't \`${RESET}\`\nEOF`,
+      `echo a#"b\ncat <<'X'\n"; ${RESET}\nX`,
+      `echo a \\\r\n${RESET}`,
+      // Read right before this change as well.
+      `ls a\\\n#b; ${RESET}`,
+      `echo $(ls)#x; ${RESET}`,
+      `y=$(echo $(ls)#x; ${RESET})`,
+      `echo \${x/ #/}; ${RESET}`,
+      `echo \`date # now\`; ${RESET}`,
+      `echo "$(echo "x # y"; ${RESET})"`,
+      `echo "$(${RESET} # note)"`,
+      `cat <<EOF\ntext\n${RESET}`,
+      `echo "a'b" "$(echo ')')"; ${RESET}`,
+    ]) assert.equal(ruleOf(command), "GIT_RESET_HARD", JSON.stringify(command));
+    assert.equal(ruleOf(`git commit -m "$(cat <<'EOF'\nsay "hi\nEOF\n)" --no-verify`), "GIT_COMMIT_NO_VERIFY");
+  });
+
+  it("walks a heredoc as code when a shell reads it, wherever the shell stands", () => {
+    for (const command of [
+      `( bash <<'EOF'\n${RESET}\nEOF\n)`,
+      `x=$(bash <<'EOF'\n${RESET}\nEOF\n)`,
+      `echo "a\nb" | bash <<'EOF'\n${RESET}\nEOF`,
+    ]) assert.equal(ruleOf(command), "GIT_RESET_HARD", JSON.stringify(command));
+  });
+
+  it("does not take the words of a comment or a heredoc for commands", () => {
+    const bash = { ps: false };
+    for (const command of [
+      "ls # note; if needed",
+      "ls # note (see docs; then go)",
+      `echo hi # then; ${RESET}`,
+      `cat > notes.txt <<'END-1'\n${RESET}\nEND-1`,
+      `cat > notes.txt <<\\EOF\ndon't; ${RESET}\nEOF`,
+      `git commit -m "$(cat <<'EOF'\ndon't run ${RESET}; it's "bad\nif so; then ask\nEOF\n)"`,
+      "x=$(ls # for a while; do not stop\n)",
+    ]) assert.equal(ruleOf(command, bash), null, JSON.stringify(command));
+  });
+
+  it("keeps the words of a comment for a shell that is not a POSIX one", () => {
+    // cmd.exe has no `#` comment; PowerShell has more quotes than bash.
+    assert.equal(ruleOf(`cmd /c "echo x # & ${RESET}"`, { ps: false }), "GIT_RESET_HARD");
+    assert.equal(ruleOf(`Write-Output “ # ”; ${RESET}`), "GIT_RESET_HARD");
+  });
+
+  it("stays fast on text whose quotes never close", () => {
+    for (const unit of ["$(", '"$(', "<<a ", "((", "${", "`", "'\""]) {
+      const text = unit.repeat(Math.floor(60_000 / unit.length)), t0 = Date.now();
+      classifyCommandRefusal(text, { root: ROOT });
+      assert.ok(Date.now() - t0 < 1_500, `${unit}: ${Date.now() - t0} ms`);
+    }
+  });
+
+  it("stays fast on a command that may give thousands of variables a value", () => {
+    const words = Array.from({ length: 6_000 }, (_, i) => `a${i}`).join(" ");
+    for (const command of [`read x y <<< ${words}; git log $x $y`, `printf -v x %s ${words}; git log $x`, `declare ${words}; git log $a1`, `git log $(echo ${words})`]) {
+      const t0 = Date.now();
+      classifyCommandRefusal(command, { root: ROOT });
+      assert.ok(Date.now() - t0 < 1_900, `${command.slice(0, 20)}: ${Date.now() - t0} ms`);
+    }
+  });
+
+  /** What the command guard answers: the rule that refuses, or its decision. */
+  const answer = (command, tool_name = "Bash", extra = {}, options = {}) => {
+    const d = decideBash({ tool_name, tool_input: { command }, cwd: ROOT, ...extra }, ROOT, options);
+    return d.ruleId ?? d.decision;
+  };
+  const { posix, powershell } = JSON.parse(readFileSync(new URL("./fixtures/shell-reading.json", import.meta.url), "utf8"));
+
+  it("refuses or confines every example that some shell runs as a destructive git command", () => {
+    const texts = Object.values(posix.runs).flat();
+    assert.ok(texts.length > 400 && powershell.runs.length > 40, "the examples are there");
+    assert.deepEqual(texts.filter((c) => answer(c) === "allow"), []);
+    assert.deepEqual(powershell.runs.filter((c) => answer(c, "PowerShell") === "allow"), []);
+  });
+
+  it("lets the examples pass that no shell runs that way", () => {
+    assert.ok(posix.quiet.length > 25 && powershell.quiet.length > 12, "the examples are there");
+    assert.deepEqual(posix.quiet.filter((c) => answer(c) !== "allow"), []);
+    assert.deepEqual(powershell.quiet.filter((c) => answer(c, "PowerShell") !== "allow"), []);
+  });
+
+  // A secret variable's name, in parts so that this file does not hold it.
+  const TOKEN = ["GITHUB", "TOKEN"].join("_");
+  it("applies the other rules to the same reading", () => {
+    const expected = {
+      PROTECTED_SHELL_MUTATION: [
+        "cp x.txt AGENTS.md >/dev/null", "install x.txt AGENTS.md 2>&1", "echo x >&AGENTS.md", "echo x >& AGENTS.md", "echo x 3>AGENTS.md",
+        "ls # don't\ncp x.txt AGENTS.md",
+        // A pattern that fits no file may be gone.
+        "cp x.txt AGENTS.md zz*", "cp x.txt AGENTS.md zz*(N)", "install x.txt AGENTS.md zz*", "rsync x.txt AGENTS.md zz*", "cp AGENTS.md CLAUDE.md build-*",
+      ],
+      SECRET_ENV_READ: [
+        "printenv >x", "printenv 2>&1", "env >x", "env 2>&1 | head", "export >x", "export -p >x", "declare -p 2>/dev/null", "set 2>&1", `echo "don't $${TOKEN}, won't"`,
+      ],
+      SECRET_FILE_READ: ["cat a >.env", "sort <.env", "cat 0<.env", "exec 3<.env", "read x <.env", "ls # don't\ncat .env"],
+      SANDBOX_FLAGS_INVALID: ["$(cat n)", "`cat n`", "\"${x}\"", "$d"].map((value) => `d=$(mktemp -d); node scripts/sandbox-run.mjs --root ${value} -- ls`),
+      DANGEROUS_ENV_VAR: ["env 'BASH_FUNC_g%%=() { git reset --hard; }' bash -c g", "SHELLOPTS=keyword bash -c 'git status'"],
+      DYNAMIC_COMMAND: [
+        "bash -k -c 'git x=1 reset --hard'", "echo reset --hard | xargs git", "ls | xargs -I{} bash -c '{}'", "ls | xargs git -C .", "zz* rm -rf /", "git $(cat x) --hard", "git `cat x`",
+      ],
+      GIT_RESET_HARD: [
+        "env -S 'git reset' --hard", "bash -c 'git reset $1' x --hard", "ls | xargs bash -c 'git reset --hard'", "find . -name x -exec bash -c 'git reset --hard' \\;",
+        "find . -exec true \\; -exec git reset --hard \\;", "find . -ok git reset --hard \\;", "find . -okdir git reset --hard \\;", "zz* git reset --hard",
+      ],
+      sandbox: [
+        "cat x | bash 2>&1", "cat x | bash >/dev/null", "/bin/bash -s <\\\n<< 'git reset --hard'", "n=$(grep -n x f); sed -n \"${n}p\" f", "x=$(cat n); rm -rf \"$x\"",
+        "x=a; x+=$(cat n); rm -rf \"$x\"", "trap \"a $(cat n)\" EXIT",
+        // dash compares files with `==` and `||` there, bash compares words.
+        "[[ $a == 1 || $b == 2 ]] && echo yes",
+      ],
+      allow: [
+        "echo 'a > AGENTS.md'", `echo '$${TOKEN}'`, `echo "it's" '$${TOKEN}'`, `cat <<'EOF'\n$${TOKEN}\nEOF`, "git status 2>&1 | head", "ls | xargs -n1 node --check",
+        "ls | xargs -I{} git log --oneline -- {}", "echo f1 | xargs cat", "env -S 'node --version'", "bash -c 'git status \"$1\"' x src", "find . -name '*.mjs' -exec grep -l x {} \\;",
+      ],
+    };
+    for (const [rule, commands] of Object.entries(expected)) for (const command of commands) assert.equal(answer(command), rule, JSON.stringify(command));
+    assert.equal(answer(`Write-Output "don't $env:${TOKEN}, won't"`, "PowerShell"), "SECRET_ENV_READ");
+    assert.equal(answer(`Write-Output '$env:${TOKEN}'`, "PowerShell"), "allow");
+  });
+
+  it("judges a command with every value its text gives a variable", () => {
+    const expected = {
+      GIT_RESET_HARD: [
+        "x=--soft; x=--hard; git reset $x", "x=--soft; true && x=--hard; git reset $x", "readonly x=--hard; x=--soft; git reset $x", "x=(--soft --hard); git reset ${x[1]}",
+        "set -- --hard; git reset $1", "bash -c 'git reset \"$@\"' _ --hard", "x=$(echo --hard); git reset $x", "git reset `echo --hard`", "git reset \"$(echo -n '--hard')\"",
+        "read -r x <<< --hard; git reset $x", "printf -v x %s --hard; git reset $x", "trap \"a $(echo ';git reset --hard')\" EXIT",
+      ],
+      GIT_CLEAN_FORCE: ["git clean $(echo -fd)", "x=-f; y=$x; git clean $y"],
+      SECRET_FILE_READ: ["x=.env; grep KEY $x", "grep KEY $(echo .env)", "read x <<< .env; grep KEY $x", "x=a; x=.env; cat \"$x\""],
+      PROTECTED_SHELL_MUTATION: ["f=AGENTS.md; echo x > $f", "f=x; f=AGENTS.md; cp y $f", "sed $(echo -i) s/a/b/ AGENTS.md"],
+      RECURSIVE_ROOT_DELETE: ["x=/; rm -rf $x", "set -- /; rm -rf \"$1\""],
+      DOCKER_VOLUME_DESTROY: ["docker compose down -v", "x=down; docker compose $x -v", "x=volume; docker $x rm y", "x=docker; $x volume prune"],
+      DESTRUCTIVE_DB_QUERY: ["npx prisma migrate reset", "x=reset; npx prisma migrate $x", "x=table; psql -c \"drop $x y\""],
+      allow: [
+        "x=main; git log $x", "x=$(echo main); git log $x", "x=--soft; git reset $x", "x=a; x=b; ls $x", "set -- a b; ls \"$2\"", "read -r x <<< main; git log $x", "x=up; docker compose $x -d",
+        "x=deploy; npx prisma migrate $x", "git push origin $(git branch --show-current)", "git add $(git diff --name-only)", "git reset $(git merge-base main HEAD)",
+      ],
+    };
+    for (const [rule, commands] of Object.entries(expected)) for (const command of commands) assert.equal(answer(command), rule, command);
+  });
+
+  it("reads the options of git as git reads them", () => {
+    const expected = {
+      GIT_RESET_HARD: ["git --config-env a.b=HOME reset --hard", "git --attr-source HEAD reset --hard", "git reset --har"],
+      GIT_CLEAN_FORCE: ["git clean --forc"],
+      GIT_COMMIT_NO_VERIFY: ["git commit --no-verif -m x"],
+      GIT_CHECKOUT_FORCE: ["git checkout --recurse-submodules -f", "git checkout --forc", "git switch --discard main"],
+      GIT_HOOKS_PATH_OVERRIDE: [
+        "git config core.hooksPath x --get", "git config --remove-section core", "git config --rename-section core x", "git --config-env=core.hooksPath=HOME commit -m x",
+        "git --config-env core.hooksPath=HOME commit -m x",
+      ],
+      GIT_CONFIG_EXEC: ["git config -f x core.fsmonitor ./y"],
+      GIT_PUSH_UNKNOWN_REMOTE: ["git push --rep=https://example.com/x.git"],
+      REMOTE_DESTROY: ["git push --del origin b", 'git push origin "$BRANCH:refs/heads/a"'],
+      allow: [
+        "git config --get core.hooksPath", "git config core.hooksPath .githooks", "git config -f .gitmodules --get-regexp path", "git config --list", "git checkout --recurse-submodules main",
+        "git log --all --oneline", "git diff --staged", "git diff --stat",
+      ],
+    };
+    for (const [rule, commands] of Object.entries(expected)) for (const command of commands) assert.equal(answer(command), rule, command);
+    // An empty value makes the last push a deletion, and the refusal says so.
+    assert.match(classifyCommandRefusal('git push origin "$BRANCH:refs/heads/a"', { root: ROOT, ps: false }).reason, /is empty/);
+  });
+
+  it("reads PowerShell quotes too when the caller does not name the shell, and on Windows for hosts that may use it", () => {
+    const either = `echo "\\"; ${RESET}; echo \\""`; // One string in bash, three commands in PowerShell.
+    assert.equal(ruleOf(either), "GIT_RESET_HARD");
+    assert.equal(ruleOf(either, { ps: false }), null);
+    assert.equal(answer(either, "Bash", { shell: "antigravity" }, { platform: "win32" }), "GIT_RESET_HARD");
+    assert.equal(answer(either, "Bash", { shell: "antigravity" }, { platform: "linux" }), "allow");
+    assert.equal(answer(either, "Bash", {}, { platform: "win32" }), "allow");
+    assert.equal(ruleOf(`echo "abc” ; if ($true) {${RESET}}; "`), "COMMAND_TOO_COMPLEX");
+    // A comment for PowerShell, an open quote for bash.
+    assert.equal(ruleOf(`echo $x.e#"\n${RESET}`), "COMMAND_TOO_COMPLEX");
   });
 });

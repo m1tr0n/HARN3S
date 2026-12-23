@@ -139,8 +139,10 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   const psPlain = isPowerShell ? deobfuscatePsToken(command) : command;
   // The host's working directory decides where relative write targets and script paths resolve (audit F20).
   const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : undefined;
-  const refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd }) ||
-    (psPlain !== command ? classifyCommandRefusal(psPlain, { protectedPaths, root, cwd }) : null);
+  // Claude Code's Bash tool is a POSIX shell on every system; another host may hand the text to PowerShell on Windows.
+  const ps = isPowerShell ? "only" : shell !== "claude-code" && (_opts.platform ?? process.platform) === "win32";
+  const refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd, ps }) ||
+    (psPlain !== command ? classifyCommandRefusal(psPlain, { protectedPaths, root, cwd, ps }) : null);
   if (refusal) {
     return {
       decision: "deny",
@@ -157,8 +159,8 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
 
   // Fix 19: a PowerShell cmdlet or call operator that runs a command the checks cannot see needs the sandbox too.
   const psOpaque = isPowerShell ? powerShellOpaqueExec(command) : null;
-  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd }) ||
-    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd }) : null) ||
+  const req = sandboxRequirementFor(command, { root, protectedPaths, cwd, ps }) ||
+    (psPlain !== command ? sandboxRequirementFor(psPlain, { root, protectedPaths, cwd, ps }) : null) ||
     (psOpaque ? { reason: `${psOpaque} requires OS sandbox confinement`, wrappedCommand: null } : null);
   // HARNESS_NO_SANDBOX_WRAP=1 no longer runs such a command bare: it refuses it (audit F21).
   if (req && sandboxWrapDisabled()) {

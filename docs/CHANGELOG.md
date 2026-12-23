@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased] - the command guard reads a command as its shell does (2026-12-22)
+### Fixed
+- Harmless commands are no longer refused over the words in a comment or a heredoc (`ls # note; if needed`, a commit message with `don't`), over `\"` in a double-quoted string (the Bash tool's text is not read with PowerShell quoting any more), over `[[ -n $a && $b == c ]]`, or over `grep '>' AGENTS.md`.
+### Security
+- Comments, nested quotes, heredocs, joined lines, redirections, assignments, file patterns and aliases are read as bash (5.2, 5.1 and 3.2), zsh and dash read them, and the text of the PowerShell tool as PowerShell does. Text on which these shells disagree is refused.
+- Values are put in the place of variables as the shell does it (arrays, `$1`, `$@`, defaults, the words of `$(echo …)`), and a command is judged with every value its text gave them; more than 150 combinations are refused. Next to a git command or a write to a protected file an unknown value is also read as empty: `git push origin "$BRANCH:refs/heads/a"` is refused, because an empty `BRANCH` deletes the branch.
+- The rules about Docker volumes and database resets see the values of variables too (`x=down; docker compose $x -v`).
+- The commands that `xargs`, `find -exec` and `-ok`, `env -S` and `bash -c` start are read with their words as they stand.
+- Options of git are read as git reads them, shortened long options and `--config-env` included. A git subcommand computed at run time is refused.
+### Changed
+- The tables and glob helpers that only `core.mjs` uses moved there from `shell-parser.mjs`, which is now as long as a file here may be. The unused export `writeRefusalFor` of `core.mjs` is gone.
+### Tests
+- `tests/fixtures/shell-reading.json`: 707 commands that a real shell runs as a destructive git command, and 52 that look like one and are not.
+
 ## [Unreleased] - Codex on a live host (2026-12-22)
 ### Fixed
 - `apply_patch` edits in Codex work: the adapter reads the patch from `tool_input.command`, the field Codex sends. Before, every edit was refused.

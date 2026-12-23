@@ -10,7 +10,7 @@ Updated: 2026-12-22
 - 2026-12-20 (DECISIONS "Harness optimizer round…"): PR #6 merged (`004c135`); six deterministic fixes + SIM logged.
 - 2026-12-21 (DECISIONS "Static ESM links for sibling TLA scripts…", branch `fix/node26-tla-adopt-sync`): static sibling imports in `adopt.mjs` and `harness-sync.mjs` fix Node 26.15 `compat (26)` TDZ crash.
 - 2026-12-22 (branch `claude/festive-noether-btxujb`, PR #8): the two test files missing from `npm test` are listed. The list is manual: add each new test file to it.
-- 2026-12-22, owner's "Одобряю пункты 1-3", one commit and one DECISIONS entry per point. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it.
+- 2026-12-22, owner's "Одобряю пункты 1-3", one commit and one DECISIONS entry per point. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. Point 2, first commit: the command guard reads text as bash, zsh, dash and PowerShell do; `harness/global/shell-parser.mjs` is at its size limit.
 
 ## 🔄 In progress
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
