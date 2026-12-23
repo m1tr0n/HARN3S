@@ -5,6 +5,7 @@
 - A sandboxed command can write a new file it names (`>`, `tee`, `touch`, `cp`, `mkdir -p`) in the repository root and in other folders that hold protected or secret files: `cat > repro.py <<'EOF' … && python3 repro.py` works.
 - Linux: the sandbox has a `/tmp` and a `/dev/shm` of its own. What the command names under `/tmp` is there under the same name and may be changed, a file with the folder around it, so a script kept in `/tmp` runs. What the command leaves there without naming it is dropped, and a line says so. Python's `multiprocessing` works.
 - Linux: a server and its client in one command reach each other over loopback, and nothing outside.
+- macOS and other places without a `/tmp` of its own: a command with a heredoc works with bash 3.2, which wanted to write the text to the closed `/tmp`.
 - `scripts/sandbox-run.mjs` sets no time limit on the command line; where `unshare` does not work it ended a command after 60 seconds without a word. A limit that a caller of `runInSandbox` sets now ends the command everywhere, and a line says so.
 ### Security
 - The programs the sandbox itself starts take no code from the workspace: Python runs isolated, and `python3`, `unshare` and `sandbox-exec` are looked up outside it.

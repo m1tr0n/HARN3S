@@ -151,7 +151,7 @@ function readShell(text, mode) {
     }
     // zsh and dash go on to a line that is the end word alone.
     if (early >= 0) { if (end < n || to !== text.lastIndexOf("\n", early - 1) + 1) unsure = true; end = early; } else if (to === n && stack.length === 1) open = start;
-    hd.body = text.slice(start, to).replace(/\n$/, "");
+    Object.assign(hd, { body: text.slice(start, to).replace(/\n$/, ""), from: start, to, end });
     if (f.sub) f.sub.joins = true; else { cuts.push([start, end, ""]); heredocs.push(hd); }
     i = end;
   };
@@ -491,8 +491,8 @@ function readPowerShell(text) {
 }
 
 const TEXTS_KEPT = 200, readings = new Map();
-/** The reading of `text` as `mode`: "sh", "dash", "body" (an unquoted heredoc body) or "ps" (PowerShell). */
-function read(text, mode = "sh") {
+/** The reading of `text` as `mode`: "sh", "dash", "old" (bash 3.2), "body" (an unquoted heredoc body) or "ps" (PowerShell). */
+export function read(text, mode = "sh") {
   let kept = readings.get(text);
   if (!kept) { if (readings.size >= TEXTS_KEPT) readings.clear(); readings.set(text, (kept = {})); }
   return (kept[mode] ??= mode === "ps" ? readPowerShell(text) : readShell(text, mode));
@@ -507,7 +507,7 @@ function onlyAnds(text, at) {
 }
 
 /** `text` without `cuts`; each heredoc learns where it stood in the result. */
-function cutText(text, cuts) {
+export function cutText(text, cuts) {
   let out = "", pos = 0;
   for (const [from, to, put, hd] of cuts.sort((a, b) => a[0] - b[0])) {
     if (from < pos) continue;

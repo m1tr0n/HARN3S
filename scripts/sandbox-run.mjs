@@ -15,7 +15,7 @@ const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
 const { classifyWriteRefusal, findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, realpathThroughAncestor, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
-const { extractNestedCommands, redirectionsOf, SHELL_BINS, unwrapCommandTokens, visitCommand } = await import(new URL("./shell-parser.mjs", CORE_URL));
+const { cutText, extractNestedCommands, read, redirectionsOf, SHELL_BINS, unwrapCommandTokens, visitCommand } = await import(new URL("./shell-parser.mjs", CORE_URL));
 
 const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
 
@@ -1013,9 +1013,7 @@ const SHELL_MUTATE_LINE_RE = /^\s*(?:rm|unlink|shred|truncate|mv|cp|install|ln|t
 export const scratchListOnlyHint = (policy, status) => (!policy?.scratchListOnly || status === 0 ? "" :
   `sandbox-run: .scratch/ takes no new files in the sandbox because ${policy.scratchListOnly} holds a link, a secret-named file or a harness home; move it out of .scratch/.\n`);
 
-function sha256File(absPath) {
-  return createHash("sha256").update(readFileSync(absPath)).digest("hex");
-}
+const sha256File = (absPath) => createHash("sha256").update(readFileSync(absPath)).digest("hex");
 
 function collectFilesInDir(absDir, relPrefix, outMap, root) {
   if (!existsSync(absDir)) return;
@@ -1641,8 +1639,26 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
   return { ok: true, status: 0, reason: null, scannedFiles };
 }
 
-function quoteShellArgs(cmdArgs) {
-  return cmdArgs.map((a) => (/[^A-Za-z0-9_./:=+-]/.test(a) ? `'${a.replace(/'/g, "'\\''")}'` : a)).join(" ");
+const quoteShellArgs = (cmdArgs) => cmdArgs.map((a) => (/[^A-Za-z0-9_./:=+-]/.test(a) ? `'${a.replace(/'/g, "'\\''")}'` : a)).join(" ");
+/** The text a command of the form `bash -c <text>` gives its shell, else null. */
+const shellText = (cmdArgs) => (cmdArgs.length === 3 && SHELL_BINS.has(cmdArgs[0]) && cmdArgs[1] === "-c" ? cmdArgs[2] : null);
+
+/**
+ * bash 3.2, the bash of macOS, keeps every heredoc in the system's temp folder, which is closed to the sandbox (DECISIONS
+ * 2026-12-23). Returns the command with its heredocs moved to files in `dir`, or unchanged when the text of one depends on the run.
+ */
+export function heredocFiles(cmdArgs, dir) {
+  const text = shellText(cmdArgs) ?? "", [now, old] = ["sh", "old"].map((mode) => read(text, mode)), edits = [], escaped = /\\([\\$`]|\n)/g;
+  const places = ({ cuts }) => String(cuts.map((cut) => cut.slice(0, 2)).sort());
+  if (!text || now.unsure || now.deep || now.open >= 0 || places(now) !== places(old)) return cmdArgs;
+  for (const [from, to, , hd] of now.cuts.filter((cut) => cut[3])) {
+    const lines = text.slice(hd.from, hd.to), file = path.join(dir, `heredoc-${edits.length / 2 + 1}`);
+    if (!hd.end || (!hd.quoted && /[$`]/.test(lines.replace(escaped, "")))) return cmdArgs;
+    const body = hd.quoted ? lines : lines.replace(escaped, (_, c) => c.trim());
+    writeFileSync(file, hd.strip ? body.replace(/^\t+/gm, "") : body);
+    edits.push([from, to, `${text.slice(from, text.indexOf("<", from))}<${quoteShellArgs([file])}`], [hd.from, hd.end, text.slice(hd.from, hd.end).replace(/[^\n]+/g, "")]);
+  }
+  return [...cmdArgs.slice(0, 2), cutText(text, edits)];
 }
 
 const TMP_NAME_RE = /(?:(?<![\w.~/$}-])|(?<=:\/\/\/?))\/tmp\/[\w@%+=./-]+/g;
@@ -1653,7 +1669,7 @@ const TMP_NAME_RE = /(?:(?<![\w.~/$}-])|(?<=:\/\/\/?))\/tmp\/[\w@%+=./-]+/g;
  * in its words, its inline code and its heredocs.
  */
 export function namedPaths(cmdArgs, root) {
-  const text = cmdArgs.length === 3 && SHELL_BINS.has(cmdArgs[0]) && cmdArgs[1] === "-c" ? cmdArgs[2] : quoteShellArgs(cmdArgs);
+  const text = shellText(cmdArgs) ?? quoteShellArgs(cmdArgs);
   const writes = new Map(), temp = new Set(), passing = new Set();
   let cwd = path.resolve(root), seen = "", bodies = "";
   // A pattern, a brace list, a home folder or a value known only at run time names nothing.
@@ -1962,12 +1978,12 @@ export function runInSandbox(cmdArgs, options = {}) {
         policy.rwPaths.push("/dev/shm");
       }
       if (named && existsSync("/tmp")) keepTemp = openTemp(named, policy, sandboxTmp, workTmp);
+      if (!policy.binds?.some(([, at]) => at === "/tmp")) cmdArgs = heredocFiles(cmdArgs, workTmp);
     } catch (err) {
       return blocked(err?.message || "invalid sandbox policy", outcome);
     }
 
-    const policyFile = path.join(sandboxTmp, ".policy");
-    const seatbelt = caps.mechanism === "darwin-seatbelt";
+    const policyFile = path.join(sandboxTmp, ".policy"), seatbelt = caps.mechanism === "darwin-seatbelt";
     writeFileSync(policyFile, seatbelt ? buildSeatbeltProfile(policy) : JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
     const namespaces = viaNetns ? ["-Unpf", "-r"] : useUnshareNet ? unshareFlags(caps, settled) : null;
     const launcher = [hostTool("python3", root), ...PYTHON_FLAGS, LANDLOCK_LAUNCHER_PY, policyFile];

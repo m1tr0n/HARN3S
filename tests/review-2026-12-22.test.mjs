@@ -478,7 +478,7 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
 });
 
 describe("The sandbox gives a command the files it names, a /tmp and a loopback of its own (2026-12-23)", async () => {
-  const { namedPaths, parseCommandLine, runInSandbox, sandboxCapabilities, scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
+  const { heredocFiles, namedPaths, parseCommandLine, runInSandbox, sandboxCapabilities, scanScriptFiles } = await import("../scripts/sandbox-run.mjs");
   const caps = sandboxCapabilities();
   const kernel = caps.mechanism !== "userspace-confinement";
   const run = (root, command) => runInSandbox(["bash", "-c", command], { root, noNetIfSupported: true, timeout: 30_000 });
@@ -720,6 +720,49 @@ describe("The sandbox gives a command the files it names, a /tmp and a loopback 
     assert.deepEqual(parseCommandLine(["--ro", "--ephemeral", "ls", "-la"]), { root: process.cwd(), extraRo: [], extraRw: [], ro: true, ephemeral: true, timeout: 0, cmd: ["ls", "-la"] });
     assert.match(parseCommandLine(["--root"]).error, /missing value for --root/);
     assert.match(parseCommandLine(["--max-output=5", "--", "ls"]).error, /invalid --max-output value '5'/);
+  });
+
+  it("ends a command at the limit its caller sets, and says so", async () => {
+    if (kernel) {
+      const running = () => spawnSync("ps", ["-Ao", "args"], { encoding: "utf8" }).stdout.includes("sleep 31.4159");
+      const started = Date.now();
+      const r = runInSandbox(["bash", "-c", "echo first; exec sleep 31.4159"], { root: ROOT, noNetIfSupported: true, timeout: 3000 });
+      assert.deepEqual([r.stdout, Date.now() - started < 20_000], ["first\n", true], r.stderr);
+      assert.match(r.stderr, /time limit \(3 s\)/);
+      for (let i = 0; i < 50 && running(); i++) await new Promise((next) => setTimeout(next, 100));
+      assert.ok(!running(), "the command outlives its limit");
+    }
+  });
+
+  it("hands a command its heredocs as files where it has no /tmp of its own", () => {
+    if (kernel) withWorkspace(os.tmpdir(), ({ ws }) => {
+      const text = "cat <<'E'; [ -f /dev/stdin ] <<'F' && echo a file\ntext\nE\nx\nF";
+      for (const ro of [true, false]) {
+        const r = runInSandbox(["bash", "-c", text], { root: ws, ro, noNetIfSupported: true, timeout: 30_000 });
+        assert.equal(r.stdout, "text\na file\n", r.stderr);
+      }
+    });
+  });
+
+  it("changes a heredoc into a file only where the command does the same with it", () => {
+    if (kernel) withWorkspace(os.tmpdir(), ({ ws }) => {
+      const dir = path.join(ws, "it's"), changed = (text) => heredocFiles(["bash", "-c", text], dir)[2];
+      const outcome = (text) => { const r = spawnSync("bash", ["-c", text], { cwd: ws, encoding: "utf8" }); return [r.status, r.stdout, r.stderr]; };
+      mkdirSync(dir);
+      for (const text of [
+        "cat <<'E'\n$x `y` \\z\n\n E\nE", "cat <<\"E\"; echo \"line $LINENO\"\n$x\n\nE\necho \"line $LINENO\"", "cat <<\\E\n$x\nE", "cat <<E\nit's <<'F' in the text\nE",
+        "cat <<-'E'\n\tone\n\t\ttwo\n three\tfour\n\tE\necho next", "{ cat; cat <&3; } <<'A' 3<<'B' # note\na\nA\nb\nB", "cat <<'E'\nE", "cat <<'THE END' |\n1\n2\nTHE END\ntail -n 1",
+        "cat <<'E' > out.txt && cat out.txt\nx\nE\n", "for x in 1 2; do\n(cat <<'E'\nagain\nE\n)\ndone", "cat \\\n<<'E' \\\n-\nx\nE", "bash <<'E'\necho \"from a shell $((1 + 1))\"\nE",
+        "cat <<E\n\\n \\\" \\' \\\\ \\\\\\\\ \\$HOME \\`date\\` \\\\\\$x \"q\"\none\\\ntwo \\\\\nE", "cat <<-E\n\tone\\\n\ttwo\n\t\\\n\t\tthree \\\\\n\tE",
+      ]) {
+        assert.doesNotMatch(changed(text), /<</, text);
+        assert.deepEqual(outcome(changed(text)), outcome(text), text);
+      }
+      for (const text of [
+        "cat <<E\n$HOME\nE", "cat <<'A' <<E\na\nA\n$HOME\nE", "cat <<E\n`echo a`\nE", "cat <<E\n\\\\$HOME\nE", "cat <<E\n\\$HOME $\\\nHOME\nE", "x=$(cat <<'E'\ny\nE\n); echo \"$x\"", "echo '<<E'\ntrue\nE", "echo a # <<E\nx\nE", "echo $((1<<2))", "cat <<< word", "cat <<'E'\nno end",
+      ]) assert.equal(changed(text), text);
+      assert.deepEqual(heredocFiles(["node", "-e", "1 <<'E'\nx\nE"], dir), ["node", "-e", "1 <<'E'\nx\nE"]);
+    });
   });
 
   it("scans the script behind every wrapper the command guard knows", () => {
