@@ -1,17 +1,14 @@
 # Session State
 
-Updated: 2026-12-23
+Updated: 2026-12-24
 
 ## ✅ Done
-- Audits 2026-12-03 and 2026-12-07, Opus 5.5 plan, second wave (step A), fallback write guard (step B), optimizer round 2026-12-11, Claude Code's user folder, sandbox path and agent-config work: history in CHANGELOG, decisions in DECISIONS.
-- A self-locked guard is a known limit (BACKLOG).
-- 2026-12-15 (DECISIONS "Close bash arithmetic injection…"): guard refuses dynamic bash arithmetic (`DYNAMIC_COMMAND`) and .NET dynamic code; after-docs runs only protected checkers and declared `tsx`.
-- 2026-12-18 to 21 (DECISIONS "Six-pillar harness hardening…" to "Static ESM links for sibling TLA scripts…"): PR #4, #5 and #6 merged; static sibling imports fix the Node 26.15 crash.
-- 2026-12-22 (branch `claude/festive-noether-btxujb`, PR #8): the two test files missing from `npm test` are listed. The list is manual: add each new test file to it.
-- 2026-12-22/23, owner's "Одобряю пункты 1-3", done on the same branch, one DECISIONS entry per commit. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. Point 2: the command guard reads text as bash, zsh, dash and PowerShell do; loops, conditions and brace lists run in the kernel sandbox (not on Windows); `PYTHONPATH` may name project folders. Recorded commands refused: 67 of 16,962 instead of 387. `harness/global/shell-parser.mjs` is at its size limit. Point 3: the sandbox gives a command the new files it names, its own `/tmp` and loopback (Linux); on macOS bash 3.2 wants the closed `/tmp` for a heredoc.
+- Up to 2026-12-21: audits 2026-12-03 and 2026-12-07, Opus 5.5 plan, fallback write guard, optimizer rounds, arithmetic injection, PR #4 to #7 merged. History in CHANGELOG, decisions in DECISIONS. A self-locked guard is a known limit (BACKLOG).
+- 2026-12-22/23 (branch `claude/festive-noether-btxujb`, PR #8; one DECISIONS entry per commit): `npm test` lists its files by hand, so add each new test file to it. Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. The command guard reads text as bash, zsh, dash and PowerShell do; loops, conditions and brace lists run in the kernel sandbox (not on Windows). Recorded commands refused: 67 of 16,962 instead of 387. The sandbox gives a command the new files it names, its own `/tmp` and loopback (Linux); on macOS bash 3.2 wants the closed `/tmp` for a heredoc.
+- 2026-12-24 (branch `claude/happy-franklin-3v87h2`, on top of PR #8; DECISIONS "Command guard and sandbox: another spelling or a second name…"): the owner's list of commands that passed although their plain form is refused is closed, with the four gaps of another session. The sandbox also closes Unix sockets and hard links. `shell-parser.mjs` and `core.mjs` are at their size limits (BACKLOG).
 
 ## 🔄 In progress
-- PR #8 waits for the owner's merge. None of its commits had an independent review (BACKLOG).
+- PR #8 is merged (2026-12-24, with three later guard fixes). Next on `claude/happy-franklin-3v87h2`: merge `main` into it, then make the corrections the independent review of 2026-12-24 asked for. It waits for the owner's merge after that.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.

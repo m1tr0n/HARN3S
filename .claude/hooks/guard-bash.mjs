@@ -11,10 +11,12 @@ import {
   REFUSAL_RULES,
   classifyCommandRefusal,
   deobfuscatePsToken,
-  foreignCodeDestination,
+  expandHomePath,
   loadProtectedPaths,
+  nextCwd,
   powerShellOpaqueExec,
   powerShellSandboxRewrite,
+  readGitCommand,
   reasonFor,
   sandboxRequirementFor,
   sandboxWrapDisabled,
@@ -404,8 +406,8 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   let constructs = false;
   const onConstruct = (text, mode) => { constructs = true; return flattenControl(text, mode); };
   const kernel = req && !isPowerShell && !onWindows ? { onConstruct, confined: !/\w\[[^\]]*(?:\$\(|`)/.test(command) } : {};
-  let refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd, ps, ...kernel }) ||
-    (meant !== command ? classifyCommandRefusal(meant, { protectedPaths, root, cwd, ps }) : null);
+  let refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd, ps, homeOpen: onWindows, ...kernel }) ||
+    (meant !== command ? classifyCommandRefusal(meant, { protectedPaths, root, cwd, ps, homeOpen: onWindows }) : null);
   const hidden = !refusal && constructs ? hiddenBySandbox(command, root, cwd) : null;
   if (hidden) refusal = { ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: hidden };
   if (refusal) {
@@ -497,6 +499,63 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
     tool,
     note: foreignCodeNote(command, root, cwd),
   };
+}
+
+/**
+ * Where a command puts third-party code inside the workspace `root`: the workspace-relative folder that `git clone`,
+ * `gh repo clone`, `tar` extraction or `unzip` writes, or null. Claude Code loads a `CLAUDE.md` found inside the
+ * project as instructions, so guard-bash adds a note (not a refusal: vendoring and tests clone into the tree).
+ */
+export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
+  // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.
+  if (!root || !/clone|tar|unzip/i.test(command)) return null;
+  const base = path.resolve(root);
+  let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
+  const inside = (dir) => {
+    if (!dir) return null;
+    const rel = path.relative(base, path.resolve(at, expandHomePath(String(dir)))).split(path.sep).join("/");
+    return rel.startsWith("..") || path.isAbsolute(rel) ? null : (rel || ".");
+  };
+  const flagValue = (args, shorts, longs) => {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i], long = longs.find((l) => a === l || a.startsWith(`${l}=`));
+      if (long) return a === long ? args[i + 1] : a.slice(long.length + 1);
+      if (/^-[a-zA-Z]+$/.test(a) && shorts.includes(a[a.length - 1])) return args[i + 1];
+      if (shorts.some((s) => a.startsWith(`-${s}`) && a.length > 2 && !a.startsWith("--"))) return a.slice(2);
+    }
+    return null;
+  };
+  const cloneDest = (rest) => {
+    const pos = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--") { pos.push(...rest.slice(i + 1)); break; }
+      if (/^-[bocju]$/.test(rest[i]) || /^--(?:branch|origin|config|jobs|upload-pack|depth|reference|template|separate-git-dir|filter)$/.test(rest[i])) { i++; continue; }
+      if (!rest[i].startsWith("-")) pos.push(rest[i]);
+    }
+    return pos[1] ?? (pos[0] ? pos[0].replace(/[\\/]+$/, "").split(/[\\/:]/).pop().replace(/\.git$/i, "") : null);
+  };
+  visitCommand(String(command ?? ""), {
+    onPart: ({ unwrapped }) => {
+      const { bin, args } = unwrapped;
+      if (!bin) return null;
+      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
+      let dest = null;
+      if (bin === "git") {
+        const git = readGitCommand(args, at), d = git.args[0] === "clone" ? cloneDest(git.args.slice(1)) : null;
+        dest = d ? path.resolve(git.at, expandHomePath(d)) : null;
+      } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
+        dest = cloneDest(args.slice(2));
+      } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
+        const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
+        if (extracting) dest = flagValue(args, ["C"], ["--directory"]) ?? ".";
+      } else if (bin === "unzip") {
+        dest = flagValue(args, ["d"], []) ?? ".";
+      }
+      found = found ?? inside(dest);
+      return null;
+    },
+  });
+  return found;
 }
 
 /** A note when the command clones or unpacks third-party code inside the workspace, or null. */

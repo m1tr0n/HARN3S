@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const { classifyWriteRefusal, findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, realpathThroughAncestor, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+const { classifyWriteRefusal, editsInPlace, findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, realpathThroughAncestor, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
 const { cutText, extractNestedCommands, read, redirectionsOf, SHELL_BINS, unwrapCommandTokens, visitCommand } = await import(new URL("./shell-parser.mjs", CORE_URL));
 
 const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
@@ -256,10 +256,13 @@ def raise_loopback():
     need(s >= 0 and libc.ioctl(s, 0x8914, request) == 0, "raising loopback failed")
     os.close(s)
 
+def bind(binds):
+    for src, dst in binds:  # A socket that is gone by now needs no cover.
+        need(libc.mount(os.fsencode(src), os.fsencode(dst), None, ctypes.c_ulong(4096 | 16384), None) == 0 or not os.path.lexists(dst), f"mount on {dst} failed")  # MS_BIND|MS_REC
+
 def settle(binds):
     raise_loopback()
-    for src, dst in binds:
-        need(libc.mount(os.fsencode(src), os.fsencode(dst), None, ctypes.c_ulong(4096 | 16384), None) == 0, f"mount on {dst} failed")  # MS_BIND|MS_REC
+    bind(binds)
     libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT_CLEAR_ALL
     for cap in range(64):
         libc.prctl(24, cap, 0, 0, 0)  # PR_CAPBSET_DROP
@@ -302,8 +305,8 @@ if abi >= 3:
 
 no_net = bool(policy.get("noNet"))
 need(abi >= 4 or not no_net, f"--no-net requires Landlock ABI >= 4 (got abi={abi})")
-if policy.get("binds") is not None:
-    settle(policy["binds"])
+if policy.get("binds") is not None:  # The bridge below still needs the rights that settle gives up.
+    (bind if policy.get("registrySocket") else settle)(policy["binds"])
 
 # Fix 18: registry-only network. This process is uid 0 of its own user and network namespace
 # (unshare -Unpf -r): bring loopback up, then a forked bridge passes one loopback port to the
@@ -661,13 +664,7 @@ export function buildSeatbeltProfile(policy = {}) {
   for (const p of policy.rwPaths || []) {
     lines.push(p === "/dev/null" ? `(allow file-read* file-write* (literal "/dev/null"))` : `(allow file-read* file-write* (subpath ${sbplStr(p)}))`);
   }
-  const secretDirs = [
-    path.posix.join(home, ".ssh"),
-    path.posix.join(home, ".aws"),
-    path.posix.join(home, ".docker"),
-    path.posix.join(home, ".kube"),
-    path.posix.join(home, ".agent-harness"),
-  ];
+  const secretDirs = [".ssh", ".aws", ".docker", ".kube", ".agent-harness"].map((dir) => path.posix.join(home, dir));
   const customHarnessHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
   if (customHarnessHome && !secretDirs.includes(customHarnessHome)) secretDirs.push(customHarnessHome);
   lines.push("; Deny ~/.ssh, ~/.aws, ~/.docker, ~/.kube, ~/.agent-harness, and .env*");
@@ -675,10 +672,7 @@ export function buildSeatbeltProfile(policy = {}) {
   for (const sd of secretDirs) lines.push(`  (subpath ${sbplStr(sd)})`);
   lines.push(`  (regex #"(^|/)\\.env(\\..*)?$")`);
   lines.push(`  (regex #"(^|/)id_(rsa|dsa|ecdsa|ed25519)(\\.[^.]+)?$")`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".git-credentials"))})`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".npmrc"))})`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".pypirc"))})`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".netrc"))}))`);
+  lines.push(`${[".git-credentials", ".npmrc", ".pypirc", ".netrc"].map((file) => `  (literal ${sbplStr(path.posix.join(home, file))})`).join("\n")})`);
   lines.push(`(allow file-read* (regex #"(^|/)\\.env\\.(example|sample|template|dist|defaults?|schema|test)$"))`);
   return `${lines.join("\n")}\n`;
 }
@@ -692,36 +686,24 @@ function loadProtectedEntries(root) {
   return [...entries];
 }
 
-function collectSecretInodes(wsRoot) {
-  const inodes = new Set();
-  const stack = [wsRoot];
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    let entries = [];
-    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink() || entry.name === ".git" || entry.name === "node_modules") continue;
-      const abs = path.join(cur, entry.name);
-      const rel = path.relative(wsRoot, abs).split(path.sep).join("/");
-      if (entry.isDirectory()) {
-        if (isSecretPath(rel) || isSecretName(entry.name)) continue;
-        stack.push(abs);
-      } else if (entry.isFile() && (isSecretPath(rel) || isSecretName(entry.name))) {
-        try {
-          const st = lstatSync(abs);
-          inodes.add(`${st.dev}:${st.ino}`);
-        } catch {}
-      }
-    }
-  }
-  return inodes;
+/** Notes in `shared` the files at `abs` or below it that other names lead to as well (hard links), with their `kind`: "protected" or "secret". */
+function noteShared(shared, abs, kind) {
+  try {
+    const st = lstatSync(abs), key = `${st.dev}:${st.ino}`;
+    if (st.isDirectory()) for (const name of readdirSync(abs)) noteShared(shared, path.join(abs, name), kind);
+    else if (st.nlink > 1 && shared.get(key) !== "secret") shared.set(key, kind);
+  } catch {} // It is gone, or nobody can read it.
+}
+/** What the file at `abs` is by another of its names, as `noteShared` keeps it, or undefined. */
+function kindShared(shared, abs) {
+  if (!shared?.size) return undefined;
+  try { const st = lstatSync(abs); return st.nlink > 1 ? shared.get(`${st.dev}:${st.ino}`) : undefined; } catch { return undefined; }
 }
 
 function copyWorkspaceSnapshot(wsRoot, snapDir) {
   mkdirSync(snapDir, { recursive: true, mode: 0o755 });
   chmodSync(snapDir, 0o755);
-  const roHostPaths = [];
-  const secretInodes = collectSecretInodes(wsRoot);
+  const roHostPaths = [], shared = new Map(), later = [];
 
   function copyDir(srcDir, dstDir, relPrefix) {
     let entries = [];
@@ -731,7 +713,7 @@ function copyWorkspaceSnapshot(wsRoot, snapDir) {
       const absSrc = path.join(srcDir, entry.name);
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       const absDst = path.join(dstDir, entry.name);
-      if (isSecretPath(rel) || isSecretName(entry.name)) continue;
+      if (isSecretPath(rel) || isSecretName(entry.name)) { noteShared(shared, absSrc, "secret"); continue; }
       if (entry.isSymbolicLink()) continue;
 
       if (entry.name === "node_modules") {
@@ -751,14 +733,15 @@ function copyWorkspaceSnapshot(wsRoot, snapDir) {
       } else if (entry.isFile()) {
         let st;
         try { st = lstatSync(absSrc); } catch { continue; }
-        if (st.nlink > 1 && secretInodes.has(`${st.dev}:${st.ino}`)) continue;
-        copyFileSync(absSrc, absDst);
-        chmodSync(absDst, (st.mode & 0o111) ? 0o755 : 0o644);
+        const copy = () => { copyFileSync(absSrc, absDst); chmodSync(absDst, (st.mode & 0o111) ? 0o755 : 0o644); };
+        // A file with more names waits until all secret ones are known.
+        if (st.nlink > 1) later.push([absSrc, copy]); else copy();
       }
     }
   }
 
   copyDir(wsRoot, snapDir, "");
+  for (const [abs, copy] of later) if (!kindShared(shared, abs)) copy();
   return { snapDir, roHostPaths: [...new Set(roHostPaths)] };
 }
 
@@ -796,10 +779,10 @@ export function installDepDirs(cmdArgs, root) {
 }
 
 /**
- * The first entry under `absDir` that keeps a folder from being opened as a whole: a link, a secret name, what cannot be read
- * or, under /tmp (`temp`), a repository, a file with a second name or the socket of a program outside.
+ * The first entry under `absDir` that keeps a folder from being opened as a whole: a link, a secret name, another name of a
+ * file in `shared`, what cannot be read or, under /tmp (`temp`), a repository, a file with a second name or the socket of a program outside.
  */
-function closingEntry(absDir, base, temp = false) {
+function closingEntry(absDir, base, temp = false, shared = null) {
   const stack = [absDir], relOf = (abs) => path.relative(base, abs).split(path.sep).join("/") || ".";
   let seen = 0;
   while (stack.length) {
@@ -810,7 +793,7 @@ function closingEntry(absDir, base, temp = false) {
     for (const child of children) {
       const childAbs = path.join(cur, child.name), childRel = relOf(childAbs);
       const foreign = temp && (child.name === ".git" || (child.isFile() ? lstatSync(childAbs, { throwIfNoEntry: false })?.nlink > 1 : !child.isDirectory()));
-      if (child.isSymbolicLink() || isSecretPath(temp ? childAbs : childRel) || isSecretName(child.name) || foreign) return childRel;
+      if (child.isSymbolicLink() || isSecretPath(temp ? childAbs : childRel) || isSecretName(child.name) || foreign || (shared && child.isFile() && kindShared(shared, childAbs))) return childRel;
       if (child.isDirectory() && child.name !== "node_modules" && child.name !== ".git") stack.push(childAbs);
     }
   }
@@ -832,8 +815,10 @@ export function buildLandlockPolicy(root, options = {}) {
   if (options.ro && options.extraRw?.length) {
     throw new Error("--rw cannot be used with read-only --ro mode");
   }
-  const protectedList = loadProtectedEntries(wsRoot);
+  // A rule holds for one name of a file: files that are closed here and have other names are noted, and a second pass, which gets them as `options.shared`, closes those as well.
+  const shared = new Map(), protectedList = loadProtectedEntries(wsRoot);
   const protectedLower = new Set(protectedList.map((p) => p.toLowerCase()));
+  const isListed = (relLow) => protectedLower.has(relLow) || protectedList.some((p) => relLow.startsWith(`${p.toLowerCase()}/`));
   const protectedAncestors = new Set([""]);
   for (const rel of protectedList) {
     const parts = rel.toLowerCase().split("/");
@@ -875,22 +860,17 @@ export function buildLandlockPolicy(root, options = {}) {
     if (/^\.git(?:\/|$)/i.test(rel)) {
       throw new Error(`${flag} path '${rawStr}' exposes protected .git internals`);
     }
-    if (isSecretPath(rawStr) || isSecretPath(rel) || isSecretName(path.basename(abs))) {
+    if (isSecretPath(rawStr) || isSecretPath(rel) || isSecretName(path.basename(abs)) || kindShared(options.shared, abs) === "secret") {
       throw new Error(`${flag} path '${rawStr}' exposes secret credentials`);
     }
     if (existsSync(abs)) {
       const st = lstatSync(abs);
       if (st.isSymbolicLink()) throw new Error(`${flag} path '${rawStr}' must not be a symlink`);
-      if (st.isDirectory() && closingEntry(abs, wsRoot)) {
+      if (st.isDirectory() && closingEntry(abs, wsRoot, false, options.shared)) {
         throw new Error(`${flag} directory '${rawStr}' contains secret files or symlinks`);
       }
     }
-    if (
-      flag === "--rw" &&
-      (protectedLower.has(relLow) ||
-        protectedAncestors.has(relLow) ||
-        protectedList.some((p) => relLow.startsWith(`${p.toLowerCase()}/`)))
-    ) {
+    if (flag === "--rw" && (isListed(relLow) || protectedAncestors.has(relLow) || kindShared(options.shared, abs))) {
       throw new Error(`${flag} path '${rawStr}' exposes protected path`);
     }
     return abs;
@@ -932,18 +912,16 @@ export function buildLandlockPolicy(root, options = {}) {
       if (skipGit && entry.name === ".git") continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       const abs = path.join(absDir, entry.name);
-      const relLow = rel.toLowerCase();
+      const relLow = rel.toLowerCase(), isDir = entry.isDirectory(), other = isDir ? undefined : kindShared(options.shared, abs);
 
-      if (isSecretPath(rel) || isSecretName(entry.name)) {
+      if (isSecretPath(rel) || isSecretName(entry.name) || other === "secret") {
         secretExcludedCount++;
+        if (!options.shared) noteShared(shared, abs, "secret");
         continue;
       }
 
-      const isProtected =
-        forceRo ||
-        protectedLower.has(relLow) ||
-        protectedList.some((p) => relLow.startsWith(`${p.toLowerCase()}/`));
-      const isDir = entry.isDirectory();
+      const isProtected = forceRo || isListed(relLow) || other === "protected";
+      if (isProtected && !forceRo && !options.shared) noteShared(shared, abs, "protected");
       // Fix 20: the installer's own dependency directory is writable as a whole.
       if (isDir && installSet.has(abs)) {
         rwSet.add(abs);
@@ -955,7 +933,7 @@ export function buildLandlockPolicy(root, options = {}) {
       }
 
       if (isDir) {
-        const nested = entry.name === ".git" || (!isProtected && protectedAncestors.has(relLow) ? false : closingEntry(abs, wsRoot));
+        const nested = entry.name === ".git" || (!isProtected && protectedAncestors.has(relLow) ? false : closingEntry(abs, wsRoot, false, options.shared));
         if (rel === ".scratch" && nested) scratchListOnly = nested.split("/").slice(0, 2).join("/");
         if (isProtected && !nested) roSet.add(abs);
         else if (nested || protectedAncestors.has(relLow)) classifyDir(abs, rel);
@@ -968,6 +946,7 @@ export function buildLandlockPolicy(root, options = {}) {
   }
 
   classifyDir(wsRoot, "");
+  if (shared.size > 0) return buildLandlockPolicy(root, { ...options, shared });
   // DECISIONS 2026-12-23: a new entry the command names in a folder that takes none is made before the command starts.
   const made = [];
   for (const [abs, kind] of forceRo ? [] : options.writes ?? []) {
@@ -1689,9 +1668,10 @@ export function namedPaths(cmdArgs, root) {
       if (bin === "tee" || (bin === "touch" && options.length === 0)) for (const file of operands) write(file);
       else if (bin === "cp" && args.length === 2 && options.length === 0) write(args[1], resolve(args[0]) ?? false);
       else if (bin === "mkdir" && options.length > 0 && options.every((o) => /^-(?:p|v|pv|vp)$|^--(?:parents|verbose)$/.test(o)) && options.some((o) => /p/.test(o))) for (const dir of operands) write(dir, true);
-      const replaces = /^(?:rm|rmdir|unlink|mv)$/.test(bin) || (/^(?:sed|perl)$/.test(bin) && options.some((o) => /^(?:-[a-zA-Z]*i|--in-place)/.test(o)));
+      const replaces = /^(?:rm|rmdir|unlink|mv)$/.test(bin) || editsInPlace(bin, args);
       for (const word of operands) { const abs = note(resolve(word)); if (replaces) passing.add(abs); }
       if (/^(?:cd|chdir|pushd|popd)$/.test(bin)) cwd = args.length === 1 && args[0] !== "-" ? resolve(args[0]) : null;
+      if (bin === "find") seen += `\n${args.slice(0, args.findIndex((a) => /^-(?:exec|ok)/.test(a))).join(" ")}`;
       // Text that is only printed or stored looks at nothing; code handed to a shell is read as commands of its own.
       if (!/^(?:|echo|printf|export|declare|typeset|local|readonly)$/.test(bin) && extractNestedCommands(unwrapped).length === 0) seen += `\n${tokens.join(" ")}${bodies}`;
       bodies = "";
@@ -1812,6 +1792,24 @@ function openTemp({ writes, temp, passing }, policy, sandboxTmp, workTmp) {
     } catch {} // The command left a folder that cannot be read.
     return message;
   };
+}
+
+/**
+ * Covers the sockets of programs outside, which Landlock leaves open: the folders where running programs keep them with an empty one, unless
+ * the policy or PATH names something there, and each other socket the kernel lists with /dev/null.
+ */
+function coverSockets(policy, sandboxTmp) {
+  const under = (p, dir) => p === dir || p.startsWith(`${dir}/`), empty = path.join(sandboxTmp, "none"), binds = policy.binds ?? [];
+  const isSocket = (at) => { try { return lstatSync(at).isSocket(); } catch { return false; } };
+  const used = [policy.cwd, ...policy.systemRoPaths, ...policy.roPaths, ...policy.rwPaths, ...String(process.env.PATH || "").split(path.delimiter)].flatMap((p) => [p, realpathThroughAncestor(p)]);
+  const folders = ["/run", "/var/run", "/mnt/wsl", "/mnt/wslg"].filter((dir) => existsSync(dir) && realpathSync(dir) === dir && !used.some((p) => under(p, dir)));
+  const hidden = [sandboxTmp, ...folders, ...binds.map(([, at]) => at)];
+  let listed = "";
+  try { listed = readFileSync("/proc/net/unix", "utf8"); } catch {}
+  const names = new Set([...listed.matchAll(/^(?:\S+ +){7}(\/.*)$/gm)].map(([, at]) => at)), sockets = new Set([...names].map((at) => realpathThroughAncestor(at)));
+  mkdirSync(empty);
+  // They come first: behind a /tmp of its own `empty` is out of reach.
+  policy.binds = [...folders.map((dir) => [empty, dir]), ...[...sockets].filter((at) => !hidden.some((dir) => under(at, dir)) && isSocket(at)).map((at) => ["/dev/null", at]), ...binds];
 }
 
 function findSymlinkSecretRefusal(cmdArgs, root) {
@@ -1949,7 +1947,7 @@ export function runInSandbox(cmdArgs, options = {}) {
       }
     }
 
-    const settled = Boolean(caps.keepCaps && useUnshareNet && !viaNetns);
+    const settled = Boolean(caps.keepCaps && useUnshareNet && !viaNetns), covers = settled || Boolean(caps.keepCaps && viaNetns);
     let keepTemp = () => "";
     try {
       const named = ro || snap ? null : namedPaths(cmdArgs, root);
@@ -1979,13 +1977,14 @@ export function runInSandbox(cmdArgs, options = {}) {
       }
       if (named && existsSync("/tmp")) keepTemp = openTemp(named, policy, sandboxTmp, workTmp);
       if (!policy.binds?.some(([, at]) => at === "/tmp")) cmdArgs = heredocFiles(cmdArgs, workTmp);
+      if (covers) coverSockets(policy, sandboxTmp);
     } catch (err) {
       return blocked(err?.message || "invalid sandbox policy", outcome);
     }
 
     const policyFile = path.join(sandboxTmp, ".policy"), seatbelt = caps.mechanism === "darwin-seatbelt";
     writeFileSync(policyFile, seatbelt ? buildSeatbeltProfile(policy) : JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
-    const namespaces = viaNetns ? ["-Unpf", "-r"] : useUnshareNet ? unshareFlags(caps, settled) : null;
+    const namespaces = viaNetns ? [covers ? "-Unpfm" : "-Unpf", "-r"] : useUnshareNet ? unshareFlags(caps, settled) : null;
     const launcher = [hostTool("python3", root), ...PYTHON_FLAGS, LANDLOCK_LAUNCHER_PY, policyFile];
     const res = start(seatbelt ? [hostTool("sandbox-exec", root), "-f", policyFile, ...cmdArgs] : namespaces ? [hostTool("unshare", root), ...namespaces, ...launcher] : launcher, policy.cwd);
     const sandboxMode = viaNetns ? "landlock+netns-registry" : useUnshareNet ? "landlock+unshare" : `landlock-abi${caps.abi}${nestedUnshareFallback ? "-nested-fallback" : ""}`;

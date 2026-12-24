@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, EACH, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
+  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, JS_EVAL_BINS, operandAt, PARSE_LIMITS, parseCmdCli,
   parsePowerShellCli, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
   visitCommand, withoutSingleQuoted,
 } from "./shell-parser.mjs";
@@ -128,7 +128,9 @@ export function loadProtectedPaths(root) {
 const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
 // For text in small letters: under the flag `i` a class like `[^/]` makes V8 pair all letters of Unicode, and every hook is a new process.
 const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?|\.cargo\/credentials(?:\.toml)?|\.terraform\.d\/credentials\.tfrc\.json|\.config\/gcloud\/(?:application_default_credentials\.json|credentials\.db|access_tokens\.db)|proc\/(?:self|thread-self|\d+)\/environ)$/;
-const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
+export const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
+/** `p` with `/` between its parts, and the home folder for `~`, `$HOME` and the names PowerShell and cmd have for it. */
+const homePath = (p) => expandHomePath(String(p ?? "").replace(/\\/g, "/")).replace(/\$\{?(?:env:)?(?:HOME|USERPROFILE)(?:\}|(?!\w))|%(?:HOME|USERPROFILE)%/gi, () => expandHomePath("~"));
 
 /** Strips Windows NTFS Alternate Data Stream suffixes (`::$DATA`, `:stream`) and trailing dots/spaces on every path segment while preserving drive letters and `.`/`..`. */
 export function stripNtfsArtifacts(raw) {
@@ -224,12 +226,13 @@ const SECRET_GLOB_PROBES = [
     ".claude/.credentials.json", ".agent-harness/state.json"].map((p) => [p, "d"]),
 ];
 
-/** Regex source for a shell glob. */
-const globSource = (glob) => glob.replace(/\[([\s\S][^\]]*)\]|[*?.+^${}()|\\/[\]]/g, (c, set) =>
-  (set ? `[${set.replace(/^!/, "^").replace(/\\/g, "\\\\")}]` : { "*": "[^/]*", "?": "[^/]" }[c] ?? `\\${c}`));
+/** Regex source for a shell glob. What stands between two stars is taken where it fits first and for good (groups `g<at>_…`): with twenty stars, trying the other places would take minutes. */
+const globSource = (glob, at = 0) => glob.replace(/\[([\s\S][^\]]*)\]|\*+|[?.+^${}()|\\/[\]]/g, (c, set) =>
+  (set ? `[${set.replace(/^!/, "^").replace(/\\/g, "\\\\")}]` : { "*": "\0", "?": "[^/]" }[c[0]] ?? `\\${c}`)).split("\0")
+  .map((part, i, all) => (i === 0 ? part : i === all.length - 1 ? `[^/]*${part}` : `(?=(?<g${at}_${i}>[^/]*?${part}))\\k<g${at}_${i}>`)).join("");
 
 /** Regex source for glob path segments; a `**` segment spans directories. */
-const globSegmentsToRegex = (segs) => segs.map((seg) => (seg === "**" ? ".*" : globSource(seg))).join("/");
+const globSegmentsToRegex = (segs) => segs.map((seg, i) => (seg === "**" ? ".*" : globSource(seg, i))).join("/");
 
 /** Case-insensitive RegExp for a whole shell glob; an invalid class such as `[z-a]` matches literally, as in the shell. */
 const globToRegExp = (glob) => { try { return new RegExp(`^${globSource(glob)}$`, "i"); } catch { return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`, "i"); } };
@@ -321,7 +324,7 @@ const PS_WRITE_BINS = new Set([
 const PS_COPY_BINS = new Set(["copy-item", "cpi", "copy"]);
 const PS_MOVE_BINS = new Set(["move-item", "mi", "move", "rename-item", "rni", "ren"]);
 const PS_PATH_FLAG_RE = /^-(?:path|literalpath|filepath|destination|target|newname)$/i;
-const PS_PATH_EQ_RE = /^-(?:path|literalpath|filepath|destination|target|newname)[:=](.+)$/i;
+const PS_PATH_EQ_RE = /^(-(?:path|literalpath|filepath|destination|target|newname))[:=](.+)$/i;
 const PS_NON_PATH_VALUE_FLAG_RE = /^-(?:value|encoding|itemtype|type|filter|include|exclude|credential|stream|delimiter)$/i;
 
 function resolveRelToken(token, root = null) {
@@ -453,7 +456,7 @@ const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json",
   ".ssh/authorized_keys", ".ssh/config", ".gitconfig", ".config/git/config"];
 function homeHookFileHit(token) {
   const home = os.homedir().replace(/\\/g, "/");
-  const raw = expandHomePath(stripNtfsArtifacts(String(token ?? "")).replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
+  const raw = homePath(stripNtfsArtifacts(token));
   if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
   const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
   // The harness state (verify cache, Stop start mark, sensors) is outside the workspace so the agent cannot forge it.
@@ -514,7 +517,7 @@ function bulkHomeDirHit(token, cwd = null) {
   const hit = homeHookFileHit(t);
   if (hit) return hit;
   const home = os.homedir().replace(/\\/g, "/");
-  const raw = expandHomePath(stripNtfsArtifacts(t).replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, home);
+  const raw = homePath(stripNtfsArtifacts(t));
   if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
   const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
   const d = BULK_HOME_DIRS.find((p) => abs === path.resolve(home, p).replace(/\\/g, "/").toLowerCase());
@@ -566,16 +569,16 @@ function atCwd(token, cwd) {
  * writes into its working directory, that directory is judged by the home rules.
  */
 function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
-  const valuesOf = (shorts, longs) => {
+  const valuesOf = (shorts, longs, words = args) => {
     const out = [];
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
+    for (let i = 0; i < words.length; i++) {
+      const a = words[i];
       if (a === "--") break;
       const long = longs.find((l) => a === l || a.startsWith(`${l}=`));
-      if (long) { out.push(a === long ? args[++i] : a.slice(long.length + 1)); continue; }
+      if (long) { out.push(a === long ? words[++i] : a.slice(long.length + 1)); continue; }
       if (a.length < 2 || a[0] !== "-" || a[1] === "-") continue;
       for (let j = 1; j < a.length; j++) {
-        if (shorts.includes(a[j])) { out.push(j + 1 < a.length ? a.slice(j + 1) : args[++i]); break; }
+        if (shorts.includes(a[j])) { out.push(j + 1 < a.length ? a.slice(j + 1) : words[++i]); break; }
         if (!/[a-zA-Z0-9]/.test(a[j])) break;
       }
     }
@@ -596,7 +599,7 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
     const named = valuesOf(["O"], ["--output-document"]).length > 0;
     return firstHit(valuesOf(["O", "P"], ["--output-document", "--directory-prefix"])) || dirHit(cwd) || (named ? null : bulkInto(valuesOf(["P"], ["--directory-prefix"])));
   }
-  if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
+  if (bin === "tar" || bin === "bsdtar") {
     const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
     const into = valuesOf(["C"], ["--directory"]);
     return extracting ? firstHit(into) || dirHit(cwd) || bulkInto(into) : null;
@@ -609,8 +612,11 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
     return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || bulkHomeDirHit(dst, cwd);
   }
   if (bin === "git") {
-    const git = readGitCommand(args, cwd);
-    return git.args[0] === "clone" ? firstHit(git.args.slice(1).filter((a) => !a.startsWith("-")), git.at) || dirHit(git.at) : null;
+    const git = readGitCommand(args, cwd), sub = git.args[0], words = git.args.slice(1).map(wholeGitOption), named = words.filter((a) => !a.startsWith("-"));
+    if (sub === "clone") return firstHit(named, git.at) || dirHit(git.at);
+    // `git commit -o` and `git push -o` name no file.
+    const files = valuesOf(sub === "archive" || sub === "format-patch" ? ["o"] : [], ["--output", "--output-directory"], words);
+    return firstHit(sub === "bundle" && named[0] === "create" ? [...files, named[1]] : files, git.at);
   }
   return null;
 }
@@ -637,41 +643,67 @@ function isInlineEvalCommand(bin, args) {
     return kind === "command" || kind === "encoded" || kind === "positional";
   }
   if (bin === "cmd") return parseCmdCli(args).kind === "command";
-  const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
-  if (SHELL_BINS.has(bin) || bin === "python" || bin === "python3") return pre.some((a) => !a.startsWith("--") && /^-[a-zA-Z]*c/.test(a));
-  if (JS_EVAL_BINS.has(bin)) return pre.some((a) => (!a.startsWith("--") && /^-[a-zA-Z]*[epE]/.test(a)) || a === "--eval" || a.startsWith("--eval=") || a === "--print" || a === "eval");
-  return false;
+  return programOf(bin, args).kind === "code";
+}
+
+// The words in front of the program of an interpreter: one that `takes` the next word, holds `code`, names a `module` or only `tells` something; `told`: it tells something and goes on. `switches` take no word.
+const NODE_OPTIONS = {
+  takes: /^(?:-[rC]|--(?:require|import|(?:experimental-)?loader|preload|env-file(?:-if-exists)?|input-type|conditions|inspect-port|title|test-(?:(?:name|skip)-pattern|reporter(?:-destination)?|concurrency|shard|timeout)))$/,
+  code: /^(?:-(?:e|p|pe)|--(?:eval|print)(?:=[\s\S]*)?)$/, tells: /^(?:-[hvc]|--(?:version|help|check|v8-options|completion-bash))$/,
+  switches: /^--(?:no-|enable-|inspect(?:-brk|-wait)?$|trace-(?!event|require)|watch$)/,
+}, PYTHON_OPTIONS = {
+  takes: /^(?:-[bBdEiIOPqRsSuvx]*[WX]|--check-hash-based-pycs)$/, code: /^-[bBdEiIOPqRsSuvx]*c/, module: /^-[bBdEiIOPqRsSuvx]*m([\s\S]*)$/, tells: /^(?:-[bBdEiIOPqRsSuvx]*[hV?]|--(?:version|help))/,
+}, BUN_OPTIONS = { takes: /^--conditions$/, code: /^(?:-[a-zA-Z]*[epE]|--(?:eval|print)$|--eval=)/, tells: /^(?:-[hV]|--(?:version|help))$/ };
+const INTERPRETER_OPTIONS = {
+  __proto__: null, node: NODE_OPTIONS, nodejs: NODE_OPTIONS, tsx: NODE_OPTIONS, python: PYTHON_OPTIONS, python3: PYTHON_OPTIONS, bun: BUN_OPTIONS, deno: { ...BUN_OPTIONS, takes: /^(?:-[cL]|--(?:config|import-map|cert|location|seed|ext|log-level))$/, code: /^$/ },
+  perl: { takes: /^-[\dacdfglnpsStTuUwWX]*I$/, code: /^-[\dacdfglnpsStTuUwWX]*[eE]/, tells: /^-(?:[hv]|-(?:version|help)$)/, told: /^-V/ },
+  ruby: { takes: /^-[\dacdlnpsSUwWy]*[IrCE]$/, code: /^-[\dacdlnpsSUwWy]*e/, tells: /^(?:-h|--(?:version|help|copyright)$)/, told: /^-v$/ },
+};
+/**
+ * What an interpreter runs, by `kind` ("code", "module", "script", "test", "input", or "tells": nothing), the index `at` of the word that says so, and the `words` that name programs.
+ * `unsure`: the program stands behind an option that may take it for its value, and what would then run comes later.
+ */
+function programOf(bin, args) {
+  if (SHELL_BINS.has(bin)) {
+    const at = operandAt(args), has = (re) => args.slice(0, at).some((a) => re.test(a));
+    return { kind: has(/^--(?:version|help)$/) ? "tells" : has(/^-[a-zA-Z]*c/) ? "code" : at >= args.length || has(/^-[a-zA-Z]*s/) ? "input" : "script", at, words: args.slice(at, at + 1) };
+  }
+  const how = INTERPRETER_OPTIONS[bin], found = [], runs = bin === "deno" || bin === "bun";
+  let test = false, told = false, options = true, i = 0;
+  if (!how || (runs && /^(?:eval|test)$/.test(args[0]))) return { kind: how && (args[0] === "eval" ? "code" : "tells"), at: 0, words: [] };
+  for (i = runs && args[0] === "run" ? 1 : 0; i < args.length && (test || found.length === 0); i++) {
+    const a = args[i], module = how.module?.exec(a);
+    if (options && a === "--") options = false;
+    else if (!options || a === "-" || !a.startsWith("-")) found.push(i);
+    else if (how.code.test(a)) return { kind: "code", at: i, words: [] };
+    else if (module) return { kind: "module", at: i, words: [module[1] || (args[i + 1] ?? "")] };
+    else if (how.tells.test(a)) return { kind: "tells", at: i, words: [] };
+    else if (how.takes.test(a)) i++;
+    else { test ||= how === NODE_OPTIONS && a === "--test"; told ||= Boolean(how.told?.test(a)); }
+  }
+  const words = found.map((k) => args[k]), at = found[0] ?? -1, before = args[at - 1] ?? "";
+  const unsure = /^-(?!-$)[^=]+$/.test(before) && !how.switches?.test(before) && args.slice(at + 1).some((a) => !a.startsWith("-") || how.code.test(a));
+  return { kind: test ? "test" : words.length > 0 && words[0] !== "-" ? "script" : told && words.length === 0 ? "tells" : "input", at, words, unsure };
 }
 
 function parsePowerShellPathArgs(args) {
-  const sources = [], destinations = [], newNames = [], names = [], positional = [];
+  const out = { sources: [], destinations: [], newNames: [], names: [], positional: [] };
+  const listOf = (flag) => (/^-(?:destination|target)$/i.test(flag) ? out.destinations : /^-newname$/i.test(flag) ? out.newNames : out.sources);
   for (let i = 0; i < args.length; i++) {
-    const a = args[i], low = a.toLowerCase();
-    if (PS_PATH_FLAG_RE.test(a)) {
-      const val = args[++i];
-      if (!val) continue;
-      if (low === "-destination" || low === "-target") destinations.push(val);
-      else if (low === "-newname") newNames.push(val);
-      else sources.push(val);
-      continue;
-    }
-    const eq = PS_PATH_EQ_RE.exec(a);
-    if (eq) {
-      const flag = a.slice(0, a.indexOf(eq[1]) - 1).toLowerCase();
-      if (flag === "-destination" || flag === "-target") destinations.push(eq[1]);
-      else if (flag === "-newname") newNames.push(eq[1]);
-      else sources.push(eq[1]);
-      continue;
-    }
-    if (low === "-name") { const val = args[++i]; if (val) names.push(val); continue; }
-    const nameEq = /^-name[:=](.+)$/i.exec(a);
-    if (nameEq) { names.push(nameEq[1]); continue; }
-    if (PS_NON_PATH_VALUE_FLAG_RE.test(a)) { i++; continue; }
-    if (a.startsWith("-") || CMD_SWITCH_RE.test(a)) continue;
-    positional.push(a);
+    const a = args[i], [, flag, value] = PS_PATH_EQ_RE.exec(a) ?? [], name = /^-name[:=](.+)$/i.exec(a)?.[1];
+    if (PS_PATH_FLAG_RE.test(a)) { if (args[++i]) listOf(a).push(args[i]); }
+    else if (flag) listOf(flag).push(value);
+    else if (/^-name$/i.test(a)) { if (args[++i]) out.names.push(args[i]); }
+    else if (name) out.names.push(name);
+    else if (PS_NON_PATH_VALUE_FLAG_RE.test(a)) i++;
+    else if (!a.startsWith("-") && !CMD_SWITCH_RE.test(a)) out.positional.push(a);
   }
-  return { sources, destinations, newNames, names, positional };
+  return out;
 }
+
+const IN_PLACE_RE = { __proto__: null, sed: /^-(?:[nErsuzalb]*[iI]|-i)/, perl: /^-(?:0x[\da-fA-F]{1,8}|[\dacdfglnpsStTuUwWX])*i/, ruby: /^-[\dacdlnpsSUvwWy]*i/ };
+/** Whether `sed`, `perl`, `ruby` or `awk` writes to the files it is given; `-I` does so in the sed of macOS. */
+export const editsInPlace = (bin, args) => args.some((a) => (bin === "awk" ? /^(?:-i|--include=)?(?:.*\/)?inplace(?:\.awk)?$/ : IN_PLACE_RE[bin])?.test(a));
 
 function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = null) {
   // A relative path is judged where it lands: from the working directory, not the repository root.
@@ -709,8 +741,8 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
       const bulk = bulkHomeDirHit(deobfuscatePsToken(bulkDst), cwd);
       if (bulk) return bulk;
     }
-    // `mv` removes the source name; `ln` gives a protected file a second, unprotected name (audit F28).
-    if (bin === "mv" || bin === "ln") { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
+    // `mv` removes the source name; `ln` and `cp -l` give a protected file a second, unprotected name (audit F28).
+    if (bin === "mv" || bin === "ln" || (bin === "cp" && args.some((a) => /^(?:-(?!filter|include|[Ll]iteral|[Pp]ass[Tt])[abcdfHiLnPpRrTuvxXZ]*[ls]|--(?:l|sy))/.test(a)))) { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
     if (targetDir) return hitOf(targetDir) || joinedHit(targetDir, positional);
     if (positional.length >= 2) { const dst = positional[positional.length - 1]; return (bin === "mv" ? null : hitOf(dst)) || joinedHit(dst, positional.slice(0, -1)); }
     return bin === "ln" && positional.length === 1 ? hitOf(baseBin(positional[0])) : null;
@@ -718,71 +750,23 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
   if (bin === "rm" || bin === "unlink" || bin === "shred" || bin === "truncate") {
     return firstPosHit(args, bin === "truncate" ? "-s" : null) || (bin === "truncate" ? firstPosHit(args, "--size") : null);
   }
-  if ((bin === "sed" || bin === "perl") && args.some((a) => a === "-i" || /^-[a-z]*i/.test(a) || a.startsWith("--in-place"))) return firstPosHit(args);
-  if (PS_WRITE_BINS.has(psBin)) {
-    const { sources, destinations, newNames, names, positional } = parsePowerShellPathArgs(args);
-    const directHit = [...sources, ...destinations, ...newNames, ...positional].map(hitOf).find(Boolean);
-    if (directHit) return directHit;
-    if (psBin === "new-item" || psBin === "ni") {
-      const nameDirect = names.map(hitOf).find(Boolean);
-      if (nameDirect) return nameDirect;
-      const baseDirs = [...sources, ...positional];
-      for (const dir of baseDirs) {
-        const jh = joinedHit(dir, names);
-        if (jh) return jh;
-      }
-    }
-    return null;
-  }
+  if (editsInPlace(bin, args)) return firstPosHit(args);
+  if (bin === "patch") return firstPosHit(args.map((a) => a.replace(/^-(?:-[\w-]+=|\w)/, "")));
+  if (![PS_WRITE_BINS, PS_COPY_BINS, PS_MOVE_BINS].some((bins) => bins.has(psBin))) return null;
+  const { sources, destinations, newNames, names, positional } = parsePowerShellPathArgs(args), last = positional[positional.length - 1];
+  const any = (list, hit) => list.map(hit).find(Boolean) ?? null, dirOf = (p) => path.posix.dirname(deobfuscatePsToken(p).replace(/\\/g, "/"));
+  const from = sources.length > 0 ? sources : positional.slice(0, -1), all = [...sources, ...positional];
   if (PS_COPY_BINS.has(psBin)) {
-    const { sources, destinations, positional } = parsePowerShellPathArgs(args);
-    if (destinations.length > 0) {
-      const srcs = sources.length > 0 ? sources : positional;
-      return destinations.map((d) => hitOf(d) || joinedHit(d, srcs)).find(Boolean) ?? null;
-    }
-    if (sources.length > 0 && positional.length >= 1) {
-      const dst = positional[positional.length - 1];
-      return hitOf(dst) || joinedHit(dst, sources);
-    }
-    if (positional.length >= 2) {
-      const dst = positional[positional.length - 1];
-      return hitOf(dst) || joinedHit(dst, positional.slice(0, -1));
-    }
-    return null;
+    const srcs = sources.length > 0 || destinations.length === 0 ? from : positional;
+    return any(destinations.length > 0 ? destinations : srcs.length > 0 && positional.length > 0 ? [last] : [], (d) => hitOf(d) || joinedHit(d, srcs));
   }
-  if (PS_MOVE_BINS.has(psBin)) {
-    const { sources, destinations, newNames, positional } = parsePowerShellPathArgs(args);
-    const directHit = [...sources, ...destinations, ...newNames, ...positional].map(hitOf).find(Boolean);
-    if (directHit) return directHit;
-    const allSrcs = [...sources, ...positional];
-    if (destinations.length > 0 && allSrcs.length > 0) {
-      const jh = destinations.map((d) => joinedHit(d, allSrcs)).find(Boolean);
-      if (jh) return jh;
-    }
-    if (newNames.length > 0 && allSrcs.length > 0) {
-      const dir = path.posix.dirname(deobfuscatePsToken(allSrcs[0]).replace(/\\/g, "/"));
-      const jh = joinedHit(dir, newNames);
-      if (jh) return jh;
-    }
-    if (destinations.length === 0 && newNames.length === 0) {
-      if (sources.length > 0 && positional.length >= 1) {
-        if (psBin === "rename-item" || psBin === "rni" || psBin === "ren") {
-          const dir = path.posix.dirname(deobfuscatePsToken(sources[0]).replace(/\\/g, "/"));
-          return joinedHit(dir, [positional[positional.length - 1]]);
-        }
-        return joinedHit(positional[positional.length - 1], sources);
-      }
-      if (positional.length >= 2) {
-        if (psBin === "rename-item" || psBin === "rni" || psBin === "ren") {
-          const dir = path.posix.dirname(deobfuscatePsToken(positional[0]).replace(/\\/g, "/"));
-          return joinedHit(dir, [positional[1]]);
-        }
-        return joinedHit(positional[positional.length - 1], positional.slice(0, -1));
-      }
-    }
-    return null;
-  }
-  return null;
+  const direct = any([...sources, ...destinations, ...newNames, ...positional], hitOf);
+  if (direct) return direct;
+  if (PS_WRITE_BINS.has(psBin)) return psBin === "new-item" || psBin === "ni" ? any(names, hitOf) ?? any(all, (dir) => joinedHit(dir, names)) : null;
+  if (all.length === 0) return null;
+  if (destinations.length + newNames.length > 0) return any(destinations, (d) => joinedHit(d, all)) ?? joinedHit(dirOf(all[0]), newNames);
+  if (positional.length === 0 || from.length === 0) return null;
+  return /^(?:rename-item|rni|ren)$/.test(psBin) ? joinedHit(dirOf(all[0]), [sources.length > 0 ? last : positional[1]]) : joinedHit(last, from);
 }
 
 /** The options of these subcommands that take the next word. */
@@ -790,14 +774,14 @@ const GIT_FLAGS = {
   commit: setOf("-m -F -C -c -t --message --file --reuse-message --reedit-message --template --author --date --cleanup --fixup --squash --pathspec-from-file"),
   checkout: setOf("-U --unified --conflict --pathspec-from-file"), switch: setOf("--conflict"),
 };
-/** The words behind git's own options, the settings given there with `-c` or `--config-env`, and the folder `-C` leads to from `cwd`. */
-function readGitCommand(args, cwd = null) {
+/** The words behind git's own options, the settings given there with `-c`, `--config-env` or `--exec-path`, and the folder `-C` leads to from `cwd`. */
+export function readGitCommand(args, cwd = null) {
   const overrides = [];
   let i = 0, at = cwd;
   for (; args[i]?.startsWith("-"); i++) {
-    const flag = args[i], attached = /^(?:-c|--config-env=)([\s\S]+)$/.exec(flag)?.[1], value = attached ?? (GIT_VALUE_FLAGS.has(flag) ? args[++i] : undefined);
+    const flag = args[i], attached = /^(?:-c|--config-env=|--(?=exec-path=))([\s\S]+)$/.exec(flag)?.[1], value = attached ?? (GIT_VALUE_FLAGS.has(flag) ? args[++i] : undefined);
     if (value && (attached || flag === "-c" || flag === "--config-env")) overrides.push(value);
-    if (value !== undefined && flag === "-C") at = path.resolve(at ?? "", expandHomePath(value.replace(/\\/g, "/")).replace(/\$\{?HOME\}?/g, os.homedir().replace(/\\/g, "/")));
+    if (value !== undefined && flag === "-C") at = path.resolve(at ?? "", homePath(value));
   }
   return { args: args.slice(i), overrides, at };
 }
@@ -813,7 +797,7 @@ const GIT_SIMPLE_RULES = [
 ];
 
 // Git config keys whose value git runs as a program, or that redirect commands (audit F23, F27).
-const GIT_EXEC_KEY_RE = /^(?:core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|filter\.[^.]+\.(?:clean|smudge|process)|diff\.[^.]+\.(?:textconv|command)|merge\.[^.]+\.driver|alias\..+|credential\.(?:.+\.)?helper|uploadpack\.packobjectshook|pager\..+|interactive\.difffilter|init\.templatedir|include\.path|includeif\..+\.path)$/i;
+const GIT_EXEC_KEY_RE = /^(?:core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|filter\.[^.]+\.(?:clean|smudge|process)|diff\.[^.]+\.(?:textconv|command)|(?:diff|merge)tool\..+\.(?:cmd|path)|merge\.[^.]+\.driver|alias\..+|credential\.(?:.+\.)?helper|uploadpack\.packobjectshook|pager\..+|interactive\.difffilter|init\.templatedir|include\.path|includeif\..+\.path|exec-path)$/i;
 const GIT_HARMLESS_PROGRAM_RE = /^(?:true|:|cat|less|more)$/;
 const gitExecKeyRefusal = (key, value) =>
   GIT_EXEC_KEY_RE.test(key) && !(value !== undefined && /^(?:core\.(?:pager|editor)|sequence\.editor|pager\..+)$/i.test(key) && GIT_HARMLESS_PROGRAM_RE.test(String(value).trim()))
@@ -823,7 +807,7 @@ const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "-l
 // Newer git has subcommands (`git config unset <key>`); options stand in front of the key, behind a subcommand too.
 const GIT_CONFIG_VERB_RE = /^(?:list|get|set|add|edit|unset|(?:rename|remove)-section)$/, GIT_CONFIG_VALUE_FLAGS = new Set(["-f", "--file", "--blob", "-t", "--type", "--default", "--comment", "--value", "--url"]);
 /** The long options the rules below look for. git takes the beginning of one for the whole: `--har` is `--hard`. */
-const GIT_LONG = ("--hard --force --no-verify --all --update --delete --discard-changes --mirror --prune --keep --merge --stdin --apply --repo "
+const GIT_LONG = ("--hard --force --no-verify --all --update --delete --discard-changes --mirror --prune --keep --merge --stdin --apply --repo --output --output-directory "
   + "--expire --expire-unreachable --unset --remove-section --rename-section").split(" ");
 const wholeGitOption = (w) => { const name = /^--\w[\w-]*/.exec(w)?.[0]; return name ? (GIT_LONG.find((o) => o.startsWith(name)) ?? name) + w.slice(name.length) : w; };
 const GIT_SECRET_KEY_RE = /credential|extraheader|token|password|passwd|secret/i;
@@ -864,18 +848,25 @@ function patchHit(files, dir, protectedList, root, cwd) {
   }
   return null;
 }
-/** The first protected path that differs between commits `from` and `to`; null when none or `to` is not a commit; fails closed when git cannot compare a commit. */
-function commitChangeHit(from, to, protectedList, root) {
+/**
+ * The first protected path that differs between commits `from` and `to`; null when none or `to` is not a commit; fails closed when git cannot compare a commit.
+ * With `guess` a name that is no commit stands for the branches of that name at the remotes, from which git makes a local one.
+ */
+function commitChangeHit(from, to, protectedList, root, guess = false) {
   if (protectedList.length === 0) return null;
   const git = (args) => spawnSync("git", args, { cwd: root || undefined, encoding: "utf8", timeout: 3000 });
   const d = git(["diff", "--name-only", "--no-renames", "--no-ext-diff", from, to, "--", ...protectedList]);
   if (d.status === 0) return String(d.stdout).split(/\r?\n/).find(Boolean) ?? null;
-  return git(["rev-parse", "--verify", "-q", `${to}^{commit}`]).status === 0 ? `the protected files of ${to} (git could not compare them)` : null;
+  if (git(["rev-parse", "--verify", "-q", `${to}^{commit}`]).status === 0) return `the protected files of ${to} (git could not compare them)`;
+  // `remote.<name>.fetch` says under which name git keeps each branch of a remote: `+refs/heads/*:refs/remotes/origin/*`.
+  const maps = guess ? [...String(git(["config", "--get-regexp", "^remote\\..*\\.fetch$"]).stdout).matchAll(/ \+?([^\s:*^]+)(\*?)([^\s:]*):(\S+)$/gm)] : [], branch = `refs/heads/${to}`;
+  const kept = maps.filter(([, head, star, tail]) => (star ? branch.length >= head.length + tail.length && branch.startsWith(head) && branch.endsWith(tail) : branch === head + tail));
+  return kept.map(([, head, , tail, ref]) => commitChangeHit(from, ref.replace("*", () => branch.slice(head.length, branch.length - tail.length)), protectedList, root)).find(Boolean) ?? null;
 }
 
-/** A refusal when moving the working tree from HEAD to commit `to` would change a protected file, or null. */
-function moveRefusal(cmd, to, protectedList, root) {
-  const hit = commitChangeHit("HEAD", to, protectedList, root);
+/** A refusal when moving the working tree from HEAD to commit `to` would change a protected file, or null; `guess` as above. */
+function moveRefusal(cmd, to, protectedList, root, guess = false) {
+  const hit = commitChangeHit("HEAD", to, protectedList, root, guess);
   return hit ? { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `\`${cmd} ${to}\` would change ${hit}, which is protected (docs/PROTECTED.txt), swapping the guards without a DECISIONS entry; read the other version with \`git diff HEAD ${to}\` or \`git show ${to}:<path>\`` } : null;
 }
 
@@ -958,7 +949,7 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
     const pos = [];
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
-      if (a === "--") { if (!isCo) break; afterDD = true; continue; }
+      if (a === "--") { if (!isCo || i === rest.length - 1) break; afterDD = true; continue; }
       if (!afterDD && crFlags.has(a)) { sawCreate = true; i++; continue; }
       if (!afterDD && crRe.test(a)) { sawCreate = true; continue; }
       if (!afterDD && vFlags.has(a)) { i++; continue; }
@@ -971,7 +962,9 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
       if (!sawCreate || afterDD) { const hit = protectedPathspecHit(a, protectedList, root); if (hit) return { ruleId: REFUSAL_RULES.GIT_CHECKOUT_PROTECTED, reason: `${hit} is protected (docs/PROTECTED.txt); resetting it from shell bypasses DECISIONS governance (to change branches, use \`git switch\`)` }; }
     }
     const to = pos.length === 1 && !(isCo && afterDD) ? pos[0] : null;
-    const why = to ? moveRefusal(`git ${sub}`, to, protectedList, root) : null;
+    // `git checkout <name>` means the file of that name where there is one.
+    const guess = !isCo || rest.at(-1) === "--" || !existsSync(path.resolve(cwd ?? root ?? "", to ?? ""));
+    const why = to ? moveRefusal(`git ${sub}`, to, protectedList, root, guess) : null;
     if (why) return why;
   }
   if (sub === "reset" && restLower.some((w) => w === "--keep" || w === "--merge")) {
@@ -1070,8 +1063,6 @@ function checkFindDelete(args) {
 
 const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]), SQL_NON_EXEC_BINS = new Set(["git", "echo", "printf", "grep", "rg"]);
 const PRELOAD_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--preload", "--env-file", "--env-file-if-exists"]);
-const INTERP_VALUE_FLAGS = new Set([...PRELOAD_FLAGS, "--input-type", "--conditions", "-C", "--inspect", "--inspect-brk", "--max-old-space-size", "-m", "-W", "-X", "-o", "+o"]);
-const NODE_TEST_VALUE_FLAGS = new Set(["--test-name-pattern", "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-shard", "--test-timeout"]);
 const INLINE_RUNTIME_RE = /(['"`]\s*[+.]\s*|\s*[+.]\s*['"`]|\$\{|\[\s*['"`]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3}|\b(?:fs|node:fs|child_process|node:child_process|os|sys|pathlib|shutil|subprocess|socket|urllib|requests|http|https|net|dgram|tls|vm|worker_threads|module|builtins|io|codecs|glob|process\.env|process\.mainModule|environ|getenv|require|import|__import__|open|readFile|readFileSync|writeFile|writeFileSync|appendFile|readdir|stat|lstat|unlink|rmSync|mkdir|rename|copyFile|spawn|exec|execSync|execFile|fork|fetch|eval|Function|compile|getattr|globals|locals|vars|chr|ord|fromCharCode|fromCodePoint|atob|btoa|Buffer\.from|base64|fromhex|decode|encode|read_text|read_bytes|write_text|write_bytes|system|qx|File|IO|Dir|ENV|Net|Socket|Deno|Bun)\b)/;
 
 function isSecretArg(tok) {
@@ -1103,7 +1094,7 @@ function checkPsEncodedCommandRefusal(bin, args) {
 }
 
 // In `-e --exclude .env` the option is the value of another one: behind such a letter, or as a value of a bundle such as `tar cf`.
-const EXCLUDE_VALUE_LETTERS = { grep: "efmABCDd", egrep: "efmABCDd", fgrep: "efmABCDd", tar: "bCfFgHIKLNTVX", rsync: "efBTM" }, isNot = (a) => a === "-not" || a === "!", isOr = (a) => a === "-o" || a === "-or";
+const EXCLUDE_VALUE_LETTERS = { grep: "efmABCDd", egrep: "efmABCDd", fgrep: "efmABCDd", tar: "bCfFgHIKLNTVX", bsdtar: "bCfITXs", rsync: "efBTM", rg: "efgtTmABCMjrdE", diff: "xXUCIWFL" }, isNot = (a) => a === "-not" || a === "!", isOr = (a) => a === "-o" || a === "-or";
 /** Whether argument `i` names what the command leaves out, or what it only tests or keeps as a value, so that no file of this name is read. */
 function onlyNames(bin, args, i) {
   const option = args[i - 1] ?? "", before = args[i - 2] ?? "", letters = EXCLUDE_VALUE_LETTERS[bin];
@@ -1151,7 +1142,7 @@ const PS_SECRET_ENV_RE = /\$\{?env:[A-Za-z0-9_]*(?:_KEY|APIKEY|TOKEN|SECRET|PASS
 const PS_LIST_BINS = new Set(["get-childitem", "gci", "ls", "dir", "get-item", "gi", "get-content", "gc", "cat", "type"]);
 const RECURSIVE_DELETE_BINS = new Set(["rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
 const REPL_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "nodejs", "ruby", "irb", "perl", "php", "lua", "deno", "bun"]);
-const PATTERN_FIRST_BINS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk"]);
+const PATTERN_FIRST_BINS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "gawk"]);
 /** Index of the pattern/program operand of grep, rg, sed or awk, or -1 when it is given by -e/-f or absent. */
 function patternOperandIndex(bin, args) {
   if (!PATTERN_FIRST_BINS.has(bin)) return -1;
@@ -1166,6 +1157,16 @@ function patternOperandIndex(bin, args) {
   return -1;
 }
 
+/** The words behind the subcommands `names`, or null. In front of each stand only options, with or without a value, and words nobody can tell. */
+function behind(args, names) {
+  let at = 0;
+  for (const name of names) {
+    for (; args[at] !== name; at++) if (at >= args.length || !(args[at].startsWith("-") || args[at - 1]?.startsWith("-") || /[$`]/.test(args[at]))) return null;
+    at++;
+  }
+  return args.slice(at);
+}
+
 /** Destructive remote, infrastructure and data commands, secret dumps and dynamic command names (audit F23–F25). */
 function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
   const { bin, args, rawBin } = unwrapped, unquoted = withoutSingleQuoted(part, mode);
@@ -1177,7 +1178,7 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
   if (PS_DYNAMIC_CODE_RE.test(deobfuscatePsToken(part).replace(PS_QUOTED_RE, "''").toLowerCase())) {
     return { ruleId: REFUSAL_RULES.DYNAMIC_COMMAND, reason: "a PowerShell/.NET call that runs code or starts a process (script block, invoke method, Process.Start, Add-Type, reflection, COM, WMI) hides what runs; write the command out" };
   }
-  if (!bin && !unwrapped.envSplitCmd && firstReal && baseBin(firstReal) === "env") return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "printing the whole environment exposes tokens and keys; print the one non-secret variable you need" };
+  if (unwrapped.dumpsEnv || (!bin && !unwrapped.envSplitCmd && firstReal && baseBin(firstReal) === "env")) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "printing the whole environment exposes tokens and keys; print the one non-secret variable you need" };
   if (bin === "printenv" && (args.filter((a) => !a.startsWith("-")).length === 0 || args.some((a) => SECRET_VAR_RE.test(`$${a}`)))) {
     return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "printing the whole environment or a secret variable exposes tokens and keys" };
   }
@@ -1214,9 +1215,9 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
     }
   }
   if (bin === "dropdb" || (bin === "redis-cli" && lower.some((a) => a === "flushall" || a === "flushdb")) ||
-      ((bin === "kubectl" || bin === "oc") && lower[0] === "delete" && lower.some((a) => ["ns", "namespace", "namespaces", "--all", "-a", "--all-namespaces"].includes(a))) ||
-      ((bin === "terraform" || bin === "tofu") && (lower[0] === "destroy" || (lower[0] === "apply" && lower.includes("-destroy")))) ||
-      (bin === "aws" && lower[0] === "s3" && (lower[1] === "rb" || (lower[1] === "rm" && lower.includes("--recursive")))) ||
+      ((bin === "kubectl" || bin === "oc") && behind(lower, ["delete"])?.some((a) => ["ns", "namespace", "namespaces", "--all", "-a", "--all-namespaces"].includes(a))) ||
+      ((bin === "terraform" || bin === "tofu") && (behind(lower, ["destroy"]) || behind(lower, ["apply"])?.includes("-destroy"))) ||
+      (bin === "aws" && (behind(lower, ["s3", "rb"]) || behind(lower, ["s3", "rm"])?.includes("--recursive"))) ||
       (bin === "gcloud" && lower.includes("delete") && lower.some((a) => a === "projects" || a === "sql" || a === "clusters"))) {
     return { ruleId: REFUSAL_RULES.INFRA_DESTROY, reason: "this deletes a database, cluster resource, bucket or cloud project; the owner runs it by hand" };
   }
@@ -1237,8 +1238,7 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
 function validateSandboxPathArg(flag, val, protectedList, root) {
   if (!val) return `${flag} requires a workspace-relative path`;
   if (/\$(?!\{?HOME\b\}?)[A-Za-z_({]|`/i.test(val)) return `${flag} cannot use unresolved variable '${val}'`;
-  const expanded = expandHomePath(val.replace(/\\/g, "/").replace(/\$\{?HOME\}?/g, os.homedir().replace(/\\/g, "/")));
-  const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, expanded), rel = path.relative(baseRoot, abs).split(path.sep).join("/");
+  const baseRoot = root ? path.resolve(root) : process.cwd(), abs = path.resolve(baseRoot, homePath(val)), rel = path.relative(baseRoot, abs).split(path.sep).join("/");
   if (rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel)) return `${flag} path '${val}' escapes workspace root`;
   if (flag !== "--root" && (!rel || rel === ".")) return `${flag} path '${val}' exposes entire workspace root`;
   if (/^\.git(?:\/|$)/i.test(rel)) return `${flag} path '${val}' exposes protected .git internals`;
@@ -1247,20 +1247,9 @@ function validateSandboxPathArg(flag, val, protectedList, root) {
 }
 
 function findSandboxScriptIndex(bin, args) {
-  if (bin !== "node" && bin !== "nodejs") return -1;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--test") return -1;
-    if (INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) i++;
-    else if (a === "--" || !a.startsWith("-")) {
-      const j = a === "--" ? i + 1 : i;
-      // Fix 19: only node's own flags (before the script) can make it evaluate code; the runner's
-      // arguments after it (`pwsh -NoProfile -EncodedCommand …`) are not node flags.
-      if (isInlineEvalCommand(bin, args.slice(0, i))) return -1;
-      return /(?:^|[\\/])sandbox-run\.mjs$/i.test(String(args[j] ?? "")) ? j : -1;
-    }
-  }
-  return -1;
+  // Fix 19: only the flags of node itself, in front of the script, can make it evaluate code; those behind it belong to the runner.
+  const { kind, at, unsure } = bin === "node" || bin === "nodejs" ? programOf(bin, args) : {};
+  return kind === "script" && !unsure && /(?:^|[\\/])sandbox-run\.mjs$/i.test(args[at]) ? at : -1;
 }
 
 function checkSandboxRunnerFlags(bin, args, protectedList, root) {
@@ -1396,7 +1385,9 @@ export function classifyCommandRefusal(command, options = {}) {
           /prisma migrate reset|prisma db push .*--(force-reset|accept-data-loss)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|delete\s+from\s+[a-z_"']+\s*(?:;|$)/i.test(said)) {
         return { result: { ruleId: REFUSAL_RULES.DESTRUCTIVE_DB_QUERY, reason: "a destructive database reset, drop, or unbounded delete" } };
       }
-      if ((bin === "docker" || bin === "docker-compose") && /docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(said.toLowerCase())) {
+      const inDocker = (...names) => behind(bin === "docker-compose" ? ["compose", ...args] : args, names);
+      if (/^docker(?:-compose)?$/.test(bin) && (/docker(-compose| compose) down\b.*(\s-v\b|--volumes)|docker volume (rm|prune)|docker system prune/.test(said.toLowerCase())
+        || inDocker("compose", "down")?.some((a) => /^(?:-[a-z]*v|--vo)/.test(a)) || ["rm", "remove", "prune"].some((verb) => inDocker("volume", verb)) || inDocker("system", "prune"))) {
         return { result: { ruleId: REFUSAL_RULES.DOCKER_VOLUME_DESTROY, reason: "removing Docker volumes destroys stored data" } };
       }
       const sbxIdx = isSandboxInvocation(bin, args, root) ? findSandboxScriptIndex(bin, args) : -1;
@@ -1405,6 +1396,9 @@ export function classifyCommandRefusal(command, options = {}) {
       const hasSecretArg = (!prints && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a) && !onlyNames(bin, args, i))) ||
         redirectionsOf(tokens).some(({ op, target }) => !op.endsWith("<<<") && (!prints || op.includes("<")) && isSecretArg(target));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
+      const folders = foldersRead(unwrapped, seenCwds);
+      if (folders === "secrets") return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: "that folder holds private keys or logins; name the one file in it you need that is not secret, such as ~/.ssh/config, or ask the owner" } };
+      if (folders && (options.homeOpen ?? process.platform === "win32")) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: "that folder holds the folders with private keys and logins (~/.ssh, ~/.aws and the like), which the sandbox does not close on this system; name the folder inside it you need" } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
       noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList, mode, confined: options.confined }));
@@ -1412,68 +1406,12 @@ export function classifyCommandRefusal(command, options = {}) {
     },
     onHeredoc: (hd, { bins, walk }) => {
       if (!hd.quoted) noteDynamicArith(findDynamicArithmeticInText(hd.body, { heredocBody: true, confined: options.confined }));
+      if (!hd.quoted && SECRET_VAR_RE.test(hd.body.replace(/\\[\s\S]/g, ""))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "the heredoc expands a variable whose name marks it as a secret (…_KEY, …TOKEN, …SECRET, …PASSWORD); quote its end word (`<<'EOF'`) to keep the text as it stands" };
       if (bins.some((b) => SHELL_BINS.has(b) || b === "eval")) walk();
       return bins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) && !SHELL_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
     },
   });
   return direct ?? deferredRefusal;
-}
-
-/**
- * Where a command puts third-party code inside the workspace `root`: the workspace-relative folder that `git clone`,
- * `gh repo clone`, `tar` extraction or `unzip` writes, or null. Claude Code loads a `CLAUDE.md` found inside the
- * project as instructions, so guard-bash adds a note (not a refusal: vendoring and tests clone into the tree).
- */
-export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
-  // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.
-  if (!root || !/clone|tar|unzip/i.test(command)) return null;
-  const base = path.resolve(root);
-  let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
-  const inside = (dir) => {
-    if (!dir) return null;
-    const rel = path.relative(base, path.resolve(at, expandHomePath(String(dir)))).split(path.sep).join("/");
-    return rel.startsWith("..") || path.isAbsolute(rel) ? null : (rel || ".");
-  };
-  const flagValue = (args, shorts, longs) => {
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i], long = longs.find((l) => a === l || a.startsWith(`${l}=`));
-      if (long) return a === long ? args[i + 1] : a.slice(long.length + 1);
-      if (/^-[a-zA-Z]+$/.test(a) && shorts.includes(a[a.length - 1])) return args[i + 1];
-      if (shorts.some((s) => a.startsWith(`-${s}`) && a.length > 2 && !a.startsWith("--"))) return a.slice(2);
-    }
-    return null;
-  };
-  const cloneDest = (rest) => {
-    const pos = [];
-    for (let i = 0; i < rest.length; i++) {
-      if (rest[i] === "--") { pos.push(...rest.slice(i + 1)); break; }
-      if (/^-[bocju]$/.test(rest[i]) || /^--(?:branch|origin|config|jobs|upload-pack|depth|reference|template|separate-git-dir|filter)$/.test(rest[i])) { i++; continue; }
-      if (!rest[i].startsWith("-")) pos.push(rest[i]);
-    }
-    return pos[1] ?? (pos[0] ? pos[0].replace(/[\\/]+$/, "").split(/[\\/:]/).pop().replace(/\.git$/i, "") : null);
-  };
-  visitCommand(String(command ?? ""), {
-    onPart: ({ unwrapped }) => {
-      const { bin, args } = unwrapped;
-      if (!bin) return null;
-      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
-      let dest = null;
-      if (bin === "git") {
-        const git = readGitCommand(args, at), d = git.args[0] === "clone" ? cloneDest(git.args.slice(1)) : null;
-        dest = d ? path.resolve(git.at, expandHomePath(d)) : null;
-      } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
-        dest = cloneDest(args.slice(2));
-      } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
-        const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
-        if (extracting) dest = flagValue(args, ["C"], ["--directory"]) ?? ".";
-      } else if (bin === "unzip") {
-        dest = flagValue(args, ["d"], []) ?? ".";
-      }
-      found = found ?? inside(dest);
-      return null;
-    },
-  });
-  return found;
 }
 
 /** The reason why `command` is refused, or null; `options` as for `classifyCommandRefusal`. */
@@ -1891,13 +1829,12 @@ export function isTrustedRepoScript(scriptPath, root, cwd = root) {
 }
 
 /** Directory after a `cd`/`pushd`/`popd` part, or `null` when it cannot be known statically. */
-function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
+export function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
   if (bin === "popd") return null;
   const operands = args.map((a, i) => [a, i]).filter(([a]) => !/^-[LPe@]+$/.test(a));
   if (operands.length === 0) return bin === "pushd" ? null : os.homedir();
-  const [dest, i] = operands[0];
-  if (dest === "-" || /[$`]/.test(dest) || unresolvedList?.[argOffset + i]?.size > 0) return null;
-  const target = expandHomePath(dest.replace(/\\/g, "/"));
+  const [dest, i] = operands[0], target = homePath(dest);
+  if (dest === "-" || /[$`]/.test(target) || [...(unresolvedList?.[argOffset + i] ?? [])].some((name) => name !== "HOME")) return null;
   if (path.isAbsolute(target) || path.posix.isAbsolute(target)) return path.resolve(target);
   return cwd ? path.resolve(cwd, target) : null;
 }
@@ -1911,43 +1848,26 @@ function hasPreloadFlag(bin, args) {
   return false;
 }
 
+const KNOWN_MODULES = setOf("pytest mypy unittest ruff flake8 black isort uvicorn pip venv");
 /** Finds an external script path executed directly or via an interpreter (including out-of-workspace `node --test`). */
 export function findExternalScriptArg(bin, args, rawBin = "", root = null) {
   if (!SCRIPT_INTERPRETER_BINS.has(bin)) {
     if (!rawBin) return null;
     const normBin = String(rawBin).replace(/\\/g, "/");
-    return (normBin.includes("/") && !/^(?:\/usr\/local|\/usr|\/bin|\/sbin|\/opt|\/snap)\//.test(normBin) && rawBin !== process.execPath) ||
+    // `find -exec {}` runs the files it finds.
+    return normBin.includes("{}") || (normBin.includes("/") && !/^(?:\/usr\/local|\/usr|\/bin|\/sbin|\/opt|\/snap)\//.test(normBin) && rawBin !== process.execPath) ||
       /\.(?:py|sh|bash|zsh|ksh|mjs|cjs|js|ts|ps1|rb|pl)$/i.test(normBin) ? rawBin : null;
   }
-  if (isInlineEvalCommand(bin, args)) return null;
-  if (bin === "powershell" || bin === "pwsh") {
-    const parsed = parsePowerShellCli(args);
+  if (bin === "powershell" || bin === "pwsh" || bin === "cmd") {
+    const parsed = bin === "cmd" ? parseCmdCli(args) : parsePowerShellCli(args);
     return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null;
   }
-  if (bin === "cmd") {
-    const parsed = parseCmdCli(args);
-    return parsed.kind === "file" && parsed.file && parsed.file !== "-" ? parsed.file : null;
-  }
-  const dd = args.indexOf("--"), pre = dd === -1 ? args : args.slice(0, dd);
-  const isNode = bin === "node" || bin === "nodejs", hasNodeTest = isNode && pre.includes("--test");
-  const baseRoot = root ? path.resolve(root) : process.cwd(), positionals = [];
-  for (let i = (bin === "deno" || bin === "bun") && args[0] === "run" ? 1 : 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") { if (hasNodeTest) { positionals.push(...args.slice(i + 1).filter((x) => x !== "-")); break; } const n = args[i + 1]; return n && n !== "-" ? n : null; }
-    if (a === "--version" || a === "-V" || a === "--help" || a === "-h" || (isNode && (a === "-v" || a === "--check"))) return null;
-    if (isNode && a === "--test") continue;
-    if ((bin === "deno" || bin === "bun") && i === 0 && a === "test") return null;
-    if ((bin === "python" || bin === "python3") && a === "-m") {
-      const mod = String(args[i + 1] ?? "").toLowerCase();
-      if (new Set(["pytest", "mypy", "unittest", "ruff", "flake8", "black", "isort", "uvicorn", "pip", "venv"]).has(mod)) return null;
-      return args[i + 1] || null;
-    }
-    if (/^(?:[012&]?>(?:>|\|)?|<)$/.test(a) || INTERP_VALUE_FLAGS.has(a) || NODE_TEST_VALUE_FLAGS.has(a)) { i++; continue; }
-    if (!a.startsWith("-")) { if (!hasNodeTest) return a === "-" ? null : a; if (a !== "-") positionals.push(a); }
-  }
-  if (!hasNodeTest) return null;
+  const { kind, words } = programOf(bin, args);
+  if (kind === "module") return KNOWN_MODULES.has(words[0].toLowerCase()) ? null : words[0] || null;
+  if (kind !== "test") return kind === "script" ? words[0] : null;
+  const baseRoot = root ? path.resolve(root) : process.cwd();
   const baseInTmp = /^\/(?:var\/)?tmp(?:\/|$)/.test(baseRoot.replace(/\\/g, "/"));
-  return positionals.find((p) => {
+  return words.find((p) => {
     const norm = expandHomePath(p.replace(/\\/g, "/")), rel = path.relative(baseRoot, path.resolve(baseRoot, norm)).split(path.sep).join("/");
     return rel.startsWith("..") || path.isAbsolute(rel) || path.posix.isAbsolute(rel) || (!baseInTmp && /^\/(?:var\/)?tmp(?:\/|$)/.test(norm));
   }) ?? null;
@@ -2024,16 +1944,70 @@ export const grepTreeReason = (tree) => `matching lines from '${tree}', a tree t
 
 const isRecursiveGrep = (bin, args) =>
   (bin === "grep" || bin === "egrep" || bin === "fgrep") &&
-  args.some((a) => a === "--recursive" || a === "--dereference-recursive" || /^-[A-Za-z]*[rR]/.test(a));
+  args.some((a, i) => /^(?:-[A-Za-z]*[rR]|--(?:rec|der|di[a-z]*=recurse$))/.test(a) || (a === "recurse" && /^-(?:[A-Za-z]*d|-di[a-z]*)$/.test(args[i - 1])));
 const isUnfilteredRg = (bin, args) =>
   bin === "rg" && args.some((a) => a === "--hidden" || a === "--no-ignore" || a === "-." || /^-u+$/.test(a) || /^--no-ignore-/.test(a));
 const isArchiveCreate = (bin, args) =>
-  (bin === "tar" && (args.some((a) => a === "--create" || /^-[A-Za-z]*c/.test(a)) || /^[A-Za-z]*c[A-Za-z]*$/.test(args[0] ?? ""))) ||
-  (bin === "zip" && args.some((a) => a === "--recurse-paths" || /^-[A-Za-z]*r/.test(a)));
+  (/^(?:bsd)?tar$/.test(bin) && (args.some((a) => /^(?:--(?:create|append|update)$|-[A-Za-z]*[cru])/.test(a)) || /^(?=[a-z]*[cru])[a-z]+$/i.test(args[0] ?? ""))) ||
+  (bin === "zip" && args.some((a) => a === "--recurse-paths" || /^-[A-Za-z]*r/.test(a))) || (/^7z[arz]?$/.test(bin) && /^[au]$/.test(args[0] ?? "")) || bin === "compress-archive";
 
-/** Audit F25: a whole-tree reader whose search roots (or the cwd) hold a secret file. */
-function recursiveReadOfSecrets(bin, args, cwd) {
-  const roots = args.filter((a) => a && !a.startsWith("-")).map((a) => path.resolve(cwd, a)).filter((p) => {
+const READER_BINS = setOf("cat head tail less more sed awk cut dd base64 xxd od strings gc get-content bat tac nl fold rev");
+const TREE_SEARCH_BINS = setOf("rg ag ack"), PRINTER_BINS = new Set([...READER_BINS, ...PATTERN_FIRST_BINS, ...setOf("ack sort uniq paste hexdump column pr comm join select-string sls")]);
+const TREE_COPY_BINS = new Set([...PS_COPY_BINS, ...setOf("cp rsync scp ditto robocopy xcopy")]);
+const COPIER_BINS = new Set([...TREE_COPY_BINS, ...PS_MOVE_BINS, ...setOf("mv ln install diff zip aws gsutil rclone restic borg gcloud azcopy gh")]);
+const printsFiles = (bin, args) => PRINTER_BINS.has(bin) && !editsInPlace(bin, args);
+
+/** The words that name what a command reads: no options or their values, no pattern, nothing it leaves out and, for a copy, not where it goes. */
+function sourcesOf(bin, args) {
+  if (/^(?:cp|mv|ln|install)$/.test(bin)) { const { targetDir, positional } = parseCopyTargets(args); return targetDir || positional.length < 2 ? positional : positional.slice(0, -1); }
+  if (PS_COPY_BINS.has(bin) || PS_MOVE_BINS.has(bin)) { const { sources, positional } = parsePowerShellPathArgs(args); return sources.length > 0 ? sources : positional.slice(0, 1); }
+  const pattern = patternOperandIndex(bin, args), letters = EXCLUDE_VALUE_LETTERS[bin] ?? "", out = [];
+  const from = (dir, word) => (dir && !/^(?:[~$/\\]|[a-z]:)/i.test(word) ? `${dir}/${word}` : word);
+  for (let i = 0, dir = "", left = false; i < args.length; i++) {
+    const a = args[i], [, into] = (/tar$/.test(bin) && /^(?:-\w*?C|--directory(?:=|$))([\s\S]*)$/.exec(a)) || [];
+    if (into !== undefined) dir = from(dir, into || (args[++i] ?? ""));
+    else if (a.startsWith("-")) {
+      // `zip` leaves out what stands behind `-x`.
+      left = bin === "zip" && /^(?:-\w*[xi]|--(?:exclude|include))$/.test(a);
+      if (letters && (/^--(?:file|regexp|rsh|filter|glob|type|(?:exclude|include)(?:-dir|-from)?)$/.test(a) || (/^-\w+$/.test(a) && letters.includes(a.at(-1))))) i++;
+    } else if (!left && i !== pattern) out.push(from(dir, a));
+  }
+  return /^(?:rsync|scp)$/.test(bin) ? out.slice(0, -1) : out;
+}
+
+/** Folders of keys and logins, and folders that hold such ones among others, in the home folder. */
+const SECRET_FOLDERS = [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".azure", ".config/gh", ".config/gcloud", ".terraform.d"], MIXED_FOLDERS = [".config", ".claude", ".cargo"];
+/** What the name of a folder, seen from `cwds` (null: unknown), tells of its files: "secrets", "some" secrets among them, or null. Nothing is looked up, so the answer is the same on every machine. */
+function secretsNamed(word, cwds) {
+  if (word.length > 4096) return null;
+  // `dir/*` are the files of `dir`.
+  const name = path.posix.normalize(homePath(deobfuscatePsToken(word).replace(/^~[a-z_][\w-]*(?=[\\/]|$)/i, "~")).replace(/(^|\/)[*?]+(?:\/[*?]+)*\/?$/, "$1."));
+  const slim = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(), home = slim(os.homedir()), up = home.split("/");
+  const seen = [name, ...(path.isAbsolute(name) || path.posix.isAbsolute(name) ? [] : [...cwds].filter(Boolean).map((at) => path.resolve(at, name)))].map(slim);
+  if (seen.some((p) => /(?:^|\/)(?:\.ssh|\.gnupg|private-keys-v1\.d)$/.test(p))) return "secrets";
+  const tests = seen.map((p) => (GLOB_CHARS_RE.test(p) ? globToRegExp(p) : { test: (dir) => dir === p })), named = (dirs) => dirs.some((dir) => tests.some((t) => t.test(dir)));
+  if (named(SECRET_FOLDERS.map((dir) => `${home}/${dir}`))) return "secrets";
+  return named(["", ...up.map((_, i) => up.slice(0, i + 1).join("/")), ...MIXED_FOLDERS.map((dir) => `${home}/${dir}`)]) ? "some" : null;
+}
+
+/** What is known of the folders whose files a command prints, copies or packs, seen from `cwds`: "secrets", "some" secrets among them, or null. */
+function foldersRead({ bin, args }, cwds) {
+  const whole = isArchiveCreate(bin, args) || isRecursiveGrep(bin, args) || isUnfilteredRg(bin, args), prints = printsFiles(bin, args), searches = whole || TREE_SEARCH_BINS.has(bin);
+  if (!whole && !prints && !COPIER_BINS.has(bin)) return null;
+  const words = sourcesOf(bin, args);
+  let some = false;
+  for (const word of new Set(words.length === 0 && searches ? ["."] : words)) {
+    // INPUT is a file that `find` found or `xargs` read. A program such as `cat` reads `dir/*`, but no folder.
+    const name = word.replaceAll(INPUT, "*"), rank = !searches && prints && !/(?:^|[\\/])[*?]+$/.test(name) ? null : secretsNamed(name, cwds);
+    if (rank === "secrets") return rank;
+    some ||= rank === "some" && (whole || (name === word ? TREE_COPY_BINS.has(bin) : prints && word !== INPUT));
+  }
+  return some ? "some" : null;
+}
+
+/** Audit F25: whether the folders among `words`, which a whole-tree reader names, or else the cwd hold a secret file. */
+function recursiveReadOfSecrets(words, cwd) {
+  const roots = words.map((a) => path.resolve(cwd, homePath(a))).filter((p) => {
     try { return statSync(p).isDirectory(); } catch { return false; }
   });
   return (roots.length ? roots : [cwd]).some((r) => treeHasSecret(r));
@@ -2141,9 +2115,10 @@ function sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct
   return `node ${q(fwd(script))} --root ${q(fwd(path.resolve(root)))} ${net} -- bash -c ${q(`cd ${q(fwd(startCwd))} && ${trimmed}`)}`;
 }
 
+const JAVA_OPTIONS_RE = /^(?:JAVA_TOOL|_JAVA|JDK_JAVA)_OPTIONS\+?=/;
+const JAVA_LOADS_RE = /[$`\ufdd2]|(?:^|[\s'"])(?:@|-javaagent|-agent(?:lib|path)|-Xbootclasspath|-Xrun|-XX:(?:On|Flags=|VMOptionsFile)|-cp\b|-classpath|--(?:class-path|(?:upgrade-)?module-path|patch-module)|-Djava\.(?:class\.path|library\.path|system\.class\.loader))/;
 const PY_TEST_RUN_RE = /^(?:-[bBdEiIOqsSuvx]+\0|-[WX]\0?[^\0]+\0)*-m\0(?:pytest|unittest)\0/;
-const READER_MUTATOR_BINS = setOf("cat head tail less more sed awk cut dd base64 xxd od strings curl wget gc get-content bat tac nl fold rev cp "
-  + "mv rm unlink shred truncate install ln tee chmod chown touch mkdir rmdir remove-item ri del rd tar unzip zip");
+const READER_MUTATOR_BINS = new Set([...READER_BINS, ...setOf("curl wget cp mv rm unlink shred truncate install ln tee chmod chown touch mkdir rmdir remove-item ri del rd tar unzip zip")]);
 /**
  * Selective OS-sandbox router. Returns `{ reason, wrappedCommand }` when invoking an unverified external script file, sourcing/evaluating
  * dynamic scripts, or passing an unresolved runtime `$VAR` into a reader/mutator, or `null` for trusted workflows.
@@ -2167,7 +2142,7 @@ export function sandboxRequirementFor(command, options = {}) {
   const seenCwds = new Set([cwd]);
   const trustedScript = (p) => [...seenCwds].every((at) => isTrustedRepoScript(p, root, at));
   const isSandboxFromAll = (b, a) => [...seenCwds].every((at) => isSandboxInvocation(b, a, root, at));
-  const secretsFromAny = (b, a) => [...seenCwds].some((at) => at === null || recursiveReadOfSecrets(b, a, at)); // a folder nobody can tell may hold some
+  const secretsFromAny = (words) => [...seenCwds].some((at) => at === null || recursiveReadOfSecrets(words, at)); // a folder nobody can tell may hold some
   const substituted = (argOffset) => ({ result: wrap("process substitution requires OS sandbox confinement", argOffset) });
   const unknownFile = (tokens, names, argOffset) => {
     const b = redirectionsOf(tokens).map(({ at }) => firstBadVar(names?.[at])).find(Boolean);
@@ -2191,6 +2166,7 @@ export function sandboxRequirementFor(command, options = {}) {
       const sets = assignmentsOf(tokens, unwrapped);
       modules ||= sets.some((t) => /^PYTHONPATH\+?=./s.test(t));
       if (sets.some((t) => /^PATH\b/.test(t))) return { result: wrap("changing PATH makes any command name resolve to an unverified program and requires OS sandbox confinement", 0) };
+      if (sets.some((t) => JAVA_OPTIONS_RE.test(t) && JAVA_LOADS_RE.test(t.replace(JAVA_OPTIONS_RE, " ").replace(/\$\{?_?J\w+OPTIONS\b\}?/g, " ")))) return { result: wrap("options of Java that load code, or a value nobody can tell, require OS sandbox confinement", 0) };
       // `> "$x"` and `< <(…)` need no program.
       if (!bin) return hasProcessSubstitution(part) ? substituted(0) : unknownFile(tokens, unresolvedList, 0);
       if (endsTest(part, mode) && /[$`]/.test(rawBin)) return { result: wrap("a value behind `||` in `[[ … ]]`, which dash runs as a command, requires OS sandbox confinement", 0) };
@@ -2208,7 +2184,7 @@ export function sandboxRequirementFor(command, options = {}) {
       if ((bin === "source" || bin === ".") && args[0] && !trustedScript(args[0])) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
       // Audit F11: a bare interpreter reads its commands from input the harness never sees.
-      if (REPL_BINS.has(bin) && args.every((a) => a === "-i" || a === "--interactive" || a === "-" || a === "-l" || a === "--login")) {
+      if ((REPL_BINS.has(bin) && args.every((a) => /^-(?:[il]?|-interactive|-login)$/.test(a))) || (programOf(bin, args).kind === "input" && bin !== "deno" && bin !== "bun")) {
         return { result: wrap(`an interactive '${bin}' runs commands the harness cannot inspect and requires OS sandbox confinement`, argOffset) };
       }
       if (SCRIPT_INTERPRETER_BINS.has(bin) && redirectsInput(tokens)) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
@@ -2221,7 +2197,7 @@ export function sandboxRequirementFor(command, options = {}) {
       }
       if (DOTNET_IO_RE.test(part)) return { result: wrap("PowerShell .NET IO invocation requires OS sandbox confinement", argOffset) };
       const scriptArg = findExternalScriptArg(bin, args, rawBin, root);
-      if (scriptArg && !trustedScript(scriptArg)) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
+      if (scriptArg && (!trustedScript(scriptArg) || programOf(bin, args).unsure)) return { result: wrap(`executing unverified script '${scriptArg}' requires OS sandbox confinement`, argOffset) };
       if (scriptArg && args.some((a) => a === "--source" || a.startsWith("--source="))) return { result: wrap(`'${scriptArg} --source' installs harness files from an unverified directory and requires OS sandbox confinement`, argOffset) };
       // A folder of PYTHONPATH may stand in for any module a Python program loads; pytest and unittest run the project's code bare already.
       if (modules && (scriptArg || (/^(?:python|pypy)[\d.]*$/.test(bin) && !PY_TEST_RUN_RE.test(`${args.join("\0")}\0`)))) return { result: wrap(`'${bin}' with PYTHONPATH requires OS sandbox confinement`, argOffset) };
@@ -2238,11 +2214,12 @@ export function sandboxRequirementFor(command, options = {}) {
       if (READER_MUTATOR_BINS.has(bin) && /\$\(|`/.test(text)) {
         return { result: wrap(`a file name decided at run time for '${bin}' requires OS sandbox confinement`, 0) };
       }
-      if (isArchiveCreate(bin, args) && secretsFromAny(bin, args)) {
-        return { result: wrap(`'${bin}' archiving a tree that holds secret files requires OS sandbox confinement`, 0) };
-      }
-      if ((isRecursiveGrep(bin, args) || isUnfilteredRg(bin, args)) && secretsFromAny(bin, args)) {
-        return { result: wrap(`a recursive '${bin}' over a tree that holds secret files requires OS sandbox confinement`, 0) };
+      // A diff may name any other file.
+      if (bin === "patch") return { result: wrap(`'${bin}' writes the files its diff names and requires OS sandbox confinement`, argOffset) };
+      const found = printsFiles(bin, args) ? args.filter((a) => a.endsWith(`/${INPUT}`)).map((a) => a.slice(0, -INPUT.length)) : [];
+      const how = isArchiveCreate(bin, args) ? `'${bin}' archiving` : isRecursiveGrep(bin, args) || isUnfilteredRg(bin, args) ? `a recursive '${bin}' over` : null;
+      if (foldersRead(unwrapped, seenCwds) || (how ? secretsFromAny(sourcesOf(bin, args)) : found.length > 0 && secretsFromAny(found))) {
+        return { result: wrap(`${how ?? `'${bin}' reading`} a tree that holds secret files requires OS sandbox confinement`, 0) };
       }
       return null;
     },
