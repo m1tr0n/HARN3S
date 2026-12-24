@@ -12,3 +12,6 @@ if (!process.env.AGENT_HARNESS_HOME) {
     try { rmSync(home, { recursive: true, force: true }); } catch {}
   });
 }
+// bash reads the start-up files of the machine when its input is a socket, as Node makes it, and SHLVL
+// names no shell around it, as in a hook. What they print is no output of the command under test.
+if (!(Number(process.env.SHLVL) > 0)) process.env.SHLVL = "1";
