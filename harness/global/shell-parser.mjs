@@ -773,6 +773,8 @@ function redirect(list, str, i, operator) {
 
 /** The redirections in the words of a command: `{ op, target, at }`, `at` being the index of the target. */
 export const redirectionsOf = (tokens) => tokens.flatMap((op, i) => (i >= (tokens.words ?? tokens.length) && (i - tokens.words) % 2 === 0 ? [{ op, target: tokens[i + 1], at: i + 1 }] : []));
+/** The texts a command gets from here-strings. */
+export const hereStringsOf = (tokens) => redirectionsOf(tokens).filter(({ op }) => op.endsWith("<<<")).map(({ target }) => target);
 
 // In zsh `=`, `~` and `^` in front of a name are options (`$=x` splits the value) and give nothing without one; `${:-word}` is the word.
 const PLAIN_RE = /[^\s\\$'"`<>&|;([]+/y, VARIABLE_RE = /\$(?:[=~^]{0,2}([A-Za-z_]\w*)|[0-9@*#?!$-]|[=~^]{1,2})/y, NAME_RE = /\$\{?[#!=~^]*([A-Za-z_]\w*)/y;
@@ -1101,8 +1103,8 @@ const XARGS_LONG_VALUE = ["--arg-file", "--delimiter", "--max-args", "--max-proc
 /** Whether an option of xargs takes the next word; `-i`, `-l` and `-e` take only what is attached to them. */
 const xargsTakesValue = (a) => /^-[0oprtx]*[adEILnPsJRS]$/.test(a) || (/^--\w/.test(a) && !a.includes("=") && XARGS_LONG_VALUE.some((flag) => flag.startsWith(a)));
 
-/** The command lines a command hands to a shell, to `eval` or to the program it starts; `names`: what nobody can tell in each argument. */
-export function extractNestedCommands({ bin, args, envSplitCmd }, names = null) {
+/** The command lines a command hands to a shell, to `eval` or to the program it starts; `names`: what nobody can tell in each argument; `texts`: its here-strings. */
+export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, texts = []) {
   const nested = envSplitCmd ? [envSplitCmd] : [], rest = args[0] === "--" ? args.slice(1) : args;
   const quoted = (words, from) => words.map((word, i) => quoteWord(word, !names || names[from + i]?.size > 0)).join(" ");
   if (SHELL_BINS.has(bin) || bin === "emulate") {
@@ -1114,6 +1116,7 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null) 
   if (bin === "powershell" || bin === "pwsh" || bin === "cmd") {
     const cli = bin === "cmd" ? parseCmdCli(args) : parsePowerShellCli(args), child = cli.kind === "encoded" ? decodePsUtf16Le(cli.payload) : cli.command;
     if (child) nested.push(child);
+    if (cli.kind === "none" || child === "-") nested.push(...texts); // It reads its commands from its input.
   } else if (bin === "eval") nested.push(rest.join(" "));
   // bash runs the action string of `trap ACTION SIGNAL…` as code (DECISIONS 2026-12-18).
   else if (bin === "trap" && rest.length >= 2 && /^[^-]/.test(rest[0])) nested.push(rest[0]);
@@ -1129,6 +1132,14 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null) 
       : (!mark && SHELL_BINS.has(run.bin)) || ((!run.bin || run.bin === bin || SCRIPT_INTERPRETER_BINS.has(run.bin)) && run.args.every((a) => a.startsWith("-")));
     if (words.length > 0 && lacks) words.push(INPUT, INPUT);
     nested.push(quoted(words, i));
+    // A here-string is input that stands in the command: its words go to the end, or each of its lines to the place of the mark.
+    // `<<< ''` keeps a shell and an interpreter in the sandbox: `-n` and `-d` may share the words out in another way.
+    for (const text of words.length > 0 ? texts : []) {
+      const found = text.match(RUN_VALUE_RE.test(text) ? /[^]+/ : mark ? /.+/g : /(?:[^\s'"\\]|\\[^]|'[^'\n]*'|"[^"\n]*")+/g) ?? [], own = args.slice(i);
+      const items = found.map((item) => item.replace(/\\([^])|'([^'\n]*)'|"([^"\n]*)"/g, "$1$2$3"));
+      const lines = mark ? items.map((item) => quoted(own.map((word) => word.replaceAll(mark, () => item.trim())), i)) : [[quoted(own, i), ...items.map((item) => quoteWord(item))].join(" ")];
+      for (const line of new Set(lines)) nested.push(`${line} <<< ''`);
+    }
   } else if (bin === "find") {
     for (let i = 0, from = -1; i <= args.length; i++) {
       const ends = i === args.length || args[i] === ";" || (args[i] === "+" && args[i - 1] === "{}");
@@ -1433,7 +1444,7 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
       walkApart([[aliases.get(rawBin), ...args.map((word) => quoteWord(word))].join(" ")], inShell);
       expanding.delete(rawBin);
     }
-    const children = extractNestedCommands(reading, names.slice(argOffset)), outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
+    const children = extractNestedCommands(reading, names.slice(argOffset), hereStringsOf(tokens)), outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
     if (children.length === 0) return;
     if (!here) vars = outer.copy(); else if (tokens.assigned > 0) walkApart(children, inShell); // `x=1 trap "$x" EXIT` reads x before it is set
     const prefix = tokens.slice(0, argOffset - 1).map((word, i) => vars.assign(word, names[i])).filter(Boolean);

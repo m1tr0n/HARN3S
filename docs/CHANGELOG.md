@@ -12,6 +12,7 @@
 ### Security
 - Brace lists are read as bash reads them, in arrays and behind a `{}` inside a word too, and every word of a loop is judged like the same command written out.
 - The command guard answers in 8 seconds at most, whatever the text holds, and refuses what it could not read in that time. A host waits 10 or 15 seconds and then runs the command without an answer; some long texts took longer.
+- The text of a here-string is judged as what it is for the program that gets it: `xargs` puts its words or lines into the command it starts, `rsync --files-from=-` and `git add --pathspec-from-file=-` take file names from it. Programs that only copy it are not refused over it: `cat >> .gitignore <<< .env`.
 
 ## [Unreleased] - the sandbox gives a command the files it names (2026-12-23)
 ### Fixed

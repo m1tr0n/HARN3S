@@ -541,6 +541,33 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
     for (const [rule, commands] of Object.entries(expected)) for (const command of commands) assert.equal(answer(command), rule, command);
   });
 
+  it("reads the text of a here-string as the names the program works on", () => {
+    const expected = {
+      SECRET_FILE_READ: [
+        "xargs cat <<< .env", "<<< .env xargs -r head -n 1", "xargs grep KEY <<< 'a.txt .env'", "xargs cat <<< \"'.env'\"", "xargs cat <<< \"it's .env\"", "f=.env; xargs cat <<< \"$f\"", "xargs -I{} cat {} <<< $'a.txt\n.env'", "sudo xargs -n1 cat <<< .env",
+        "xargs sh -c 'cat \"$@\"' _ <<< .env", "xargs -I{} sh -c 'cat {}' <<< .env", "xargs xargs cat <<< .env", "xargs git add <<< .env", "xargs cat <<< ~/.ssh/id_rsa",
+        "git add --pathspec-from-file=- <<< .env", "tar czf a.tgz -T - <<< .env", "zip a.zip -@ <<< .env", "sort --files0-from=- <<< .env", "find -files0-from - -exec cat {} + <<< .env", "parallel cat <<< .env", "pwsh -Command - <<< 'cat .env'", "pwsh <<< 'cat .env'",
+      ],
+      PROTECTED_SHELL_MUTATION: [
+        "xargs rm <<< AGENTS.md", "xargs -0 rm <<< AGENTS.md", "xargs rm <<< $'a.txt\nAGENTS.md'", "xargs env rm <<< AGENTS.md", "xargs -I % cp a.txt % <<< AGENTS.md", "xargs sed -i s/a/b/ <<< 'a.txt AGENTS.md'", "xargs tee <<< AGENTS.md",
+        "xargs sh -c 'rm \"$1\"' _ <<< AGENTS.md", "xargs rm <<< a.txt <<< AGENTS.md", "rsync -a --files-from=- src/ . <<< AGENTS.md", "rsync -a --files-from=- src/ . <<< docs/PROTECTED.txt", "rsync -a --files-from=- src/ . <<< .git/config", "rsync -a --files-from - src/ . <<< $'a.txt\nAGENTS.md'",
+      ],
+      RECURSIVE_ROOT_DELETE: ["xargs rm -rf <<< /"],
+      FIND_BULK_DELETE: ["xargs find . -name <<< '*.js -delete'"],
+      DOCKER_VOLUME_DESTROY: ["xargs docker compose down <<< -v"],
+      DESTRUCTIVE_DB_QUERY: ["xargs npx prisma db push <<< --force-reset"],
+      INLINE_PROTECTED_MUTATION: ["xargs node -e <<< \"'require(\\\"fs\\\").rmSync(\\\"AGENTS.md\\\")'\""],
+      sandbox: ["xargs rm <<< \"$x\"", "xargs python3 <<< a.py", "xargs node -e <<< 1", "xargs -n1 sh -c 'rm \"$1\"' _ <<< 'a.txt AGENTS.md'", "xargs -d, sh -c 'rm \"$2\"' _ <<< a.txt,AGENTS.md", "xargs -I{} rm {} <<< \"$(cat n)\""],
+      allow: [
+        "xargs <<< '  a  b '", "xargs <<< .env", "xargs echo <<< 'rm -rf /'", "xargs -n1 <<< 'git reset --hard'", "xargs mkdir -p <<< 'a b'", "xargs -I{} cp {} out/ <<< AGENTS.md", "xargs git log <<< main", "xargs git diff -- <<< AGENTS.md",
+        "xargs cat <<< 'README.md AGENTS.md'", "xargs npm test -- <<< 'a.test.js b.test.js'", "xargs -I{} cat {} <<< 'a.txt .env'", "xargs -I{} cp {} out/ <<< $'a.txt\\nb.txt'",
+        // These read or write the text itself.
+        "cat >> .gitignore <<< .env", "tee -a .gitignore <<< .env", "tee notes.txt <<< AGENTS.md", "git commit -F - <<< 'docs: mention .env and AGENTS.md'", "read -r x <<< main; git log $x", "read -r x <<< .env; echo \"$x\"", "rsync -a --files-from=- src/ out/ <<< a.txt",
+      ],
+    };
+    for (const [rule, commands] of Object.entries(expected)) for (const command of commands) assert.equal(answer(command), rule, command);
+  });
+
   it("reads the action of a trap with the values its variables have when it runs", () => {
     const expected = {
       GIT_RESET_HARD: [

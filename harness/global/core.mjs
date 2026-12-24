@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, EACH, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  findDynamicArithmetic, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, isPureNumericArith, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
+  findDynamicArithmetic, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, hereStringsOf, INPUT, isPureNumericArith, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
   parsePowerShellCli, read, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
   visitCommand, withoutSingleQuoted,
 } from "./shell-parser.mjs";
@@ -565,7 +565,7 @@ function atCwd(token, cwd) {
  * A protected path that a download, clone, unpack or sync tool writes, judged by `hitAt(token, dir)`. When the tool
  * writes into its working directory, that directory is judged by the home rules.
  */
-function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
+function toolWriteHit(bin, args, hitAt, joinedHit, cwd, texts = []) {
   const valuesOf = (shorts, longs) => {
     const out = [];
     for (let i = 0; i < args.length; i++) {
@@ -606,7 +606,9 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
     const pos = args.filter((a) => !a.startsWith("-"));
     const dst = pos.length >= 2 ? pos[pos.length - 1] : null;
     if (!dst || (/^[^/\\]*:/.test(dst) && !/^[a-zA-Z]:[\\/]/.test(dst))) return null; // host:path writes elsewhere
-    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || bulkHomeDirHit(dst, cwd);
+    // `rsync --files-from=-` writes each file a here-string names under the same name there.
+    const listed = texts.flatMap((text) => text.split("\n")).map((name) => name.trim() && hitAt(`${dst}/${name.trim()}`, cwd)).find(Boolean);
+    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || listed || bulkHomeDirHit(dst, cwd);
   }
   if (bin === "git") {
     const git = readGitCommand(args, cwd);
@@ -697,7 +699,7 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
       return hitOf(d === "." ? sb : `${d}/${sb}`);
     }).find(Boolean) ?? null;
   };
-  const toolHit = toolWriteHit(bin, args, hitAt, joinedHit, cwd);
+  const toolHit = toolWriteHit(bin, args, hitAt, joinedHit, cwd, hereStringsOf(tokens));
   if (toolHit) return toolHit;
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
@@ -1068,6 +1070,8 @@ function checkFindDelete(args) {
   return allSafe ? null : "`find ... -delete` performs unreviewed bulk file deletion outside `/tmp`";
 }
 
+// These copy the text of a here-string or keep it in a variable; to others it may name files (`git add --pathspec-from-file=-`).
+const TEXT_INPUT_BINS = setOf("cat tee read mapfile readarray xargs");
 const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]), SQL_NON_EXEC_BINS = new Set(["git", "echo", "printf", "grep", "rg"]);
 const PRELOAD_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--preload", "--env-file", "--env-file-if-exists"]);
 const INTERP_VALUE_FLAGS = new Set([...PRELOAD_FLAGS, "--input-type", "--conditions", "-C", "--inspect", "--inspect-brk", "--max-old-space-size", "-m", "-W", "-X", "-o", "+o"]);
@@ -1431,7 +1435,7 @@ export function classifyCommandRefusal(command, options = {}) {
       // The first operand of grep/sed/awk is a pattern or program, not a path (audit F07).
       const patIdx = patternOperandIndex(bin, args), prints = SECRET_PRINT_SAFE_BINS.has(bin);
       const hasSecretArg = (!prints && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a) && !onlyNames(bin, args, i))) ||
-        redirectionsOf(tokens).some(({ op, target }) => !op.endsWith("<<<") && (!prints || op.includes("<")) && isSecretArg(target));
+        redirectionsOf(tokens).some(({ op, target }) => (op.endsWith("<<<") ? !prints && !TEXT_INPUT_BINS.has(bin) : !prints || op.includes("<")) && isSecretArg(target));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
