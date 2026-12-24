@@ -31,8 +31,10 @@ matrix, the table and the config files in step.
 ## Gaps
 
 - Cursor and Codex run only the three pre-tool guards: no start note, no checks after an edit or a command, and no
-  verify at Stop. Their events for these are not wired because the host hooks are not yet checked live (owner
-  step F12); a guessed event name would look like coverage that does not exist.
+  verify at Stop. Only Codex's `PreToolUse` is checked live (0.179.0, 2026-12-22); the other events are not wired
+  because they are not (owner step F12); a guessed event name would look like coverage that does not exist.
+- Codex sends the text of an edit in `tool_input.command` and reports a shell `apply_patch <<'EOF'` twice, as a
+  shell call and as an edit. It runs the command a hook returns from 0.144.5; 0.124.0 and 0.128.0 ignore it.
 - Antigravity has no sub-agent hook, so `guard-agent`'s sub-agent budget applies only in Claude Code.
 - Changing a host's events or tool names: change the table and the config file together; the test fails on either
   alone.

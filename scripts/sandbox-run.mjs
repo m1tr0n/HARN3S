@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import net from "node:net";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,7 +14,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const CORE_URL = existsSync(new URL("./core.mjs", import.meta.url))
   ? new URL("./core.mjs", import.meta.url)
   : new URL("../harness/global/core.mjs", import.meta.url);
-const { findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+const { classifyWriteRefusal, findExternalScriptArg, HOME, isSecretName, isSecretPath, keyOf, loadProtectedPaths, realpathThroughAncestor, refusalFor, segments, tokenizeShellArgs, writeAtomicJson } = await import(CORE_URL);
+const { cutText, extractNestedCommands, read, redirectionsOf, SHELL_BINS, unwrapCommandTokens, visitCommand } = await import(new URL("./shell-parser.mjs", CORE_URL));
 
 const vaultStateDir = (wsRoot) => path.join(process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness"), "state", keyOf(path.resolve(wsRoot)));
 
@@ -220,9 +221,70 @@ function startRegistryProxy(sandboxTmp, useSocket) {
   return null;
 }
 
-const LANDLOCK_LAUNCHER_PY = `
-import ctypes, json, os, sys
+/** A program the sandbox itself starts, looked up outside the workspace: what lies there would run before the sandbox closes. */
+function hostTool(name, root = process.cwd()) {
+  const outside = (p) => !`${realpathThroughAncestor(p)}/`.startsWith(`${realpathThroughAncestor(root)}/`);
+  for (const dir of String(process.env.PATH || "").split(path.delimiter).filter((d) => path.isAbsolute(d))) {
+    const file = path.join(dir, name), st = existsSync(file) ? statSync(file) : null;
+    if (st?.isFile() && (st.mode & 0o111) !== 0 && outside(dir) && outside(file)) return file;
+  }
+  return `/usr/bin/${name}`;
+}
+// Python loads no module from the workspace or from PYTHONPATH either (-I) and starts faster without site packages (-S).
+const PYTHON_FLAGS = ["-I", "-S", "-c"];
 
+// DECISIONS 2026-12-23: with the rights `unshare --keep-caps` leaves it over its own new namespaces, `settle` raises
+// loopback and binds folders into place, then gives up every right. The probe for these flags runs the same code.
+const KEEP_CAPS_FLAGS = ["-Unpfm", "--mount-proc", "--keep-caps"];
+const SETTLE_PY = `
+import ctypes, os, stat, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+SYS_CREATE = 444
+SYS_ADD_RULE = 445
+SYS_RESTRICT = 446
+abi = libc.syscall(SYS_CREATE, None, 0, 1)
+
+def need(ok, what):
+    if not ok:
+        sys.stderr.write(f"sandbox-run: {what} (errno={ctypes.get_errno()})\\n")
+        sys.exit(126)
+
+def raise_loopback():
+    s = libc.socket(2, 2, 0)  # AF_INET, SOCK_DGRAM; then SIOCSIFFLAGS: UP|LOOPBACK|RUNNING
+    request = b"lo".ljust(16, b"\\0") + (0x1 | 0x8 | 0x40).to_bytes(2, sys.byteorder) + bytes(22)
+    need(s >= 0 and libc.ioctl(s, 0x8914, request) == 0, "raising loopback failed")
+    os.close(s)
+
+# Opens target one name after another, from base on. A link that took the place of a folder since the check leads nowhere: then the result is None.
+def hold(target, base="/"):
+    fd = os.open(base, os.O_PATH | os.O_CLOEXEC)
+    for name in target[len(base):].strip("/").split("/"):
+        up, fd = fd, None
+        try:
+            fd = os.open(name or ".", os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=up)
+        except OSError:
+            return None
+        finally:
+            os.close(up)
+    return None if stat.S_ISLNK(os.fstat(fd).st_mode) else fd
+
+def settle(binds):
+    raise_loopback()
+    for src, dst in binds:
+        fd = hold(src)
+        need(fd is not None, f"{src} is no longer what it was")
+        need(libc.mount(b"/proc/self/fd/%d" % fd, os.fsencode(dst), None, ctypes.c_ulong(4096 | 16384), None) == 0, f"mount on {dst} failed")  # MS_BIND|MS_REC
+        os.close(fd)
+    libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT_CLEAR_ALL
+    for cap in range(64):
+        libc.prctl(24, cap, 0, 0, 0)  # PR_CAPBSET_DROP
+    libc.capset((ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)())
+    with open("/proc/self/status") as f:
+        need(not any(int(line.split()[1], 16) for line in f if line.startswith("Cap")), "giving up rights failed")
+`;
+const LANDLOCK_LAUNCHER_PY = `${SETTLE_PY}
+import json
 policy_path = sys.argv[1]
 with open(policy_path, "r", encoding="utf-8") as f:
     policy = json.load(f)
@@ -231,14 +293,8 @@ try:
 except OSError:
     pass
 
-libc = ctypes.CDLL(None, use_errno=True)
-SYS_CREATE = 444
-SYS_ADD_RULE = 445
-SYS_RESTRICT = 446
-abi = libc.syscall(SYS_CREATE, None, 0, 1)
-if abi < 1:
-    sys.stderr.write(f"sandbox-run: Landlock unavailable (abi={abi})\\n")
-    sys.exit(126)
+libc.prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG: killing the process that started this one ends the command
+need(abi >= 1, "Landlock unavailable")
 
 FS_EXECUTE = 1 << 0
 FS_WRITE_FILE = 1 << 1
@@ -260,21 +316,17 @@ if abi >= 2:
 if abi >= 3:
     handled_fs |= FS_TRUNCATE
 
-want_no_net = bool(policy.get("noNet"))
-if want_no_net and abi < 4:
-    sys.stderr.write(f"sandbox-run: --no-net requires Landlock ABI >= 4 (got abi={abi})\\n")
-    sys.exit(126)
-
-no_net = want_no_net
+no_net = bool(policy.get("noNet"))
+need(abi >= 4 or not no_net, f"--no-net requires Landlock ABI >= 4 (got abi={abi})")
+if policy.get("binds") is not None:
+    settle(policy["binds"])
 
 # Fix 18: registry-only network. This process is uid 0 of its own user and network namespace
 # (unshare -Unpf -r): bring loopback up, then a forked bridge passes one loopback port to the
 # registry proxy's Unix socket outside. Nothing else in this namespace has a route anywhere.
 def start_registry_bridge(sock_path):
-    import fcntl, socket, struct, threading
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    fcntl.ioctl(s, 0x8914, struct.pack("16sh14s", b"lo", 0x1 | 0x8 | 0x40, b"\\x00" * 14))  # SIOCSIFFLAGS: UP|LOOPBACK|RUNNING
-    s.close()
+    import socket, threading
+    raise_loopback()
     lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lst.bind(("127.0.0.1", 0))
     lst.listen(64)
@@ -329,8 +381,7 @@ if policy.get("registrySocket"):
     try:
         bridge_port = start_registry_bridge(policy["registrySocket"])
     except OSError as e:
-        sys.stderr.write(f"sandbox-run: registry bridge failed: {e}\\n")
-        sys.exit(126)
+        need(False, f"registry bridge failed: {e}")
 
 use_net_rules = no_net or (bridge_port is not None and abi >= 4)
 handled_net = 3 if use_net_rules else 0
@@ -354,69 +405,36 @@ FILE_RW = FILE_RO | FS_WRITE_FILE | (FS_TRUNCATE if abi >= 3 else 0)
 DIR_RW = FILE_RW | FS_READ_DIR | FS_REMOVE_DIR | FS_REMOVE_FILE | FS_MAKE_DIR | FS_MAKE_REG | FS_MAKE_SOCK | FS_MAKE_FIFO | FS_MAKE_SYM | (FS_REFER if abi >= 2 else 0)
 DIR_LIST = FS_READ_DIR
 
-O_PATH = getattr(os, "O_PATH", 0o10000000)
-
 ruleset_fd = libc.syscall(SYS_CREATE, ctypes.byref(attr), ctypes.sizeof(attr), 0)
-if ruleset_fd < 0:
-    sys.stderr.write(f"sandbox-run: landlock_create_ruleset failed errno={ctypes.get_errno()}\\n")
-    sys.exit(126)
+need(ruleset_fd >= 0, "landlock_create_ruleset failed")
 
-def add_rule(target, is_dir_access, is_file_access, follow_links=False):
-    if not follow_links and os.path.islink(target):
+def add_rule(target, dir_access, file_access):
+    # The workspace itself may lie behind a link; every other path was resolved before.
+    fd = hold(target, policy["cwd"] if f"{target}/".startswith(f"{policy['cwd']}/") else "/")
+    if fd is None:
         return
-    if not os.path.exists(target):
-        return
-    try:
-        resolved = os.path.realpath(target) if follow_links else target
-        is_dir = os.path.isdir(resolved)
-        access = is_dir_access if is_dir else is_file_access
-        flags = O_PATH | os.O_CLOEXEC | (0 if follow_links else getattr(os, "O_NOFOLLOW", 0))
-        fd = os.open(resolved, flags)
-    except OSError:
-        return
-    try:
-        pb = PathBeneathAttr(access, fd)
-        rc = libc.syscall(SYS_ADD_RULE, ruleset_fd, 1, ctypes.byref(pb), 0)
-        if rc != 0:
-            err = ctypes.get_errno()
-            os.close(ruleset_fd)
-            sys.stderr.write(f"sandbox-run: landlock_add_rule failed for {target} errno={err}\\n")
-            sys.exit(126)
-    finally:
-        os.close(fd)
+    pb = PathBeneathAttr(dir_access if stat.S_ISDIR(os.fstat(fd).st_mode) else file_access, fd)
+    need(libc.syscall(SYS_ADD_RULE, ruleset_fd, 1, ctypes.byref(pb), 0) == 0, f"landlock_add_rule failed for {target}")
+    os.close(fd)
 
 for p in policy.get("dirListOnlyPaths", []):
-    add_rule(p, DIR_LIST, FILE_RO, follow_links=False)
+    add_rule(p, DIR_LIST, FILE_RO)
 for p in policy.get("systemRoPaths", []):
-    add_rule(p, DIR_RO, FILE_RO, follow_links=True)
+    add_rule(os.path.realpath(p), DIR_RO, FILE_RO)
 for p in policy.get("roPaths", []):
-    add_rule(p, DIR_RO, FILE_RO, follow_links=False)
+    add_rule(p, DIR_RO, FILE_RO)
 for p in policy.get("rwPaths", []):
-    add_rule(p, DIR_RW, FILE_RW, follow_links=False)
+    add_rule(p, DIR_RW, FILE_RW)
 
 if bridge_port is not None and abi >= 4:
     class NetPortAttr(ctypes.Structure):
         _pack_ = 1
         _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
     npa = NetPortAttr(2, bridge_port)  # LANDLOCK_ACCESS_NET_CONNECT_TCP to the bridge only
-    if libc.syscall(SYS_ADD_RULE, ruleset_fd, 2, ctypes.byref(npa), 0) != 0:  # LANDLOCK_RULE_NET_PORT
-        err = ctypes.get_errno()
-        os.close(ruleset_fd)
-        sys.stderr.write(f"sandbox-run: landlock net rule failed errno={err}\\n")
-        sys.exit(126)
+    need(libc.syscall(SYS_ADD_RULE, ruleset_fd, 2, ctypes.byref(npa), 0) == 0, "landlock net rule failed")  # LANDLOCK_RULE_NET_PORT
 
-# PR_SET_NO_NEW_PRIVS = 38
-if libc.prctl(38, 1, 0, 0, 0) != 0:
-    os.close(ruleset_fd)
-    sys.stderr.write("sandbox-run: prctl PR_SET_NO_NEW_PRIVS failed\\n")
-    sys.exit(126)
-
-if libc.syscall(SYS_RESTRICT, ruleset_fd, 0) != 0:
-    err = ctypes.get_errno()
-    os.close(ruleset_fd)
-    sys.stderr.write(f"sandbox-run: landlock_restrict_self failed errno={err}\\n")
-    sys.exit(126)
-
+need(libc.prctl(38, 1, 0, 0, 0) == 0, "prctl PR_SET_NO_NEW_PRIVS failed")
+need(libc.syscall(SYS_RESTRICT, ruleset_fd, 0) == 0, "landlock_restrict_self failed")
 os.close(ruleset_fd)
 os.chdir(policy["cwd"])
 cmd = policy["cmd"]
@@ -540,43 +558,30 @@ function applySandboxOutputCap(resultObj, options, wsRoot) {
 /** Probes Linux Landlock ABI + `unshare -Unpf` + macOS Seatbelt or falls back to `userspace-confinement`. */
 export function sandboxCapabilities(options = {}) {
   const strictKernel = Boolean(options?.strictKernel);
-  const forceUserspace = process.env.HARNESS_FORCE_USERSPACE_SANDBOX === "1";
-
-  if (forceUserspace && !strictKernel) {
-    return {
-      supported: true,
-      mechanism: "userspace-confinement",
-      abi: 0,
-      unshareNet: false,
-      darwinSeatbelt: false,
-      reason: "Forced userspace confinement (HARNESS_FORCE_USERSPACE_SANDBOX=1)",
-    };
+  if (process.env.HARNESS_FORCE_USERSPACE_SANDBOX === "1" && !strictKernel) {
+    return { supported: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, darwinSeatbelt: false, reason: "Forced userspace confinement (HARNESS_FORCE_USERSPACE_SANDBOX=1)" };
   }
-
-  let kernelReason = "";
-  let unshareNet = false;
-  let mountProc = false;
-  let darwinSeatbelt = false;
+  const run = (bin, ...args) => spawnSync(hostTool(bin, options?.root), args, { encoding: "utf8", timeout: 3000, killSignal: "SIGKILL" });
+  let kernelReason = "", unshareNet = false, mountProc = false, keepCaps = false, darwinSeatbelt = false;
 
   if (process.platform === "linux") {
-    unshareNet = spawnSync("unshare", ["-Unpf", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
+    let probe = run("unshare", ...KEEP_CAPS_FLAGS, hostTool("python3", options?.root), ...PYTHON_FLAGS, `${SETTLE_PY}settle([("/usr", "/tmp")])\nprint(abi)`);
+    keepCaps = probe.status === 0;
+    unshareNet = keepCaps || run("unshare", "-Unpf", "true").status === 0;
     // A private /proc hides host processes and their command lines (DECISIONS 2026-12-07); no `-r`.
-    mountProc = unshareNet && spawnSync("unshare", ["-Unpfm", "--mount-proc", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
-    const probe = spawnSync("python3", [
-      "-c",
-      "import ctypes; libc=ctypes.CDLL(None,use_errno=True); print(libc.syscall(444,None,0,1))",
-    ], { encoding: "utf8", timeout: 3000 });
+    mountProc = keepCaps || (unshareNet && run("unshare", "-Unpfm", "--mount-proc", "true").status === 0);
+    if (!keepCaps) probe = run("python3", ...PYTHON_FLAGS, `${SETTLE_PY}print(abi)`);
     if (probe.status !== 0) {
       kernelReason = "python3 unavailable for Landlock syscall ABI";
     } else {
       const abi = Number(String(probe.stdout || "").trim());
       if (Number.isInteger(abi) && abi >= 1) {
-        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, darwinSeatbelt, fallbackAvailable: true };
+        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, keepCaps, darwinSeatbelt, fallbackAvailable: true };
       }
       kernelReason = "Kernel Landlock disabled or ABI < 1";
     }
   } else if (process.platform === "darwin") {
-    darwinSeatbelt = spawnSync("sandbox-exec", ["-p", "(version 1)(allow default)", "true"], { encoding: "utf8", timeout: 3000 }).status === 0;
+    darwinSeatbelt = run("sandbox-exec", "-p", "(version 1)(allow default)", "true").status === 0;
     if (darwinSeatbelt) {
       return { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
     }
@@ -585,23 +590,13 @@ export function sandboxCapabilities(options = {}) {
     kernelReason = `Landlock is Linux-only (platform=${process.platform})`;
   }
 
-  if (strictKernel) {
-    return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
-  }
-  return {
-    supported: true,
-    mechanism: "userspace-confinement",
-    abi: 0,
-    unshareNet,
-    mountProc,
-    darwinSeatbelt,
-    reason: `${kernelReason}; using userspace-confinement`,
-  };
+  if (strictKernel) return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
+  return { supported: true, mechanism: "userspace-confinement", abi: 0, unshareNet, mountProc, darwinSeatbelt, reason: `${kernelReason}; using userspace-confinement` };
 }
 
-/** `unshare` flags for a command's own user, network and PID namespaces, with its own /proc where it works. */
-function unshareFlags(caps) {
-  return caps?.mountProc ? ["-Unpfm", "--mount-proc"] : ["-Unpf"];
+/** `unshare` flags for a command's own user, network and PID namespaces, with its own /proc where it works; `settled`: the launcher gives up the rights kept. */
+function unshareFlags(caps, settled = false) {
+  return settled ? KEEP_CAPS_FLAGS : caps?.mountProc ? ["-Unpfm", "--mount-proc"] : ["-Unpf"];
 }
 
 /**
@@ -620,12 +615,10 @@ export function buildSeatbeltProfile(policy = {}) {
   // Fix 18b (F36): the macOS system paths (dyld shared cache, frameworks) are always readable.
   const MAC_SYSTEM_RO = ["/System", "/Library", "/usr", "/bin", "/sbin", "/private/etc", "/private/var/db/timezone", "/dev"];
   const systemRo = [...new Set([...(policy.systemRoPaths?.length ? policy.systemRoPaths : ["/lib", "/private/var"]), ...MAC_SYSTEM_RO].flatMap(both))];
-  policy = {
-    ...policy,
-    dirListOnlyPaths: (policy.dirListOnlyPaths || []).flatMap(both),
-    roPaths: (policy.roPaths || []).flatMap(both),
-    rwPaths: (policy.rwPaths || []).flatMap(both),
-  };
+  // The other paths are resolved already, but for the way to the workspace. None is looked up again: a link may have taken the place of a folder since the check.
+  const cwd = String(policy.cwd ?? ""), place = both(cwd).at(-1);
+  const placed = (paths = []) => paths.flatMap((p) => (place !== cwd && `${p}/`.startsWith(`${cwd}/`) ? [p, place + p.slice(cwd.length)] : [p]));
+  policy = { ...policy, dirListOnlyPaths: placed(policy.dirListOnlyPaths), roPaths: placed(policy.roPaths), rwPaths: placed(policy.rwPaths) };
   const lines = [
     "(version 1)",
     "(deny default)",
@@ -650,25 +643,14 @@ export function buildSeatbeltProfile(policy = {}) {
       : policy.noNet ? "(deny network*)" : "(allow network*)",
   ];
   for (const p of systemRo) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
-  for (const p of policy.dirListOnlyPaths || []) lines.push(`(allow file-read* (literal ${sbplStr(p)}))`);
-  for (const p of policy.roPaths || []) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
-  if (!policy.roPaths?.length && !policy.rwPaths?.length && policy.cwd) {
-    lines.push(
-      policy.ro
-        ? `(allow file-read* (subpath ${sbplStr(policy.cwd)}))`
-        : `(allow file-read* file-write* (subpath ${sbplStr(policy.cwd)}))`
-    );
-  }
-  for (const p of policy.rwPaths || []) {
+  for (const p of policy.dirListOnlyPaths) lines.push(`(allow file-read* (literal ${sbplStr(p)}))`);
+  for (const p of policy.roPaths) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
+  if (!policy.roPaths.length && !policy.rwPaths.length && cwd) lines.push(`(allow file-read*${policy.ro ? "" : " file-write*"} (subpath ${sbplStr(cwd)}))`);
+  for (const p of policy.rwPaths) {
     lines.push(p === "/dev/null" ? `(allow file-read* file-write* (literal "/dev/null"))` : `(allow file-read* file-write* (subpath ${sbplStr(p)}))`);
   }
-  const secretDirs = [
-    path.posix.join(home, ".ssh"),
-    path.posix.join(home, ".aws"),
-    path.posix.join(home, ".docker"),
-    path.posix.join(home, ".kube"),
-    path.posix.join(home, ".agent-harness"),
-  ];
+  const atHome = (names) => names.map((name) => path.posix.join(home, name));
+  const secretDirs = atHome([".ssh", ".aws", ".docker", ".kube", ".agent-harness"]);
   const customHarnessHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
   if (customHarnessHome && !secretDirs.includes(customHarnessHome)) secretDirs.push(customHarnessHome);
   lines.push("; Deny ~/.ssh, ~/.aws, ~/.docker, ~/.kube, ~/.agent-harness, and .env*");
@@ -676,10 +658,7 @@ export function buildSeatbeltProfile(policy = {}) {
   for (const sd of secretDirs) lines.push(`  (subpath ${sbplStr(sd)})`);
   lines.push(`  (regex #"(^|/)\\.env(\\..*)?$")`);
   lines.push(`  (regex #"(^|/)id_(rsa|dsa|ecdsa|ed25519)(\\.[^.]+)?$")`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".git-credentials"))})`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".npmrc"))})`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".pypirc"))})`);
-  lines.push(`  (literal ${sbplStr(path.posix.join(home, ".netrc"))}))`);
+  lines.push(`${atHome([".git-credentials", ".npmrc", ".pypirc", ".netrc"]).map((file) => `  (literal ${sbplStr(file)})`).join("\n")})`);
   lines.push(`(allow file-read* (regex #"(^|/)\\.env\\.(example|sample|template|dist|defaults?|schema|test)$"))`);
   return `${lines.join("\n")}\n`;
 }
@@ -796,6 +775,55 @@ export function installDepDirs(cmdArgs, root) {
   return [abs];
 }
 
+/**
+ * The first entry under `absDir` that keeps a folder from being opened as a whole: a link, a secret name, what cannot be read
+ * or, under /tmp (`temp`), a repository, a file with a second name or the socket of a program outside.
+ */
+function closingEntry(absDir, base, temp = false) {
+  const stack = [absDir], relOf = (abs) => path.relative(base, abs).split(path.sep).join("/") || ".";
+  let seen = 0;
+  while (stack.length) {
+    const cur = stack.pop();
+    let children = [];
+    try { children = readdirSync(cur, { withFileTypes: true }); } catch (err) { if (err?.code !== "ENOENT") return relOf(cur); }
+    if (temp && (seen += children.length) > 20_000) return "too many entries to look at";
+    for (const child of children) {
+      const childAbs = path.join(cur, child.name), childRel = relOf(childAbs);
+      const foreign = temp && (child.name === ".git" || (child.isFile() ? lstatSync(childAbs, { throwIfNoEntry: false })?.nlink > 1 : !child.isDirectory()));
+      if (child.isSymbolicLink() || isSecretPath(temp ? childAbs : childRel) || isSecretName(child.name) || foreign) return childRel;
+      if (child.isDirectory() && child.name !== "node_modules" && child.name !== ".git") stack.push(childAbs);
+    }
+  }
+  return false;
+}
+
+const MADE_AT = 1; // The time, in seconds, of an empty file made for a command: with any other time the command wrote it.
+
+/** What `fn` gives inside the folder `dir`, which must lie at `place` (null: anywhere). A bare name stays in that folder, whatever takes the name of the folder by then. */
+function inFolder(dir, place, fn) {
+  const back = process.cwd();
+  process.chdir(dir);
+  try {
+    if (place !== null && process.cwd() !== place) throw new Error(`${dir} is no longer what it was`);
+    return fn();
+  } finally { process.chdir(back); }
+}
+
+/** Makes what a command is about to create in the folder at `place`: a folder (`kind` true), or an empty file with the rights of the file `kind` names. */
+const makeEntry = (abs, kind, made, place) => inFolder(path.dirname(abs), place, () => {
+  const name = path.basename(abs);
+  if (kind === true) { mkdirSync(name); return; }
+  writeFileSync(name, "", { flag: "wx", mode: kind ? (statSync(kind).mode & 0o777) | 0o200 : 0o666 });
+  utimesSync(name, MADE_AT, MADE_AT);
+  made.push([abs, place]);
+});
+
+/** Removes an empty file that was made for a command and never written. */
+const dropUnwritten = ([abs, place]) => inFolder(path.dirname(abs), place, () => {
+  const name = path.basename(abs), st = lstatSync(name, { throwIfNoEntry: false });
+  if (st?.isFile() && st.size === 0 && st.mtimeMs === MADE_AT * 1000) rmSync(name, { force: true });
+});
+
 export function buildLandlockPolicy(root, options = {}) {
   const wsRoot = path.resolve(root);
   if (options.ro && options.extraRw?.length) {
@@ -830,22 +858,6 @@ export function buildLandlockPolicy(root, options = {}) {
       } catch {}
     }
   }
-  function hasNestedSecretOrSymlink(absDir) {
-    try {
-      const stack = [absDir];
-      while (stack.length) {
-        const cur = stack.pop();
-        for (const child of readdirSync(cur, { withFileTypes: true })) {
-          const childAbs = path.join(cur, child.name);
-          const childRel = path.relative(wsRoot, childAbs).split(path.sep).join("/");
-          if (child.isSymbolicLink() || isSecretPath(childRel) || isSecretName(child.name)) return childRel;
-          if (child.isDirectory() && child.name !== "node_modules" && child.name !== ".git") stack.push(childAbs);
-        }
-      }
-    } catch {}
-    return false;
-  }
-
   function resolveExtraPath(raw, flag) {
     const rawStr = String(raw ?? "");
     const abs = path.resolve(wsRoot, rawStr);
@@ -866,7 +878,7 @@ export function buildLandlockPolicy(root, options = {}) {
     if (existsSync(abs)) {
       const st = lstatSync(abs);
       if (st.isSymbolicLink()) throw new Error(`${flag} path '${rawStr}' must not be a symlink`);
-      if (st.isDirectory() && hasNestedSecretOrSymlink(abs)) {
+      if (st.isDirectory() && closingEntry(abs, wsRoot)) {
         throw new Error(`${flag} directory '${rawStr}' contains secret files or symlinks`);
       }
     }
@@ -940,7 +952,7 @@ export function buildLandlockPolicy(root, options = {}) {
       }
 
       if (isDir) {
-        const nested = entry.name === ".git" || (!isProtected && protectedAncestors.has(relLow) ? false : hasNestedSecretOrSymlink(abs));
+        const nested = entry.name === ".git" || (!isProtected && protectedAncestors.has(relLow) ? false : closingEntry(abs, wsRoot));
         if (rel === ".scratch" && nested) scratchListOnly = nested.split("/").slice(0, 2).join("/");
         if (isProtected && !nested) roSet.add(abs);
         else if (nested || protectedAncestors.has(relLow)) classifyDir(abs, rel);
@@ -953,6 +965,18 @@ export function buildLandlockPolicy(root, options = {}) {
   }
 
   classifyDir(wsRoot, "");
+  // DECISIONS 2026-12-23: a new entry the command names in a folder that takes none is made before the command starts; below a new folder it makes the rest.
+  const made = [], writes = forceRo ? [] : [...options.writes ?? []], place = writes.length > 0 ? inFolder(wsRoot, null, () => process.cwd()) : "";
+  for (const [abs, kind] of writes) {
+    let top = abs;
+    if (kind === true) while (!existsSync(path.dirname(top))) top = path.dirname(top);
+    if (existsSync(top) || !dirListOnlySet.has(path.dirname(top)) || classifyWriteRefusal(abs, wsRoot)) continue;
+    try {
+      for (const p of [top, abs]) resolveExtraPath(p, "--rw");
+      makeEntry(top, kind, made, place + path.dirname(top).slice(wsRoot.length));
+      rwSet.add(top);
+    } catch {}
+  }
   if (options.ephemeralSnapDir) {
     for (const p of options.ephemeralRoPaths || []) roSet.add(p);
     if (options.ro) roSet.add(options.ephemeralSnapDir);
@@ -970,6 +994,7 @@ export function buildLandlockPolicy(root, options = {}) {
     protectedCount: protectedList.length,
     secretExcludedCount,
     scratchListOnly,
+    made,
   };
 }
 
@@ -985,9 +1010,7 @@ const SHELL_MUTATE_LINE_RE = /^\s*(?:rm|unlink|shred|truncate|mv|cp|install|ln|t
 export const scratchListOnlyHint = (policy, status) => (!policy?.scratchListOnly || status === 0 ? "" :
   `sandbox-run: .scratch/ takes no new files in the sandbox because ${policy.scratchListOnly} holds a link, a secret-named file or a harness home; move it out of .scratch/.\n`);
 
-function sha256File(absPath) {
-  return createHash("sha256").update(readFileSync(absPath)).digest("hex");
-}
+const sha256File = (absPath) => createHash("sha256").update(readFileSync(absPath)).digest("hex");
 
 function collectFilesInDir(absDir, relPrefix, outMap, root) {
   if (!existsSync(absDir)) return;
@@ -1454,33 +1477,6 @@ function scanScriptText(text, sourceLabel, protectedEntries, root, isShell) {
   return { ok: true, status: 0, file: sourceLabel, reason: null };
 }
 
-function unwrapCommandArgs(cmdArgs) {
-  let idx = 0;
-  const extraInline = [];
-  while (idx < cmdArgs.length) {
-    const tok = cmdArgs[idx];
-    if (tok === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) { idx++; continue; }
-    const base = path.posix.basename(tok.replace(/\\/g, "/")).toLowerCase().replace(/\.exe$/, "");
-    if (base === "env" || base === "sudo" || base === "command" || base === "nohup" || base === "time" || base === "exec" || base === "nice") {
-      idx++;
-      while (idx < cmdArgs.length && cmdArgs[idx].startsWith("-")) {
-        const fl = cmdArgs[idx];
-        if (base === "env" && (fl === "-S" || fl === "--split-string") && cmdArgs[idx + 1]) {
-          extraInline.push(cmdArgs[idx + 1]);
-          idx += 2;
-        } else if ((base === "sudo" && (fl === "-u" || fl === "-g")) || (base === "env" && (fl === "-u" || fl === "-C")) || (base === "nice" && fl === "-n") || (base === "exec" && fl === "-a")) {
-          idx += 2;
-        } else {
-          idx++;
-        }
-      }
-      continue;
-    }
-    break;
-  }
-  return { bin: cmdArgs[idx] ? path.posix.basename(cmdArgs[idx].replace(/\\/g, "/")).toLowerCase().replace(/\.exe$/, "") : "", rawBin: cmdArgs[idx] || "", args: cmdArgs.slice(idx + 1), extraInline };
-}
-
 /**
  * Inspects local script files and inline `-c`/`-e` payloads passed to interpreters
  * (`python`, `python3`, `node`, `bun`, `deno`, `sh`, `bash`, `pwsh`, `powershell`).
@@ -1492,8 +1488,8 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
   }
   const wsRoot = path.resolve(root);
   const protectedEntries = loadProtectedEntries(wsRoot);
-  const { bin, rawBin, args, extraInline } = unwrapCommandArgs(cmdArgs);
-  const inlinePayloads = extraInline.map((text) => ({ text, label: "<env -S>", isShell: true }));
+  const { bin, rawBin, args, envSplitCmd } = unwrapCommandTokens(cmdArgs);
+  const inlinePayloads = envSplitCmd ? [{ text: envSplitCmd, label: "<env -S>", isShell: true }] : [];
   const scriptCandidates = [];
 
   if (INTERPRETER_RE.test(bin)) {
@@ -1593,8 +1589,7 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
 
   const pushShellSubscripts = (shellText) => {
     for (const seg of segments(shellText)) {
-      const toks = tokenizeShellArgs(seg);
-      const u = unwrapCommandArgs(toks);
+      const u = unwrapCommandTokens(tokenizeShellArgs(seg));
       const subScript = findExternalScriptArg(u.bin, u.args, u.rawBin, wsRoot) || (u.bin === "source" || u.bin === "." ? u.args[0] : null);
       if (subScript) scriptCandidates.push(subScript);
     }
@@ -1641,8 +1636,186 @@ export function scanScriptFiles(cmdArgs, root = process.cwd()) {
   return { ok: true, status: 0, reason: null, scannedFiles };
 }
 
-function quoteShellArgs(cmdArgs) {
-  return cmdArgs.map((a) => (/[^A-Za-z0-9_./:=+-]/.test(a) ? `'${a.replace(/'/g, "'\\''")}'` : a)).join(" ");
+const quoteShellArgs = (cmdArgs) => cmdArgs.map((a) => (/[^A-Za-z0-9_./:=+-]/.test(a) ? `'${a.replace(/'/g, "'\\''")}'` : a)).join(" ");
+/** The text a command of the form `bash -c <text>` gives its shell, else null. */
+const shellText = (cmdArgs) => (cmdArgs.length === 3 && SHELL_BINS.has(cmdArgs[0]) && cmdArgs[1] === "-c" ? cmdArgs[2] : null);
+
+/**
+ * bash 3.2, the bash of macOS, keeps every heredoc in the system's temp folder, which is closed to the sandbox (DECISIONS
+ * 2026-12-23). Returns the command with its heredocs moved to files in `dir`, or unchanged when the text of one depends on the run.
+ */
+export function heredocFiles(cmdArgs, dir) {
+  const text = shellText(cmdArgs) ?? "", [now, old] = ["sh", "old"].map((mode) => read(text, mode)), edits = [], escaped = /\\([\\$`]|\n)/g;
+  const places = ({ cuts }) => String(cuts.map((cut) => cut.slice(0, 2)).sort());
+  if (!text || now.unsure || now.deep || now.open >= 0 || places(now) !== places(old)) return cmdArgs;
+  for (const [from, to, , hd] of now.cuts.filter((cut) => cut[3])) {
+    const lines = text.slice(hd.from, hd.to), file = path.join(dir, `heredoc-${edits.length / 2 + 1}`);
+    if (!hd.end || (!hd.quoted && /[$`]/.test(lines.replace(escaped, "")))) return cmdArgs;
+    const body = hd.quoted ? lines : lines.replace(escaped, (_, c) => c.trim());
+    writeFileSync(file, hd.strip ? body.replace(/^\t+/gm, "") : body);
+    edits.push([from, to, `${text.slice(from, text.indexOf("<", from))}<${quoteShellArgs([file])}`], [hd.from, hd.end, text.slice(hd.from, hd.end).replace(/[^\n]+/g, "")]);
+  }
+  return [...cmdArgs.slice(0, 2), cutText(text, edits)];
+}
+
+const TMP_NAME_RE = /(?:(?<![\w.~/$}-])|(?<=:\/\/\/?))\/tmp\/[\w@%+=./-]+/g;
+
+/**
+ * The names a command gives the sandbox (DECISIONS 2026-12-23): `writes`, the new entries it makes (`false` for a file, `true`
+ * for a folder, the source for a copy), `passing`, those it removes, moves or replaces itself, and `temp`, every path under /tmp
+ * in its words, its inline code and its heredocs.
+ */
+export function namedPaths(cmdArgs, root) {
+  const text = shellText(cmdArgs) ?? quoteShellArgs(cmdArgs);
+  const writes = new Map(), temp = new Set(), passing = new Set();
+  let cwd = path.resolve(root), seen = "", bodies = "";
+  // A pattern, a brace list, a home folder or a value known only at run time names nothing.
+  const resolve = (word) => (word && !/^~|[$`*?[{\ue000\ue001\0]/.test(word) && (cwd || path.isAbsolute(word)) ? path.resolve(cwd ?? "/", word) : null);
+  const note = (abs) => { if (abs?.startsWith("/tmp/")) temp.add(abs); return abs; };
+  const write = (word, kind = false) => {
+    const abs = note(resolve(word));
+    // A file the command looks at first must stay missing until the command writes it.
+    if (abs && !new RegExp(`(?<![\\w.-])${escapeRegex(path.basename(abs))}(?![\\w-])`).test(seen)) writes.set(abs, kind);
+  };
+  visitCommand(text, {
+    ps: false,
+    onHeredoc: (hd) => { bodies += `\n${hd.body}`; return null; },
+    onPart: ({ tokens, unwrapped }) => {
+      const { bin, args } = unwrapped, options = args.filter((a) => a.startsWith("-")), operands = args.filter((a) => !a.startsWith("-"));
+      for (const { op, target } of redirectionsOf(tokens)) if (op.includes(">") && !target.startsWith("&")) write(target); else note(resolve(target));
+      if (bin === "tee" || (bin === "touch" && options.length === 0)) for (const file of operands) write(file);
+      else if (bin === "cp" && args.length === 2 && options.length === 0) write(args[1], resolve(args[0]) ?? false);
+      else if (bin === "mkdir" && options.length > 0 && options.every((o) => /^-(?:p|v|pv|vp)$|^--(?:parents|verbose)$/.test(o)) && options.some((o) => /p/.test(o))) for (const dir of operands) write(dir, true);
+      const replaces = /^(?:rm|rmdir|unlink|mv)$/.test(bin) || (/^(?:sed|perl)$/.test(bin) && options.some((o) => /^(?:-[a-zA-Z]*i|--in-place)/.test(o)));
+      for (const word of operands) { const abs = note(resolve(word)); if (replaces) passing.add(abs); }
+      if (/^(?:cd|chdir|pushd|popd)$/.test(bin)) cwd = args.length === 1 && args[0] !== "-" ? resolve(args[0]) : null;
+      // Text that is only printed or stored looks at nothing; code handed to a shell is read as commands of its own.
+      if (!/^(?:|echo|printf|export|declare|typeset|local|readonly)$/.test(bin) && extractNestedCommands(unwrapped).length === 0) seen += `\n${tokens.join(" ")}${bodies}`;
+      bodies = "";
+      return null;
+    },
+  });
+  for (const [name] of text.matchAll(TMP_NAME_RE)) note(path.resolve(name.replace(/\.+$/, "")));
+  return { writes, temp, passing };
+}
+
+/** A name under /tmp the sandbox neither opens nor makes: a secret, a repository or a folder of the harness itself. */
+const closedTmpName = (name) => isSecretPath(name) || name.split("/").some((part) => part === ".git" || isSecretName(part)) || /^\/tmp\/harness-(?:sandbox|secret-vault)-/.test(name);
+
+/** Why the sandbox keeps the entry of /tmp that a command names closed (`at`: its place on disk), or null. */
+function tmpRefusal(name, at) {
+  try {
+    const st = lstatSync(at);
+    if (realpathSync(at) !== at) return "it is a link or lies behind one";
+    if (st.uid !== process.getuid()) return "it belongs to another user";
+    if (closedTmpName(name)) return "it may hold secrets or run as code";
+    if (!st.isDirectory()) return st.isFile() && st.nlink === 1 ? null : "it is no plain file with one name";
+    const hit = closingEntry(at, at, true);
+    return hit ? `it holds ${hit}` : null;
+  } catch { return "it is gone"; }
+}
+
+/**
+ * Opens the entries of /tmp that a command names, a file with the folder around it: in a /tmp of its own where the launcher can
+ * bind one (`policy.binds`), else in place. Returns what to do after the run: it keeps the results the command names and returns
+ * a message or "".
+ */
+function openTemp({ writes, temp, passing }, policy, sandboxTmp, workTmp) {
+  const realTmp = realpathSync("/tmp"), onDisk = (name) => realTmp + name.slice(4), inOwn = (name) => own + name.slice(4);
+  const inside = (a, b) => a === b || a.startsWith(`${b}/`);
+  // Landlock looks through mounts: with the workspace or a program under /tmp, an own /tmp would open what their rules close.
+  const ruled = [policy.cwd, ...policy.systemRoPaths, ...policy.roPaths].map((p) => realpathThroughAncestor(p));
+  const own = policy.binds && realTmp === "/tmp" && !ruled.some((p) => inside(p, "/tmp")) ? path.join(sandboxTmp, "own") : null;
+  const names = [...temp].filter((name) => !inside(onDisk(name), ruled[0])).sort((a, b) => a.length - b.length);
+  const opened = [], closed = [], veiled = [], reasons = new Map();
+  const isOpen = (name) => opened.some((o) => inside(name, o));
+  const refusal = (name) => {
+    if (!reasons.has(name)) reasons.set(name, ruled.some((p) => inside(p, onDisk(name))) ? "the sandbox has rules of its own there" : tmpRefusal(name, onDisk(name)));
+    return reasons.get(name);
+  };
+  const around = (name) => { do name = path.dirname(name); while (!existsSync(onDisk(name))); return name; };
+  const open = (name) => {
+    opened.push(name);
+    if (!own) { policy.rwPaths.push(onDisk(name)); return; }
+    const isFolder = lstatSync(name).isDirectory();
+    mkdirSync(isFolder ? inOwn(name) : path.dirname(inOwn(name)), { recursive: true });
+    if (!isFolder) writeFileSync(inOwn(name), "");
+    policy.binds.push([name, inOwn(name)]);
+  };
+  if (own) {
+    mkdirSync(own, { mode: 0o700 });
+    if (inside(workTmp, "/tmp")) open(workTmp);
+  }
+  for (const name of names) {
+    if (isOpen(name)) continue;
+    const st = lstatSync(onDisk(name), { throwIfNoEntry: false }), folder = st?.isDirectory() ? name : around(name);
+    const why = folder === "/tmp" ? null : refusal(folder), bad = st && folder !== name ? refusal(name) : why, top = name.split("/", 3).join("/");
+    try {
+      // A script reads and writes what lies next to it.
+      if (folder !== "/tmp" && !why) open(folder);
+      else if (bad) closed.push(`${name} (${bad})`);
+      else if (st) open(name);
+      // A new entry is made at once: the user sees it while the command runs and keeps it when the host stops the command. An
+      // entry of an own /tmp that is bound into place cannot be removed or replaced, so what the command does that to waits.
+      else if (writes.has(name) && (writes.get(name) === true || name === top) && !closedTmpName(name) && !(own && passing.has(top))) { makeEntry(onDisk(top), writes.get(name), policy.made, realTmp); open(top); }
+    } catch {} // It went away in the meantime, or cannot be made.
+  }
+  if (own) {
+    // What the text does not name stays in sight, but closed: a program is told "Permission denied", not "No such file".
+    const shown = new Set(["/tmp"]);
+    for (const name of opened) for (let dir = path.dirname(name); !shown.has(dir); dir = path.dirname(dir)) shown.add(dir);
+    for (const dir of [...shown].filter((d) => !isOpen(d))) {
+      let entries = [];
+      try { entries = inFolder(dir, dir, () => readdirSync(".", { withFileTypes: true }).slice(0, 1000)); } catch {}
+      for (const entry of entries) {
+        const name = path.join(dir, entry.name);
+        if (existsSync(inOwn(name))) continue;
+        if (entry.isDirectory()) mkdirSync(inOwn(name), { mode: 0 }); else writeFileSync(inOwn(name), "", { mode: 0 });
+        veiled.push(name);
+      }
+    }
+    policy.binds.push([own, "/tmp"]);
+    policy.rwPaths.push("/tmp");
+  }
+  const say = (what, list) => (list.length > 0 ? `sandbox-run: ${what}: ${list.slice(0, 3).join(", ")}${list.length > 3 ? ` and ${list.length - 3} more` : ""}\n` : "");
+  return () => {
+    let message = say("closed to the sandbox", closed);
+    if (own) try {
+      const gone = veiled.filter((name) => {
+        const st = lstatSync(inOwn(name), { throwIfNoEntry: false });
+        if (st && (st.mode & 0o777) === 0) try { (st.isDirectory() ? rmdirSync : unlinkSync)(inOwn(name)); } catch {}
+        return !st;
+      });
+      // What is kept gets into a closed folder beside its place first and takes its new name in one step: a link put in its way in between leads nowhere.
+      const left = [], tops = new Set();
+      let near = null;
+      for (const name of names) {
+        try {
+          if (isOpen(name) || lstatSync(name, { throwIfNoEntry: false }) || around(name) !== "/tmp" || tmpRefusal(name, inOwn(name))) continue;
+          const at = (near ??= mkdtempSync("/tmp/harness-sandbox-")) + name.slice(4);
+          mkdirSync(path.dirname(at), { recursive: true });
+          try { renameSync(inOwn(name), at); } catch { cpSync(inOwn(name), at, { recursive: true }); }
+          opened.push(name);
+          tops.add(name.split("/", 3).join("/"));
+        } catch {}
+      }
+      for (const top of tops) try { renameSync(near + top.slice(4), top); } catch { left.push(top); }
+      if (near) rmSync(near, { recursive: true, force: true });
+      message += say("/tmp in the sandbox is its own, and entries the command does not name are not removed", gone);
+      const look = (dir) => {
+        for (const e of readdirSync(inOwn(dir), { withFileTypes: true })) {
+          const name = path.join(dir, e.name);
+          if (isOpen(name) || name.startsWith("/tmp/.")) continue;
+          if (e.isDirectory() && opened.some((o) => inside(o, name))) look(name);
+          else if (!e.isDirectory() || readdirSync(inOwn(name)).length > 0) left.push(name);
+        }
+      };
+      look("/tmp");
+      left.sort();
+      message += say("/tmp in the sandbox is its own, and files the command does not name are not kept", left);
+    } catch {} // The command left a folder that cannot be read.
+    return message;
+  };
 }
 
 function findSymlinkSecretRefusal(cmdArgs, root) {
@@ -1686,49 +1859,28 @@ export function runInSandbox(cmdArgs, options = {}) {
     return { status: 2, stdout: "", stderr: "sandbox-run: command arguments required\n", sandboxed: false };
   }
   const root = path.resolve(options.root || process.cwd());
-  const strictKernel = Boolean(options.strictKernel);
-  const ro = Boolean(options.ro);
-  const ephemeral = Boolean(options.ephemeral);
-  const caps = sandboxCapabilities({ strictKernel });
+  const strictKernel = Boolean(options.strictKernel), ro = Boolean(options.ro), ephemeral = Boolean(options.ephemeral);
+  const caps = sandboxCapabilities({ strictKernel, root });
+  let fallbackWarning = "";
+  const warn = (text) => { if (options.stdio === "inherit") process.stderr.write(text); else fallbackWarning += text; };
+  const blocked = (message, extra = {}) => ({ status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${message}\n`, sandboxed: false, ...extra });
   if (!caps.supported) {
-    if (!options.allowUnsandboxed || strictKernel) {
-      return { status: 126, stdout: "", stderr: `sandbox-run: ${caps.reason}\n`, sandboxed: false };
-    }
+    if (!options.allowUnsandboxed || strictKernel) return blocked(caps.reason);
     const spawnArgs = resolveWin32Spawn(cmdArgs);
     const direct = spawnSync(spawnArgs[0], spawnArgs.slice(1), { cwd: root, encoding: "utf8", stdio: options.stdio ?? "pipe" });
     return { status: direct.status ?? 1, stdout: direct.stdout ?? "", stderr: direct.stderr ?? "", sandboxed: false };
   }
-  if (ro && options.extraRw?.length) {
-    return {
-      status: 126,
-      stdout: "",
-      stderr: "sandbox-run: --rw cannot be used with read-only --ro mode\n",
-      sandboxed: false,
-    };
-  }
-  let nestedUnshareFallback = false;
-  let fallbackWarning = "";
-  if (options.unshareNet && !caps.unshareNet) {
-    if (caps.mechanism === "linux-landlock" && caps.abi >= 4 && !options.strictUnshare) {
-      nestedUnshareFallback = true;
-      fallbackWarning = `sandbox-run: nested unshare -Unpf unavailable (EPERM); falling back to Landlock ABI ${caps.abi} network restriction\n`;
-      if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
-    } else {
-      return {
-        status: 126,
-        stdout: "",
-        stderr: "sandbox-run: --unshare-net requires Linux unshare -Unpf support\n",
-        sandboxed: false,
-        sandboxMode: "blocked",
-      };
-    }
+  if (ro && options.extraRw?.length) return blocked("--rw cannot be used with read-only --ro mode");
+  const nestedUnshareFallback = Boolean(options.unshareNet && !caps.unshareNet);
+  if (nestedUnshareFallback) {
+    if (caps.mechanism !== "linux-landlock" || caps.abi < 4 || options.strictUnshare) return blocked("--unshare-net requires Linux unshare -Unpf support", { sandboxMode: "blocked" });
+    warn(`sandbox-run: nested unshare -Unpf unavailable (EPERM); falling back to Landlock ABI ${caps.abi} network restriction\n`);
   }
   // Fix 18: registry-only network where the platform can hold it; elsewhere the network is off.
   const netRegistryMode = options.netRegistry ? registryModeFor(caps) : null;
   if (netRegistryMode === "off") {
     options = { ...options, noNetIfSupported: true };
-    fallbackWarning += `sandbox-run: --net-registry needs Linux user+network namespaces or macOS Seatbelt (${caps.mechanism}); the network is off\n`;
-    if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
+    warn(`sandbox-run: --net-registry needs Linux user+network namespaces or macOS Seatbelt (${caps.mechanism}); the network is off\n`);
   }
   // Landlock's network rule holds TCP only: own user, network and PID namespaces wherever they work
   // (DECISIONS 2026-12-07).
@@ -1739,19 +1891,23 @@ export function runInSandbox(cmdArgs, options = {}) {
     nestedUnshareFallback ||
     (Boolean(options.noNetIfSupported) && (caps.abi >= 4 || useUnshareNet || caps.mechanism === "darwin-seatbelt"));
   if (options.noNet && !useUnshareNet && caps.abi < 4 && caps.mechanism !== "darwin-seatbelt") {
-    return {
-      status: 126,
-      stdout: "",
-      stderr: `sandbox-run: --no-net requires Landlock ABI >= 4 (got abi=${caps.abi})\n`,
-      sandboxed: false,
-      sandboxMode: "blocked",
-    };
+    return blocked(`--no-net requires Landlock ABI >= 4 (got abi=${caps.abi})`, { sandboxMode: "blocked" });
   }
-  if (!fallbackWarning && options.noNetIfSupported && !options.noNet && !effectiveNoNet) {
+  if (netRegistryMode !== "off" && options.noNetIfSupported && !options.noNet && !effectiveNoNet) {
     const label = caps.mechanism === "userspace-confinement" ? "userspace" : (caps.mechanism || "landlock");
-    fallbackWarning = `sandbox-run: --no-net-if-supported fell back to proxy/env stripping (${label} abi=${caps.abi})\n`;
-    if (options.stdio === "inherit") process.stderr.write(fallbackWarning);
+    warn(`sandbox-run: --no-net-if-supported fell back to proxy/env stripping (${label} abi=${caps.abi})\n`);
   }
+  // `unshare` does not pass a polite stop signal on, so its command would outlive the limit.
+  const viaNetns = netRegistryMode === "linux-netns", limit = options.timeout ?? 60_000, killSignal = useUnshareNet || viaNetns ? "SIGKILL" : "SIGTERM";
+  const outcome = { sandboxed: true, mechanism: caps.mechanism, abi: caps.abi, unshareNet: useUnshareNet, ephemeral, ro };
+  const start = ([bin, ...args], cwd) => spawnSync(bin, args, { cwd, encoding: "utf8", stdio: options.stdio ?? "pipe", timeout: limit, killSignal, env });
+  /** The result of a run; `notes` are the runner's own lines, which follow the output of the command. */
+  const report = (res, notes = "", extra = {}) => {
+    if (res.error) notes += res.error.code === "ETIMEDOUT" ? `The sandbox stopped the command at its time limit (${limit / 1000} s).\n` : `${res.error.message}\n`;
+    if (options.stdio === "inherit") process.stderr.write(notes);
+    const stderr = options.stdio === "inherit" ? res.stderr ?? "" : `${fallbackWarning}${res.stderr ?? ""}${notes}`;
+    return applySandboxOutputCap({ status: res.status ?? 1, stdout: res.stdout ?? "", stderr, signal: res.signal ?? null, ...outcome, ...extra }, options, root);
+  };
 
   const sandboxTmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "harness-sandbox-")));
   chmodSync(sandboxTmp, 0o755);
@@ -1759,13 +1915,11 @@ export function runInSandbox(cmdArgs, options = {}) {
   mkdirSync(workTmp, { mode: 0o755 });
   chmodSync(workTmp, 0o755);
   const env = scrubSandboxEnv(options.env ?? process.env, workTmp);
-  let registry = null;
+  let registry = null, policy = null;
   try {
     if (netRegistryMode === "linux-netns" || netRegistryMode === "darwin-seatbelt") {
-      registry = startRegistryProxy(sandboxTmp, netRegistryMode === "linux-netns");
-      if (!registry) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: the registry proxy did not start\n`, sandboxed: false, sandboxMode: "blocked", netRegistry: netRegistryMode };
-      }
+      registry = startRegistryProxy(sandboxTmp, viaNetns);
+      if (!registry) return blocked("the registry proxy did not start", { sandboxMode: "blocked", netRegistry: netRegistryMode });
       // Home directories are closed in the sandbox: package caches live in its private temp dir.
       for (const [k, sub] of [["npm_config_cache", "npm"], ["YARN_CACHE_FOLDER", "yarn"], ["PIP_CACHE_DIR", "pip"], ["UV_CACHE_DIR", "uv"],
         ["POETRY_CACHE_DIR", "poetry"], ["GOMODCACHE", "gomod"], ["GOCACHE", "gobuild"]]) {
@@ -1787,59 +1941,22 @@ export function runInSandbox(cmdArgs, options = {}) {
 
     if (caps.mechanism === "userspace-confinement") {
       const scan = scanScriptFiles(cmdArgs, effectiveRoot);
-      if (!scan.ok) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${scan.reason}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
-      }
-      const symHit = findSymlinkSecretRefusal(cmdArgs, effectiveRoot);
-      if (symHit) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${symHit}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
-      }
-      const protectedEntries = loadProtectedEntries(effectiveRoot);
-      const cmdRefusal = refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: protectedEntries, root: effectiveRoot });
-      if (cmdRefusal) {
-        return { status: 126, stdout: "", stderr: `${fallbackWarning}sandbox-run: ${cmdRefusal}\n`, sandboxed: true, mechanism: "userspace-confinement", abi: 0, unshareNet: false, ephemeral, ro };
-      }
+      const refusal = scan.ok
+        ? findSymlinkSecretRefusal(cmdArgs, effectiveRoot) || refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: loadProtectedEntries(effectiveRoot), root: effectiveRoot })
+        : scan.reason;
+      if (refusal) return blocked(refusal, { ...outcome, unshareNet: false });
       try {
         const baseArgs = resolveWin32Spawn(cmdArgs);
-        const spawnArgs = useUnshareNet ? ["unshare", ...unshareFlags(caps), "--", ...baseArgs] : baseArgs;
-        const res = withProtectedReadOnlyLock(effectiveRoot, () =>
-          spawnSync(spawnArgs[0], spawnArgs.slice(1), {
-            cwd: effectiveRoot,
-            encoding: "utf8",
-            stdio: options.stdio ?? "pipe",
-            timeout: options.timeout ?? 60_000,
-            env,
-          })
-        );
-        const childErr = (res.stderr || "") || (res.error ? `${res.error.message}\n` : "");
-        return applySandboxOutputCap({
-          status: res.status ?? 1,
-          stdout: res.stdout ?? "",
-          stderr: options.stdio === "inherit" ? childErr : `${fallbackWarning}${childErr}`,
-          sandboxed: true,
-          mechanism: "userspace-confinement",
-          abi: 0,
-          unshareNet: useUnshareNet,
-          ephemeral,
-          ro,
-        }, options, root);
+        return report(withProtectedReadOnlyLock(effectiveRoot, () => start(useUnshareNet ? [hostTool("unshare", root), ...unshareFlags(caps), "--", ...baseArgs] : baseArgs, effectiveRoot)));
       } catch (err) {
-        return {
-          status: 126,
-          stdout: "",
-          stderr: `${fallbackWarning}sandbox-run: ${err?.message || "protected file tampering detected"}\n`,
-          sandboxed: true,
-          mechanism: "userspace-confinement",
-          abi: 0,
-          unshareNet: false,
-          ephemeral,
-          ro,
-        };
+        return blocked(err?.message || "protected file tampering detected", { ...outcome, unshareNet: false });
       }
     }
 
-    let policy;
+    const settled = Boolean(caps.keepCaps && useUnshareNet && !viaNetns);
+    let keepTemp = () => "";
     try {
+      const named = ro || snap ? null : namedPaths(cmdArgs, root);
       policy = buildLandlockPolicy(root, {
         extraRo: options.extraRo,
         extraRw: options.extraRw,
@@ -1852,88 +1969,34 @@ export function runInSandbox(cmdArgs, options = {}) {
         ephemeralRoPaths: snap?.roHostPaths ?? [],
         // Fix 20: a registry-network install writes its own dependency directory.
         installDirs: registry && !snap && !ro ? installDepDirs(cmdArgs, root) : [],
+        writes: named?.writes,
       });
       if (registry?.sockPath) policy.registrySocket = registry.sockPath;
       if (registry?.port) policy.registryPort = registry.port;
       if (registry) policy.roPaths = [...(policy.roPaths || []), ...caBundlesFromEnv(options.env ?? process.env)];
+      if (settled) policy.binds = [];
+      if (settled && existsSync("/dev/shm")) {
+        // Shared memory of its own: Python's multiprocessing keeps its locks there.
+        mkdirSync(path.join(sandboxTmp, "shm"));
+        policy.binds.push([path.join(sandboxTmp, "shm"), "/dev/shm"]);
+        policy.rwPaths.push("/dev/shm");
+      }
+      if (named && existsSync("/tmp")) keepTemp = openTemp(named, policy, sandboxTmp, workTmp);
+      if (!policy.binds?.some(([, at]) => at === "/tmp")) cmdArgs = heredocFiles(cmdArgs, workTmp);
     } catch (err) {
-      return {
-        status: 126,
-        stdout: "",
-        stderr: `${fallbackWarning}sandbox-run: ${err?.message || "invalid sandbox policy"}\n`,
-        sandboxed: true,
-        mechanism: caps.mechanism,
-        abi: caps.abi,
-        unshareNet: useUnshareNet,
-        ephemeral,
-        ro,
-      };
+      return blocked(err?.message || "invalid sandbox policy", outcome);
     }
 
-    if (caps.mechanism === "darwin-seatbelt") {
-      const sbFile = path.join(sandboxTmp, ".seatbelt.sb");
-      writeFileSync(sbFile, buildSeatbeltProfile(policy), { encoding: "utf8", mode: 0o644 });
-      const res = spawnSync("sandbox-exec", ["-f", sbFile, ...cmdArgs], {
-        cwd: policy.cwd,
-        encoding: "utf8",
-        stdio: options.stdio ?? "pipe",
-        timeout: options.timeout ?? 60_000,
-        env,
-      });
-      return applySandboxOutputCap({
-        status: res.status ?? 1,
-        stdout: res.stdout ?? "",
-        stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}${scratchListOnlyHint(policy, res.status)}`,
-        sandboxed: true,
-        mechanism: "darwin-seatbelt",
-        signal: res.signal ?? null,
-        abi: 0,
-        unshareNet: false,
-        netRegistry: netRegistryMode,
-        ephemeral,
-        ro,
-      }, options, root);
-    }
-
-    const policyFile = path.join(sandboxTmp, ".policy.json");
-    writeFileSync(policyFile, JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
-    const viaNetns = netRegistryMode === "linux-netns";
-    const runnerBin = useUnshareNet || viaNetns ? "unshare" : "python3";
-    const runnerArgs = viaNetns
-      ? ["-Unpf", "-r", "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
-      : useUnshareNet
-        ? [...unshareFlags(caps), "python3", "-c", LANDLOCK_LAUNCHER_PY, policyFile]
-        : ["-c", LANDLOCK_LAUNCHER_PY, policyFile];
-    const res = spawnSync(runnerBin, runnerArgs, {
-      cwd: policy.cwd,
-      encoding: "utf8",
-      stdio: options.stdio ?? "pipe",
-      timeout: options.timeout ?? 60_000,
-      env,
-    });
-    const sandboxMode = viaNetns
-      ? "landlock+netns-registry"
-      : useUnshareNet
-      ? "landlock+unshare"
-      : nestedUnshareFallback
-        ? `landlock-abi${caps.abi}-nested-fallback`
-        : `landlock-abi${caps.abi}`;
-    return applySandboxOutputCap({
-      status: res.status ?? 1,
-      stdout: res.stdout ?? "",
-      stderr: options.stdio === "inherit" ? (res.stderr ?? "") : `${fallbackWarning}${res.stderr ?? ""}${scratchListOnlyHint(policy, res.status)}`,
-      sandboxed: true,
-      mechanism: "linux-landlock",
-      sandboxMode,
-      nestedUnshareFallback,
-      abi: caps.abi,
-      unshareNet: useUnshareNet,
-      netRegistry: netRegistryMode,
-      ephemeral,
-      ro,
-    }, options, root);
+    const policyFile = path.join(sandboxTmp, ".policy"), seatbelt = caps.mechanism === "darwin-seatbelt";
+    writeFileSync(policyFile, seatbelt ? buildSeatbeltProfile(policy) : JSON.stringify({ ...policy, cmd: cmdArgs }), { encoding: "utf8", mode: 0o644 });
+    const namespaces = viaNetns ? ["-Unpf", "-r"] : useUnshareNet ? unshareFlags(caps, settled) : null;
+    const launcher = [hostTool("python3", root), ...PYTHON_FLAGS, LANDLOCK_LAUNCHER_PY, policyFile];
+    const res = start(seatbelt ? [hostTool("sandbox-exec", root), "-f", policyFile, ...cmdArgs] : namespaces ? [hostTool("unshare", root), ...namespaces, ...launcher] : launcher, policy.cwd);
+    const sandboxMode = viaNetns ? "landlock+netns-registry" : useUnshareNet ? "landlock+unshare" : `landlock-abi${caps.abi}${nestedUnshareFallback ? "-nested-fallback" : ""}`;
+    return report(res, keepTemp() + scratchListOnlyHint(policy, res.status), { netRegistry: netRegistryMode, ...(seatbelt ? {} : { sandboxMode, nestedUnshareFallback }) });
   } finally {
     if (registry) { try { registry.child.kill(); } catch {} }
+    for (const entry of policy?.made ?? []) try { dropUnwritten(entry); } catch {}
     rmSync(sandboxTmp, { recursive: true, force: true });
   }
 }
@@ -1942,10 +2005,37 @@ export function runInSandbox(cmdArgs, options = {}) {
 export function registryModeFor(caps = sandboxCapabilities()) {
   if (caps.mechanism === "darwin-seatbelt") return "darwin-seatbelt";
   if (caps.mechanism === "linux-landlock" && caps.unshareNet) {
-    const probe = spawnSync("unshare", ["-Unpf", "-r", "true"], { encoding: "utf8", timeout: 3000 });
+    const probe = spawnSync(hostTool("unshare"), ["-Unpf", "-r", "true"], { encoding: "utf8", timeout: 3000 });
     if (probe.status === 0) return "linux-netns";
   }
   return "off";
+}
+
+const FLAGS = new Map(Object.entries({
+  "--check": "checkOnly", "--no-net": "noNet", "--no-net-if-supported": "noNetIfSupported", "--unshare-net": "unshareNet", "--net-registry": "netRegistry", "--ephemeral": "ephemeral",
+  "--read-only": "ro", "--strict-kernel": "strictKernel", "--allow-unsandboxed": "allowUnsandboxed", "--no-truncate": "noTruncate",
+}));
+
+/** The options of a runner call and its command (`cmd`), or `{ error }`. The host sets the time limit, so there is none here. */
+export function parseCommandLine(argv) {
+  const out = { root: process.cwd(), extraRo: [], extraRw: [], timeout: 0, cmd: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const [, flag, inline] = /^(--(?:root|ro|rw|max-output))=(.*)$/s.exec(argv[i]) ?? [null, argv[i]];
+    if (FLAGS.has(flag)) { out[FLAGS.get(flag)] = true; continue; }
+    if (!/^--(?:root|ro|rw|max-output)$/.test(flag)) { out.cmd = argv.slice(flag === "--" ? i + 1 : i); break; }
+    const value = inline ?? argv[i + 1];
+    if (flag === "--ro" && inline === undefined && (value === undefined || value === "--" || SANDBOX_FLAG_RE.test(value))) { out.ro = true; continue; }
+    if (value === undefined) return { error: `missing value for ${flag}` };
+    if (inline === undefined) i++;
+    if (flag === "--root") out.root = path.resolve(value);
+    else if (flag === "--ro") out.extraRo.push(value);
+    else if (flag === "--rw") out.extraRw.push(value);
+    else {
+      out.maxOutputChars = value.trim() ? Number(value) : Number.NaN;
+      if (!Number.isInteger(out.maxOutputChars) || out.maxOutputChars < MIN_MAX_OUTPUT_CHARS) return { error: `invalid --max-output value '${value}' (must be integer >= ${MIN_MAX_OUTPUT_CHARS})` };
+    }
+  }
+  return out;
 }
 
 const IS_MAIN = import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href);
@@ -1957,86 +2047,13 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
   }
   serveRegistryProxy(process.argv[3], process.argv[4]);
 } else if (IS_MAIN) {
-  const args = process.argv.slice(2);
-  let root = process.cwd();
-  let noNet = false;
-  let noNetIfSupported = false;
-  let netRegistry = false;
-  let unshareNet = false;
-  let ephemeral = false;
-  let ro = false;
-  let allowUnsandboxed = false;
-  let strictKernel = false;
-  let checkOnly = false;
-  let maxOutputChars = null;
-  let noTruncate = false;
-  const extraRo = [];
-  const extraRw = [];
-  const cmd = [];
-
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") { cmd.push(...args.slice(i + 1)); break; }
-    if (a === "--check") { checkOnly = true; continue; }
-    if (a === "--no-net") { noNet = true; continue; }
-    if (a === "--no-net-if-supported") { noNetIfSupported = true; continue; }
-    if (a === "--unshare-net") { unshareNet = true; continue; }
-    if (a === "--net-registry") { netRegistry = true; continue; }
-    if (a === "--ephemeral") { ephemeral = true; continue; }
-    if (a === "--read-only") { ro = true; continue; }
-    if (a === "--strict-kernel") { strictKernel = true; continue; }
-    if (a === "--allow-unsandboxed") { allowUnsandboxed = true; continue; }
-    if (a === "--no-truncate") { noTruncate = true; continue; }
-    const eq = /^--(root|ro|rw|max-output)=(.*)$/.exec(a);
-    if (eq) {
-      if (eq[1] === "root") root = path.resolve(eq[2]);
-      else if (eq[1] === "ro") extraRo.push(eq[2]);
-      else if (eq[1] === "rw") extraRw.push(eq[2]);
-      else {
-        const s = String(eq[2]).trim();
-        const n = s ? Number(s) : Number.NaN;
-        if (!Number.isInteger(n) || n < MIN_MAX_OUTPUT_CHARS) {
-          console.error(`sandbox-run: invalid --max-output value '${eq[2]}' (must be integer >= ${MIN_MAX_OUTPUT_CHARS})`);
-          process.exit(2);
-        }
-        maxOutputChars = n;
-      }
-      continue;
-    }
-    if (a === "--ro") {
-      const next = args[i + 1];
-      if (next === undefined || next === "--" || SANDBOX_FLAG_RE.test(next)) {
-        ro = true;
-      } else {
-        extraRo.push(args[++i]);
-      }
-      continue;
-    }
-    if (a === "--root" || a === "--rw" || a === "--max-output") {
-      if (i + 1 >= args.length) {
-        console.error(`sandbox-run: missing value for ${a}`);
-        process.exit(2);
-      }
-      const val = args[++i];
-      if (a === "--root") root = path.resolve(val);
-      else if (a === "--rw") extraRw.push(val);
-      else {
-        const s = String(val).trim();
-        const n = s ? Number(s) : Number.NaN;
-        if (!Number.isInteger(n) || n < MIN_MAX_OUTPUT_CHARS) {
-          console.error(`sandbox-run: invalid --max-output value '${val}' (must be integer >= ${MIN_MAX_OUTPUT_CHARS})`);
-          process.exit(2);
-        }
-        maxOutputChars = n;
-      }
-      continue;
-    }
-    cmd.push(...args.slice(i));
-    break;
+  const { cmd, error, checkOnly, ...options } = parseCommandLine(process.argv.slice(2));
+  if (error) {
+    console.error(`sandbox-run: ${error}`);
+    process.exit(2);
   }
-
   if (checkOnly) {
-    const caps = sandboxCapabilities({ strictKernel });
+    const caps = sandboxCapabilities({ strictKernel: options.strictKernel });
     console.log(JSON.stringify(caps, null, 2));
     process.exit(caps.supported ? 0 : 126);
   }
@@ -2044,26 +2061,8 @@ if (IS_MAIN && process.argv[2] === "--serve-registry-proxy") {
     console.error("Usage: node scripts/sandbox-run.mjs [--check] [--strict-kernel] [--root <dir>] [--no-net] [--no-net-if-supported] [--net-registry] [--unshare-net] [--ephemeral] [--ro] [--ro <dir>] [--rw <dir>] [--max-output <chars>] [--no-truncate] -- <cmd> [args...]");
     process.exit(2);
   }
-  const usePipe = !noTruncate && maxOutputChars !== null;
-  const r = runInSandbox(cmd, {
-    root,
-    noNet,
-    noNetIfSupported,
-    netRegistry,
-    unshareNet,
-    ephemeral,
-    ro,
-    extraRo,
-    extraRw,
-    allowUnsandboxed,
-    strictKernel,
-    ...(usePipe ? { maxOutputChars, stdio: "pipe" } : { noTruncate, stdio: "inherit" }),
-  });
-  if (usePipe) {
-    if (r.stdout) process.stdout.write(r.stdout);
-    if (r.stderr) process.stderr.write(r.stderr);
-  } else if (r.status === 126 && r.stderr) {
-    process.stderr.write(r.stderr);
-  }
+  const r = runInSandbox(cmd, { ...options, stdio: !options.noTruncate && options.maxOutputChars ? "pipe" : "inherit" });
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
   process.exit(r.status);
 }

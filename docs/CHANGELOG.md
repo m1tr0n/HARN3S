@@ -1,5 +1,67 @@
 # Changelog
 
+## [Unreleased] - loops run in the sandbox, harmless commands pass (2026-12-23)
+### Fixed
+- Linux and macOS: a one-line loop, condition, block or brace list (`for f in src/*.js; do …; done`, `if [ -f x ]; then …; fi`, `mkdir -p src/{a,b}`) runs in the OS sandbox instead of being refused. One that calls the network, writes to the project's `.git`, looks at other processes or waits for a file outside the project is refused with advice, because it cannot work there. Functions and `case` stay refused, and so does all of it on Windows and in the PowerShell tool.
+- `PYTHONPATH` may name folders of the project, and `NODE_OPTIONS` may hold limits and compatibility flags such as `--max-old-space-size=4096`. Python and scripts started with such a `PYTHONPATH` run in the sandbox; `python -m pytest`, `pytest` and `python -m unittest` run as before.
+- `find . -not -path '*/.*'`, `grep --exclude=.env` and `[ -f .env ]` no longer count as reading a secret file.
+- Write and Edit may put a file into the scratchpad folder Claude Code makes for the session.
+- Arithmetic with variables (`$((i+1))`) is not refused in a command that runs in the sandbox.
+- A variable that a subshell or a skipped command may have set is known again once it is set again: `(b=node); b=bun; $b --version`.
+- `cd "$D" && grep -rn x .`: a search or an archive of a folder that only the running command knows goes to the sandbox. The guard failed on such a command and refused it.
+### Security
+- Brace lists are read as bash reads them, in arrays and behind a `{}` inside a word too, and every word of a loop is judged like the same command written out.
+- The command guard answers in 8 seconds at most, whatever the text holds, and refuses what it could not read in that time. A host waits 10 or 15 seconds and then runs the command without an answer; some long texts took longer.
+- The text of a here-string is judged as what it is for the program that gets it: `xargs` puts its words or lines into the command it starts, `rsync --files-from=-` and `git add --pathspec-from-file=-` take file names from it. Programs that only copy it are not refused over it: `cat >> .gitignore <<< .env`.
+
+## [Unreleased] - the sandbox gives a command the files it names (2026-12-23)
+### Fixed
+- A sandboxed command can write a new file it names (`>`, `tee`, `touch`, `cp`, `mkdir -p`) in the repository root and in other folders that hold protected or secret files: `cat > repro.py <<'EOF' … && python3 repro.py` works.
+- Linux: the sandbox has a `/tmp` and a `/dev/shm` of its own. What the command names under `/tmp` is there under the same name and may be changed, a file with the folder around it, so a script kept in `/tmp` runs. What the command leaves there without naming it is dropped, and a line says so. Python's `multiprocessing` works.
+- Linux: a server and its client in one command reach each other over loopback, and nothing outside.
+- macOS and other places without a `/tmp` of its own: a command with a heredoc works with bash 3.2, which wanted to write the text to the closed `/tmp`.
+- `scripts/sandbox-run.mjs` sets no time limit on the command line; where `unshare` does not work it ended a command after 60 seconds without a word. A limit that a caller of `runInSandbox` sets now ends the command everywhere, and a line says so.
+- Two files a command names in a new folder under `/tmp` are both kept; only the first was.
+- `ls` and other programs that list a folder work in a workspace that lies behind a link.
+### Security
+- The programs the sandbox itself starts take no code from the workspace: Python runs isolated, and `python3`, `unshare` and `sandbox-exec` are looked up outside it.
+- A folder that cannot be read counts as closed, not as empty.
+- The sandbox opens, fills and cleans up the folders it has checked, also when another command puts a link in the place of one while it starts.
+- Without a kernel sandbox, the script behind `env -S`, `timeout` and other wrappers is scanned as well.
+### Changed
+- A command in the sandbox starts about 20 ms later (median 190 ms instead of 171 ms on the Linux test machine).
+
+## [Unreleased] - the command guard reads a command as its shell does (2026-12-22)
+### Fixed
+- Harmless commands are no longer refused over the words in a comment or a heredoc (`ls # note; if needed`, a commit message with `don't`), over `\"` in a double-quoted string (the Bash tool's text is not read with PowerShell quoting any more), over `[[ -n $a && $b == c ]]`, or over `grep '>' AGENTS.md`.
+- Usual forms that the first version of this reading refused or confined pass again (2026-12-23): `IFS=$'\n' read …`, `"${x//$'\n'/ }"`, `$'\033[0m'text`, `tmp=$(mktemp); cat "$tmp"`, `x="docker compose -f $f"; $x ps`, `xargs -I{} cp {} b`, `find … -exec sh -c 'head "$1"' _ {} \;`. `rm -rf "$x"` with an empty `x` is no longer refused, because an empty name is no folder.
+### Security
+- `$PWD`, `$(pwd)` and `~+` are read as the folder the command is in, a redirection without a program is judged like one with a program, and the action of a trap is read with the values its variables have at the end as well (2026-12-23).
+- Comments, nested quotes, heredocs, joined lines, redirections, assignments, file patterns and aliases are read as bash (5.2, 5.1 and 3.2), zsh and dash read them, and the text of the PowerShell tool as PowerShell does. Text on which these shells disagree is refused.
+- Values are put in the place of variables as the shell does it (arrays, `$1`, `$@`, defaults, the words of `$(echo …)`), and a command is judged with every value its text gave them; more than 150 combinations are refused. Next to a git command or a write to a protected file an unknown value is also read as empty: `git push origin "$BRANCH:refs/heads/a"` is refused, because an empty `BRANCH` deletes the branch.
+- The rules about Docker volumes and database resets see the values of variables too (`x=down; docker compose $x -v`).
+- The commands that `xargs`, `find -exec` and `-ok`, `env -S` and `bash -c` start are read with their words as they stand. The rule about `xargs git reset` and the like holds with options in front of the subcommand and through a shell as well (2026-12-23).
+- Options of git are read as git reads them, shortened long options and `--config-env` included. A git subcommand computed at run time is refused.
+- On Windows an unquoted path with backslashes (`echo x > docs\PROTECTED.txt`) is judged as the path it means as well as the one bash makes of it (2026-12-23).
+### Changed
+- The tables and glob helpers that only `core.mjs` uses moved there from `shell-parser.mjs`, which is now as long as a file here may be. The unused export `writeRefusalFor` of `core.mjs` is gone.
+- The Bash guard takes about 3 ms longer for each command than the version before (median 40 ms over a bare `node` start instead of 37 ms on the Linux test machine, 2026-12-23).
+### Tests
+- `tests/fixtures/shell-reading.json`: 707 commands that a real shell runs as a destructive git command, and 51 that look like one and are not.
+
+## [Unreleased] - Codex on a live host (2026-12-22)
+### Fixed
+- `apply_patch` edits in Codex work: the adapter reads the patch from `tool_input.command`, the field Codex sends. Before, every edit was refused.
+- From Codex 0.145 on Linux and macOS a command that needs the OS sandbox runs in it, with the usual note, instead of being refused with a rerun recipe. Older versions run the original command whatever a hook returns, so they keep the refusal; the version is read from the session file.
+- The front matter of the `agentic-tdd` skill is valid YAML again; Codex 0.128 did not load the skill.
+### Security
+- The names in a Codex patch are resolved from the folder Codex resolves them from, not from the repository root, and header lines are read as Codex reads them.
+- A shell command that runs `apply_patch` passes only as `apply_patch <<'EOF'` … `EOF`, alone or after `cd dir &&`, and by the files it changes; every other form is refused with that form as the advice.
+
+## [Unreleased] - two test files join `npm test` (2026-12-22)
+### Fixed
+- `tests/optimizer-round-2026-12-20.test.mjs` and `tests/node26-tla-compat.test.mjs` were missing from the `test` script in `package.json`, so neither `npm run verify` nor CI ran them (8 tests).
+
 ## [Unreleased] - Node 26.15 TLA sibling import fix (2026-12-21)
 ### Fixed
 - Replaced dynamic top-level `await import(SYNC_URL)` in `scripts/adopt.mjs` with static `import { CLAUDE_AGENT_FILES, PROJECT_SCRIPTS, UNIVERSAL_SKILLS, addMissingProtected, resolveRepoDir } from "./harness-sync.mjs"`, and dynamic top-level `await import(INCIDENT_URL)` in `scripts/harness-sync.mjs` with static `import { listIncidents, machineHash, recordIncident, scanTextForPrivacyLeaks } from "./harness-incident.mjs"`, eliminating the Node 26.15.0 TDZ crash `ReferenceError: Cannot access 'CLAUDE_AGENT_FILES' before initialization` in `tests/audit-fixes.test.mjs` (`compat (26)`).

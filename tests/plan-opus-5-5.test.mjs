@@ -12,7 +12,7 @@ import { appendHookAudit, readHookAudit, resolveAuditDir, resolveStateDir, track
 import { LEARNED_HINTS, LEARNED_MAX, LEARNED_MAX_CHARS, LEARNED_RETIRE_AFTER, LEARNED_WINDOW, learnedFactsFrom, learnedFactsNote, recentRefusalSessions } from "../harness/global/learned.mjs";
 import { evaluateCriticGate, lastCommitMs } from "../harness/global/critic-gate.mjs";
 import { decide as decideDocs } from "../.claude/hooks/guard-docs.mjs";
-import { decide as decideBash, evaluate as evaluateBash, sandboxNote, sandboxNoteOnce } from "../.claude/hooks/guard-bash.mjs";
+import { decide as decideBash, evaluate as evaluateBash, foreignCodeDestination, sandboxNote, sandboxNoteOnce } from "../.claude/hooks/guard-bash.mjs";
 import { evaluate as evaluateAfterBash } from "../.claude/hooks/after-bash.mjs";
 import { evaluate as evaluateAfterDocs, newFailingLines } from "../.claude/hooks/after-docs.mjs";
 import { blockerOf, evaluate as evaluateStop } from "../.claude/hooks/stop-checks.mjs";
@@ -24,7 +24,7 @@ import { createUniversalChecks } from "../scripts/rules-check.mjs";
 import { HOOK_P95_BUDGET_MS, TOKEN_SESSIONS, cacheReadShare, claudeProjectDir, formatTokenReport, mineTrajectory, sessionTokenReport, transcriptTokenUsage } from "../scripts/harness-metrics.mjs";
 import { decontaminateHeldoutRepo, extractHeldoutSignatures, pathWithin } from "../scripts/harness-sync.mjs";
 import { AA_MIN_RUNS, LATENCY_METRICS, aaBand, bandMismatch, compareToBand, isolateHarnessHome, machineTag, processLatencyOk, runNoiseBand } from "../scripts/ab-benchmark.mjs";
-import { foreignCodeDestination, sandboxRequirementFor } from "../harness/global/core.mjs";
+import { sandboxRequirementFor } from "../harness/global/core.mjs";
 import { agentConfigProblems, failingOf, instructionBoosters, prepareChecks } from "../scripts/rules-check.mjs";
 import { HOSTS, coverageMatrix, hostCoverage, toolKind } from "../harness/global/host-events.mjs";
 import { scanTestErosion as scanErosion } from "../scripts/floor-guard.mjs";

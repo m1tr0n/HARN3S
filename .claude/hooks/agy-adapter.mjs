@@ -199,8 +199,11 @@ export function toClaudeInput(hook, payload) {
 
 const PRE_TOOL = new Set(["guard-bash", "guard-docs", "guard-read"]);
 
-/** The existing hook's answer → Antigravity's contract for that event. */
-export function toAgyOutput(hook, child) {
+/**
+ * The existing hook's answer → Antigravity's contract for that event. With `rewrite` (the host runs the command a
+ * hook returns; DECISIONS 2026-12-22) a command that needs the sandbox comes back with its wrapper, not as a refusal.
+ */
+export function toAgyOutput(hook, child, { rewrite = false } = {}) {
   let out = child.output ?? {};
   if (!child.output && child.stdout) {
     try {
@@ -217,7 +220,9 @@ export function toAgyOutput(hook, child) {
       const specific = out?.hookSpecificOutput;
       if (specific?.permissionDecision === "deny") return deny(specific.permissionDecisionReason ?? "Refused by " + hook);
       if (hook === "guard-bash" && specific?.updatedInput?.command) {
-        return deny(`${specific.permissionDecisionReason ?? "Sandboxed by harness"}. Rerun using: ${specific.updatedInput.command}`);
+        const reason = specific.permissionDecisionReason ?? "Sandboxed by harness";
+        if (rewrite) return { decision: "sandbox", reason, command: specific.updatedInput.command, note: specific.additionalContext };
+        return deny(`${reason}. Rerun using: ${specific.updatedInput.command}`);
       }
       return allow;
     }
@@ -323,7 +328,7 @@ function settings(root = ROOT) {
   }
 }
 
-export function handle(hook, raw) {
+export function handle(hook, raw, { rewrite = false } = {}) {
   const t0 = performance.now();
   const isPre = PRE_TOOL.has(hook);
   const envSub = process.env.HARNESS_ACTOR === "sub";
@@ -394,7 +399,7 @@ export function handle(hook, raw) {
     if (hook === "handoff" && isStartOrInvocation(payload) && !firstCallOf(payload?.conversationId, hook, activeRoot)) return {};
 
     const child = runHook(hook, toClaudeInput(hook, payload), activeRoot);
-    let agyOut = toAgyOutput(hook, child);
+    let agyOut = toAgyOutput(hook, child, { rewrite });
 
     let decision = "allow";
     let reason = "";
