@@ -25,6 +25,7 @@
 - `foreignCodeDestination` moved from `harness/global/core.mjs` to `.claude/hooks/guard-bash.mjs`, its only user.
 ### Tests
 - 16 tests, one for each kind of command, with refused, confined and allowed forms: 14 in a new file, `tests/command-spellings.test.mjs`, and two in `tests/review-2026-12-22.test.mjs` that open real sockets and hard links in the running sandbox.
+- The speed test in `tests/command-spellings.test.mjs` no longer depends on the disk of the machine: the same commit had passed once and failed twice on Windows in CI. The disk answers from memory there, the limit of 4 seconds is unchanged, and the test now also counts how often the guard asks the disk: at most four times for each word.
 
 ## [Unreleased] - loops run in the sandbox, harmless commands pass (2026-12-23)
 ### Fixed

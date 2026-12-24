@@ -2,7 +2,8 @@
 import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
@@ -287,15 +288,30 @@ describe("Another spelling of a refused or confined command gets the same answer
     }
   });
 
-  it("stays fast on long texts of these kinds", () => {
+  it("stays fast on long texts of these kinds", (t) => {
     const many = (text, count = 6_000) => Array.from({ length: count }, () => text).join(" ");
+    // The guard asks the disk about every path word. That time belongs to the machine, so the answers come from memory here and the questions are counted.
+    const disk = { lstatSync: fs.lstatSync, realpathSync: fs.realpathSync }, use = (functions) => { Object.assign(fs, functions); syncBuiltinESMExports(); };
+    let asked = 0;
+    const fromMemory = (real, known = new Map()) => Object.assign((...args) => {
+      const key = JSON.stringify(args);
+      asked++;
+      if (!known.has(key)) try { known.set(key, { found: real(...args) }); } catch (error) { known.set(key, { error }); }
+      const { found, error } = known.get(key);
+      if (error) throw error;
+      return found;
+    }, real);
+    t.after(() => use(disk));
+    use({ lstatSync: fromMemory(disk.lstatSync), realpathSync: fromMemory(disk.realpathSync) });
     for (const command of [
       `docker ${many("-a x")} volume rm`, `docker compose ${many("--a $b")} down ${many("-v")}`, `kubectl ${many("-n x")} delete ns a`, `JAVA_TOOL_OPTIONS='${many("-Xmx1g @")}' java A`, `echo ${many("a")} | xargs -n1 rm`, `echo ${many("a")} | xargs -I{} git add {}`, `printf '${many("%s", 200)}' ${many("a")} | xargs git add`,
       `printf '%s${"x".repeat(30_000)}' ${many("a", 9_000)} | xargs git add`, `git rebase ${many("-x ls", 4_000)}`, `cp -r ${many("~/.a*")} a`, `find ${many("a")} -exec cat {} +`, `find . ${many("-name a")} -exec cat {} +`, `find . ${many("\\(")} -name a -exec cat {} +`, `find . ${many("-name '*a' -o")} -name b -exec rm {} +`, `find . -regex '${".*".repeat(40)}x' -exec cat {} +`, `sed ${many("-e x")} a`, `perl ${many("-w")} a`, `unshare ${many("-r")} ls`, ...["cat ", "rm docs/", "cp -r ~/."].map((text) => `${text}${"*".repeat(60)}x a`), `cat <<EOF\n${many("\\$A_KEY")}\nEOF`,
     ]) {
+      asked = 0;
       const t0 = Date.now();
       answer(command, "Bash", { platform: "linux" }, plain);
       assert.ok(Date.now() - t0 < 4_000, `${command.slice(0, 30)}: ${Date.now() - t0} ms`);
+      assert.ok(asked <= 100 + 4 * command.split(" ").length, `${command.slice(0, 30)}: ${asked} questions to the disk`);
     }
     // A name so long that trying every place for every star of a pattern takes many seconds.
     const long = project("long", { "docs/PROTECTED.txt": "docs/the-name-of-a-protected-file.md\n" }), t0 = Date.now();
