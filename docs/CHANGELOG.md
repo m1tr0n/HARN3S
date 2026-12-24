@@ -21,7 +21,7 @@
 - A command in the sandbox starts 4 to 7 ms later on the Linux test machine; a decision of the guard takes as long as before.
 - `foreignCodeDestination` moved from `harness/global/core.mjs` to `.claude/hooks/guard-bash.mjs`, its only user.
 ### Tests
-- 14 tests in `tests/review-2026-12-22.test.mjs`, one for each kind of command, with refused, confined and allowed forms; two of them open real sockets and hard links in the running sandbox.
+- 14 tests, one for each kind of command, with refused, confined and allowed forms: 12 in a new file, `tests/command-spellings.test.mjs`, and two in `tests/review-2026-12-22.test.mjs` that open real sockets and hard links in the running sandbox.
 
 ## [Unreleased] - loops run in the sandbox, harmless commands pass (2026-12-23)
 ### Fixed
@@ -34,6 +34,8 @@
 - `cd "$D" && grep -rn x .`: a search or an archive of a folder that only the running command knows goes to the sandbox. The guard failed on such a command and refused it.
 ### Security
 - Brace lists are read as bash reads them, in arrays and behind a `{}` inside a word too, and every word of a loop is judged like the same command written out.
+- The command guard answers in 8 seconds at most, whatever the text holds, and refuses what it could not read in that time. A host waits 10 or 15 seconds and then runs the command without an answer; some long texts took longer.
+- The text of a here-string is judged as what it is for the program that gets it: `xargs` puts its words or lines into the command it starts, `rsync --files-from=-` and `git add --pathspec-from-file=-` take file names from it. Programs that only copy it are not refused over it: `cat >> .gitignore <<< .env`.
 
 ## [Unreleased] - the sandbox gives a command the files it names (2026-12-23)
 ### Fixed
@@ -42,9 +44,12 @@
 - Linux: a server and its client in one command reach each other over loopback, and nothing outside.
 - macOS and other places without a `/tmp` of its own: a command with a heredoc works with bash 3.2, which wanted to write the text to the closed `/tmp`.
 - `scripts/sandbox-run.mjs` sets no time limit on the command line; where `unshare` does not work it ended a command after 60 seconds without a word. A limit that a caller of `runInSandbox` sets now ends the command everywhere, and a line says so.
+- Two files a command names in a new folder under `/tmp` are both kept; only the first was.
+- `ls` and other programs that list a folder work in a workspace that lies behind a link.
 ### Security
 - The programs the sandbox itself starts take no code from the workspace: Python runs isolated, and `python3`, `unshare` and `sandbox-exec` are looked up outside it.
 - A folder that cannot be read counts as closed, not as empty.
+- The sandbox opens, fills and cleans up the folders it has checked, also when another command puts a link in the place of one while it starts.
 - Without a kernel sandbox, the script behind `env -S`, `timeout` and other wrappers is scanned as well.
 ### Changed
 - A command in the sandbox starts about 20 ms later (median 190 ms instead of 171 ms on the Linux test machine).

@@ -21,8 +21,9 @@ import {
   sandboxRequirementFor,
   sandboxWrapDisabled,
   sandboxWrapDisabledReason,
+  tooComplexReason,
 } from "../../harness/global/core.mjs";
-import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, gitCommandOf, read, redirectionAt, visitCommand } from "../../harness/global/shell-parser.mjs";
+import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, gitCommandOf, read, redirectionAt, visitCommand, within } from "../../harness/global/shell-parser.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -360,15 +361,29 @@ function hiddenBySandbox(command, root, cwd = root) {
   return found.sleeps && found.file ? why(found.file, "is outside the project", "wait for a file under .scratch/") : null;
 }
 
+const callOf = (payload) => ({
+  command: String(payload?.tool_input?.command ?? ""),
+  sessionId: payload?.session_id || payload?.conversationId || "default",
+  shell: payload?.shell || "claude-code",
+  tool: String(payload?.tool_name || "Bash"),
+});
+/** The longest a decision may take. A host gives the hook 10 or 15 seconds and then runs the command without an answer. */
+const DECISION_MS = 8000;
+
 /**
  * Pure synchronous Query function (Command-Query Separation).
- * Computes the guard verdict with zero disk/audit/anomaly side effects.
+ * Computes the guard verdict with zero disk/audit/anomaly side effects. `opts` (tests): `platform`, `limitMs`.
  */
-export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
-  const sessionId = payload?.session_id || payload?.conversationId || "default";
-  const shell = payload?.shell || "claude-code";
-  const tool = String(payload?.tool_name || "Bash");
-  const command = String(payload?.tool_input?.command ?? "");
+export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
+  return within(opts.limitMs ?? DECISION_MS, () => judge(payload, root, opts), () => {
+    const rawReason = tooComplexReason("time");
+    return { decision: "deny", status: 0, ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: reasonFor(rawReason), rawReason, ...callOf(payload) };
+  });
+}
+
+/** The verdict of `decide`, without its limit of time. */
+function judge(payload, root, _opts) {
+  const { command, sessionId, shell, tool } = callOf(payload);
   if (!command.trim()) {
     return {
       decision: "allow",
@@ -504,7 +519,7 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
 /**
  * Where a command puts third-party code inside the workspace `root`: the workspace-relative folder that `git clone`,
  * `gh repo clone`, `tar` extraction or `unzip` writes, or null. Claude Code loads a `CLAUDE.md` found inside the
- * project as instructions, so guard-bash adds a note (not a refusal: vendoring and tests clone into the tree).
+ * project as instructions, so the guard adds a note (not a refusal: vendoring and tests clone into the tree).
  */
 export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
   // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.

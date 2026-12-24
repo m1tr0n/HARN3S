@@ -9,8 +9,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, EACH, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, JS_EVAL_BINS, operandAt, PARSE_LIMITS, parseCmdCli,
-  parsePowerShellCli, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
+  findDynamicArithmetic, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, hereStringsOf, INPUT, isPureNumericArith, JS_EVAL_BINS, operandAt, PARSE_LIMITS, parseCmdCli,
+  parsePowerShellCli, read, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
   visitCommand, withoutSingleQuoted,
 } from "./shell-parser.mjs";
 
@@ -568,7 +568,7 @@ function atCwd(token, cwd) {
  * A protected path that a download, clone, unpack or sync tool writes, judged by `hitAt(token, dir)`. When the tool
  * writes into its working directory, that directory is judged by the home rules.
  */
-function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
+function toolWriteHit(bin, args, hitAt, joinedHit, cwd, texts = []) {
   const valuesOf = (shorts, longs, words = args) => {
     const out = [];
     for (let i = 0; i < words.length; i++) {
@@ -609,7 +609,9 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd) {
     const pos = args.filter((a) => !a.startsWith("-"));
     const dst = pos.length >= 2 ? pos[pos.length - 1] : null;
     if (!dst || (/^[^/\\]*:/.test(dst) && !/^[a-zA-Z]:[\\/]/.test(dst))) return null; // host:path writes elsewhere
-    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || bulkHomeDirHit(dst, cwd);
+    // `rsync --files-from=-` writes each file a here-string names under the same name there.
+    const listed = texts.flatMap((text) => text.split("\n")).map((name) => name.trim() && hitAt(`${dst}/${name.trim()}`, cwd)).find(Boolean);
+    return hitAt(dst, cwd) || joinedHit(dst, pos.slice(0, -1)) || listed || bulkHomeDirHit(dst, cwd);
   }
   if (bin === "git") {
     const git = readGitCommand(args, cwd), sub = git.args[0], words = git.args.slice(1).map(wholeGitOption), named = words.filter((a) => !a.startsWith("-"));
@@ -729,7 +731,7 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
       return hitOf(d === "." ? sb : `${d}/${sb}`);
     }).find(Boolean) ?? null;
   };
-  const toolHit = toolWriteHit(bin, args, hitAt, joinedHit, cwd);
+  const toolHit = toolWriteHit(bin, args, hitAt, joinedHit, cwd, hereStringsOf(tokens));
   if (toolHit) return toolHit;
   if (bin === "cp" || bin === "install" || bin === "ln" || bin === "mv") {
     const { targetDir, positional } = parseCopyTargets(args);
@@ -1061,6 +1063,8 @@ function checkFindDelete(args) {
   return allSafe ? null : "`find ... -delete` performs unreviewed bulk file deletion outside `/tmp`";
 }
 
+// These copy the text of a here-string or keep it in a variable; to others it may name files (`git add --pathspec-from-file=-`).
+const TEXT_INPUT_BINS = setOf("cat tee read mapfile readarray xargs");
 const SECRET_PRINT_SAFE_BINS = new Set(["echo", "printf"]), SQL_NON_EXEC_BINS = new Set(["git", "echo", "printf", "grep", "rg"]);
 const PRELOAD_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--preload", "--env-file", "--env-file-if-exists"]);
 const INLINE_RUNTIME_RE = /(['"`]\s*[+.]\s*|\s*[+.]\s*['"`]|\$\{|\[\s*['"`]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3}|\b(?:fs|node:fs|child_process|node:child_process|os|sys|pathlib|shutil|subprocess|socket|urllib|requests|http|https|net|dgram|tls|vm|worker_threads|module|builtins|io|codecs|glob|process\.env|process\.mainModule|environ|getenv|require|import|__import__|open|readFile|readFileSync|writeFile|writeFileSync|appendFile|readdir|stat|lstat|unlink|rmSync|mkdir|rename|copyFile|spawn|exec|execSync|execFile|fork|fetch|eval|Function|compile|getattr|globals|locals|vars|chr|ord|fromCharCode|fromCodePoint|atob|btoa|Buffer\.from|base64|fromhex|decode|encode|read_text|read_bytes|write_text|write_bytes|system|qx|File|IO|Dir|ENV|Net|Socket|Deno|Bun)\b)/;
@@ -1269,9 +1273,7 @@ function checkInlineCodeRefusal(code, protectedList, root) {
   const quoted = [];
   for (const m of code.matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
     quoted.push(m[2]);
-    for (const inner of m[2].matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) {
-      quoted.push(inner[2]);
-    }
+    for (const inner of m[2].matchAll(/(['"`])((?:\\.|(?!\1)[^\\\r\n]){1,256})\1/g)) quoted.push(inner[2]);
   }
   if (quoted.some((q) => isSecretPath(deobfuscatePsToken(q)))) return { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ };
   if (/\b(writeFileSync|writeFile|appendFileSync|truncateSync|open(?=\s*\()|unlinkSync|rmSync|renameSync|copyFileSync|remove|unlink|replace|rename|rmtree|write_text|write_bytes|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|OpenWrite|StreamWriter|CreateText|Create|Open|OpenOrCreate|AppendText|Delete|Move|Copy|Replace)\b/.test(code)) {
@@ -1286,7 +1288,7 @@ function checkInlineCodeRefusal(code, protectedList, root) {
 }
 
 /** `loops`: the guard that asks can read loops, conditions, blocks and brace lists. */
-const tooComplexReason = (kind, loops = false) => {
+export const tooComplexReason = (kind, loops = false) => {
   if (kind === "grammar" && loops) return "functions, `case`, `select`, `coproc`, short forms of zsh, and a loop, condition or brace list that is incomplete, very long or part of a redirection are not read in a one-line command; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
   if (kind === "grammar") return "shell control constructs (if/for/while/until/case/select, functions, `!`, `{ … }` blocks, PowerShell script blocks such as `if (…) {…}`, `foreach`, `try`, `% {…}`) are not allowed in a one-line command, because the harness does not read them; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
   if (kind === "ambiguous") return "shells read the quotes, brackets or heredocs of this command in different ways, so the harness cannot tell what runs; close every quote and heredoc in it, or put the logic in a script under .scratch/";
@@ -1297,6 +1299,34 @@ const tooComplexReason = (kind, loops = false) => {
   }[kind] || "an inspection limit";
   return `the command is too complex for the harness to inspect completely (${what}), so it is refused rather than allowed on a partial read; split it into smaller commands`;
 };
+
+function checkParamExpansionArith(body, confined) {
+  // Indirect expansion reads a name from a value, subscript included; only name lists and keys pass.
+  if (body[0] === "!") return /^!(?:[A-Za-z_][A-Za-z0-9_]*(?:[*@]|\[[*@]\])|#)$/.test(body) ? null : "${!name}";
+  // The flag `e` of zsh expands what the value holds, and `P` takes it for the name of a variable.
+  if (/^\([^)]*[eP]/.test(body)) return "${(e)name}";
+  const m = /^#?(?:[A-Za-z_]\w*|\d+|[@*])(\[\s*(?:[@*]|[+-]?\d+)\s*\])?/.exec(body), rest = m ? body.slice(m[0].length) : "";
+  if (/^(?:\[[\s\S]*\])?@P/.test(rest)) return "${var@P}";
+  if (confined || !rest) return null;
+  return rest[0] === "[" ? "${var[…]}" : /^:[^=+?-]/.test(rest) && !isPureNumericArith(rest.slice(1)) ? "${var:offset}" : null;
+}
+
+// The first arithmetic in `text` whose variables bash evaluates as code (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`,
+// `((…))`; DECISIONS 2026-12-15), or null. Numbers are harmless; what stands in a substitution is judged when that is walked.
+// `confined`: the command runs in the sandbox, so arithmetic may take values, but a name or a prompt string still may not.
+function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false, confined = false } = {}) {
+  const str = String(text ?? "");
+  for (const g of read(str, heredocBody ? "body" : "sh").nodes.values()) {
+    if (g.sub) continue;
+    const body = str.slice(g.from, g.to), dynamic = !confined && (g.open || !isPureNumericArith(body));
+    if (g.kind === "$((" && dynamic) return "$(( … ))";
+    if (g.kind === "$[" && dynamic) return "$[ … ]";
+    if (g.kind === "((" && allowCmdArith && dynamic) return "(( … ))";
+    const hit = g.kind === "${" ? checkParamExpansionArith(body, confined) : null;
+    if (hit) return hit;
+  }
+  return null;
+}
 
 const PIPE_CODEC_BINS = setOf("base64 xxd openssl rev gzip"), NET_FETCH_BINS = setOf("curl wget");
 const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
@@ -1394,13 +1424,14 @@ export function classifyCommandRefusal(command, options = {}) {
       // The first operand of grep/sed/awk is a pattern or program, not a path (audit F07).
       const patIdx = patternOperandIndex(bin, args), prints = SECRET_PRINT_SAFE_BINS.has(bin);
       const hasSecretArg = (!prints && args.some((a, i) => i !== sbxIdx && i !== patIdx && isSecretArg(a) && !onlyNames(bin, args, i))) ||
-        redirectionsOf(tokens).some(({ op, target }) => !op.endsWith("<<<") && (!prints || op.includes("<")) && isSecretArg(target));
+        redirectionsOf(tokens).some(({ op, target }) => (op.endsWith("<<<") ? !prints && !TEXT_INPUT_BINS.has(bin) : !prints || op.includes("<")) && isSecretArg(target));
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       const folders = foldersRead(unwrapped, seenCwds);
       if (folders === "secrets") return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: "that folder holds private keys or logins; name the one file in it you need that is not secret, such as ~/.ssh/config, or ask the owner" } };
       if (folders && (options.homeOpen ?? process.platform === "win32")) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: "that folder holds the folders with private keys and logins (~/.ssh, ~/.aws and the like), which the sandbox does not close on this system; name the folder inside it you need" } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
+      if (mode !== "ps") noteDynamicArith(findDynamicArithmeticInText(part, { allowCmdArith: true, confined: options.confined }));
       noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList, mode, confined: options.confined }));
       return null;
     },
@@ -1778,11 +1809,7 @@ export function classifyWriteSyntax(target, root, input = {}) {
       const where = (lines.find((l) => l.startsWith(file)) ?? "").replace(file, rel);
       const what = (lines.find((l) => /^\w*Error\b/.test(l.trim())) ?? "syntax error").trim();
       detail = where ? `${where}: ${what}` : what;
-    } catch {
-      return null;
-    } finally {
-      if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    }
+    } catch { return null; } finally { if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {} }
   }
   return {
     ruleId: REFUSAL_RULES.WRITE_BREAKS_HOOK,
@@ -2007,9 +2034,7 @@ function foldersRead({ bin, args }, cwds) {
 
 /** Audit F25: whether the folders among `words`, which a whole-tree reader names, or else the cwd hold a secret file. */
 function recursiveReadOfSecrets(words, cwd) {
-  const roots = words.map((a) => path.resolve(cwd, homePath(a))).filter((p) => {
-    try { return statSync(p).isDirectory(); } catch { return false; }
-  });
+  const roots = words.map((a) => path.resolve(cwd, homePath(a))).filter((p) => { try { return statSync(p).isDirectory(); } catch { return false; } });
   return (roots.length ? roots : [cwd]).some((r) => treeHasSecret(r));
 }
 
@@ -2190,9 +2215,9 @@ export function sandboxRequirementFor(command, options = {}) {
       if (SCRIPT_INTERPRETER_BINS.has(bin) && redirectsInput(tokens)) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };
       // What `xargs` and `find` put there is a file name or a value, as in `xargs cat`; it may not name the program (`classifyCommandRefusal`).
       const text = part.replaceAll(INPUT, "{}");
-      const shellText = /^(?:eval|trap|alias|emulate)$/.test(bin);
+      const shellText = /^(?:eval|trap|alias|emulate)$/.test(bin), run = programOf(bin, args);
       if (shellText || isInlineEvalCommand(bin, args)) {
-        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(text) : extractBalancedSubshells(text, mode).length > 0 || extractBackticks(text, mode).length > 0 || (!shellText && INLINE_RUNTIME_RE.test(args.join(" ")));
+        const dyn = (bin === "eval" || SHELL_BINS.has(bin)) ? /\$\(|`|[<>]\(/.test(text) : (run.kind === "code" && args.slice(run.at, run.at + 2).some((a) => a.replace(/^-(?:-\w+=|\w+)/, "") === INPUT)) || extractBalancedSubshells(text, mode).length > 0 || extractBackticks(text, mode).length > 0 || (!shellText && INLINE_RUNTIME_RE.test(args.join(" ")));
         if (dyn || args.some((_, i) => Boolean(firstBadVar(unresolvedList?.[argOffset + i])))) return { result: wrap(`dynamic '${bin}' evaluation requires OS sandbox confinement`, argOffset) };
       }
       if (DOTNET_IO_RE.test(part)) return { result: wrap("PowerShell .NET IO invocation requires OS sandbox confinement", argOffset) };
@@ -2211,7 +2236,7 @@ export function sandboxRequirementFor(command, options = {}) {
       if (PS_EXEC_BINS.has(bin)) return { result: wrap(`'${rawBin ?? bin}' runs a command the harness cannot inspect and requires OS sandbox confinement`, 0) };
       // Audit F25: a file name built at run time, or a read of a whole tree, cannot be checked by name.
       // A pipe inside backticks splits the part, so test the raw text; a false hit only means confinement.
-      if (READER_MUTATOR_BINS.has(bin) && /\$\(|`/.test(text)) {
+      if ((READER_MUTATOR_BINS.has(bin) || (bin === "xargs" && hereStringsOf(tokens).length > 0 && args.some((a) => READER_MUTATOR_BINS.has(a)))) && /\$\(|`/.test(text)) {
         return { result: wrap(`a file name decided at run time for '${bin}' requires OS sandbox confinement`, 0) };
       }
       // A diff may name any other file.

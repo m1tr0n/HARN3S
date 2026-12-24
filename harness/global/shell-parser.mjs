@@ -1,5 +1,6 @@
 // Reads a command line the way its shell does and walks every command in it (v4.3 ARCH-01; synced to ~/.agent-harness/).
 import path from "node:path";
+import vm from "node:vm";
 
 const setOf = (words) => new Set(words.split(" "));
 export const SHELL_BINS = setOf("sh bash zsh dash ksh");
@@ -558,38 +559,11 @@ export const withoutSingleQuoted = (text, mode = "sh") =>
 const HEX_LITERAL_RE = /\b0[xX][0-9a-fA-F]+\b/g, PURE_ARITH_RE = /^[\d\s+\-*/%()<>!=&|^~?:,]*$/, PURE_INT_RE = /^\s*[+-]?\d+\s*$/;
 const ARITH_TEST_OPS = setOf("-eq -ne -lt -le -gt -ge");
 
-const isPureNumericArith = (expr) => PURE_ARITH_RE.test(String(expr ?? "").replace(HEX_LITERAL_RE, "0"));
+/** Whether an arithmetic expression holds only numbers and operators. */
+export const isPureNumericArith = (expr) => PURE_ARITH_RE.test(String(expr ?? "").replace(HEX_LITERAL_RE, "0"));
 const isSafeSubscript = (sub, allowWildcard) => PURE_INT_RE.test(sub ?? "") || (allowWildcard && /^\s*[@*]\s*$/.test(sub ?? ""));
 /** Whether `word` names an array element whose subscript bash evaluates. */
 const evaluatesSubscript = (word, allowWildcard = false) => { const m = /^[A-Za-z_]\w*\[([\s\S]+)\]$/.exec(word); return m !== null && !isSafeSubscript(m[1], allowWildcard); };
-
-function checkParamExpansionArith(body, confined) {
-  // Indirect expansion reads a name from a value, subscript included; only name lists and keys pass.
-  if (body[0] === "!") return /^!(?:[A-Za-z_][A-Za-z0-9_]*(?:[*@]|\[[*@]\])|#)$/.test(body) ? null : "${!name}";
-  // The flag `e` of zsh expands what the value holds, and `P` takes it for the name of a variable.
-  if (/^\([^)]*[eP]/.test(body)) return "${(e)name}";
-  const m = /^#?(?:[A-Za-z_]\w*|\d+|[@*])(\[\s*(?:[@*]|[+-]?\d+)\s*\])?/.exec(body), rest = m ? body.slice(m[0].length) : "";
-  if (/^(?:\[[\s\S]*\])?@P/.test(rest)) return "${var@P}";
-  if (confined || !rest) return null;
-  return rest[0] === "[" ? "${var[…]}" : /^:[^=+?-]/.test(rest) && !isPureNumericArith(rest.slice(1)) ? "${var:offset}" : null;
-}
-
-// The first arithmetic in `text` whose variables bash evaluates as code (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`,
-// `((…))`; DECISIONS 2026-12-15), or null. Numbers are harmless; what stands in a substitution is judged when that is walked.
-// `confined`: the command runs in the sandbox, so arithmetic may take values, but a name or a prompt string still may not.
-export function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false, confined = false } = {}) {
-  const str = String(text ?? "");
-  for (const g of read(str, heredocBody ? "body" : "sh").nodes.values()) {
-    if (g.sub) continue;
-    const body = str.slice(g.from, g.to), dynamic = !confined && (g.open || !isPureNumericArith(body));
-    if (g.kind === "$((" && dynamic) return "$(( … ))";
-    if (g.kind === "$[" && dynamic) return "$[ … ]";
-    if (g.kind === "((" && allowCmdArith && dynamic) return "(( … ))";
-    const hit = g.kind === "${" ? checkParamExpansionArith(body, confined) : null;
-    if (hit) return hit;
-  }
-  return null;
-}
 
 const CODE_VARS_RE = /^(?:PS[0-4]|PROMPT_COMMAND|IFS)$/, RUN_VALUE_RE = /`|\$[([]|[<>=]\(/;
 // A PowerShell statement that begins with a variable, and neither sets it nor calls a method, prints a value or is no command: `$x foo` does not run what `$x` names.
@@ -597,12 +571,10 @@ const PS_VALUE_RE = /^\$\w+(?:\.\w+|\[-?\d+\])*(?![\w.:[])[^(){}=]*$/;
 /** Whether `part` is what dash makes of the end of `[[ … || … ]]`: surely written for bash, so it is confined, not refused. */
 export const endsTest = (part, mode) => mode === "dash" && part.endsWith("]]");
 
-// What makes a shell run a value as code in one command, or null: arithmetic in the text, `let`, `[[ … -eq … ]]`, `declare -i`,
-// computed subscripts, prompt strings, a command name in a variable. PowerShell (`mode` "ps") has only the last.
+// What makes a shell run a value as code in the words of one command, or null: `let`, `[[ … -eq … ]]`, `declare -i`, computed subscripts,
+// prompt strings, a command name in a variable. PowerShell (`mode` "ps") has only the last. Arithmetic in the text: `findDynamicArithmeticInText`.
 export function findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList = null, mode = "sh", confined = false }) {
   const { bin, args, argOffset } = unwrapped, rawBin = String(unwrapped.rawBin ?? ""), ps = mode === "ps";
-  const textHit = ps ? null : findDynamicArithmeticInText(part, { allowCmdArith: true, confined });
-  if (textHit) return textHit;
   // A command name still in a variable the command did not set runs whatever the value is; `$env:PATH` alone only prints it in PowerShell.
   const unknown = rawBin && [...(unresolvedList?.[argOffset - 1] ?? [])].some((name) => !SAFE_RUNTIME_VARS.has(name));
   if ((unknown || /\$\{\w*[^\w}]|\$[0-9@*#?!$-]/.test(rawBin)) && !/^\$\{?[A-Za-z_]\w*::?[A-Za-z_]/.test(rawBin) && !(ps && PS_VALUE_RE.test(part)) && !endsTest(part, mode)) return "$variable as the command";
@@ -760,6 +732,8 @@ function redirect(list, str, i, operator) {
 
 /** The redirections in the words of a command: `{ op, target, at }`, `at` being the index of the target. */
 export const redirectionsOf = (tokens) => tokens.flatMap((op, i) => (i >= (tokens.words ?? tokens.length) && (i - tokens.words) % 2 === 0 ? [{ op, target: tokens[i + 1], at: i + 1 }] : []));
+/** The texts a command gets from here-strings. */
+export const hereStringsOf = (tokens) => redirectionsOf(tokens).filter(({ op }) => op.endsWith("<<<")).map(({ target }) => target);
 
 // In zsh `=`, `~` and `^` in front of a name are options (`$=x` splits the value) and give nothing without one; `${:-word}` is the word.
 const PLAIN_RE = /[^\s\\$'"`<>&|;([]+/y, VARIABLE_RE = /\$(?:[=~^]{0,2}([A-Za-z_]\w*)|[0-9@*#?!$-]|[=~^]{1,2})/y, NAME_RE = /\$\{?[#!=~^]*([A-Za-z_]\w*)/y;
@@ -1132,6 +1106,7 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, 
   if (bin === "powershell" || bin === "pwsh" || bin === "cmd") {
     const cli = bin === "cmd" ? parseCmdCli(args) : parsePowerShellCli(args), child = cli.kind === "encoded" ? decodePsUtf16Le(cli.payload) : cli.command;
     if (child) nested.push(child);
+    if (cli.kind === "none" || child === "-") nested.push(input); // It reads its commands from its input.
   } else if (bin === "eval") nested.push(rest.join(" "));
   else if (bin === "git") nested.push(...gitRuns(args, quoted));
   // bash runs the action string of `trap ACTION SIGNAL…` as code (DECISIONS 2026-12-18).
@@ -1153,7 +1128,7 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, 
       const ends = i === args.length || args[i] === ";" || (args[i] === "+" && args[i - 1] === "{}");
       if (from >= 0 && ends) {
         // Behind the code of a shell `{}` is a word of that shell. A program that gets the files is read with each folder they come from as well.
-        const words = args.slice(from, i), run = unwrapCommandTokens(words), code = words.indexOf(extractNestedCommands(run)[0]);
+        const words = args.slice(from, i), run = unwrapCommandTokens(words), code = SHELL_BINS.has(run.bin) ? words.indexOf(extractNestedCommands(run)[0]) : -1;
         nested.push(quoted(words.map((word, k) => (code >= 0 && k > code ? word.replaceAll("{}", INPUT) : word)), from));
         if (!run.rawBin?.includes("{}") && words.some((word) => word.includes("{}"))) nested.push(...foundBy(args, names).map((file) => quoted(words.map((word) => word.replaceAll("{}", () => (code < 0 ? file : matched(file)))), from)));
         from = -1;
@@ -1268,6 +1243,16 @@ const PS_ASSIGN_RE = new RegExp(String.raw`^\s*${PS_TARGET}(?:\s*,\s*${PS_TARGET
 // Inspection limits for `visitCommand`. Where one would leave part of the command unread, `onLimit(kind)` decides: a guard must refuse rather
 // than allow on a partial read (audit F30: 200 × `true &&` hid any command; F31: deep `$( )` nesting outran the hook timeout).
 export const PARSE_LIMITS = Object.freeze({ maxParts: 150, maxDepth: 32, maxChars: 65536, maxMs: 2000 });
+const LIMITED = Symbol.for("agent-harness.limited"), callLimited = new vm.Script("globalThis[Symbol.for('agent-harness.limited')]()");
+/** What `fn` returns, or `late()` when that takes more than `ms`: it is stopped wherever it is then, inside a regular expression too. Inside another call the outer limit counts alone. */
+export function within(ms, fn, late) {
+  if (globalThis[LIMITED]) return fn();
+  globalThis[LIMITED] = fn;
+  try { return callLimited.runInThisContext({ timeout: ms }); } catch (err) {
+    if (err?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw err;
+  } finally { delete globalThis[LIMITED]; }
+  return late();
+}
 
 // Walks every command that `command` runs. `ps`: false for text a POSIX shell gets, "only" for PowerShell, true when either may get it: then both
 // readings count. A text that dash reads otherwise than bash is read both ways as well.
@@ -1276,23 +1261,28 @@ export const PARSE_LIMITS = Object.freeze({ maxParts: 150, maxDepth: 32, maxChar
 // - `onPipeline(stages, binsOf)`: a pipeline; `binsOf(k)` lists the programs of stage `k`;
 // - `onHeredoc(hd, { bins, walk })`: a heredoc, the programs that may read it, and `walk()` to read it as shell code;
 // - `onConstruct(text, mode)`: the text to walk in the place of one with loops, conditions, blocks or brace lists, or null for the limit "grammar".
-export function visitCommand(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, onConstruct = null, ps = true } = {}) {
-  const visiting = new Set(), aliases = new Map(), expanding = new Set(), t0 = Date.now();
+export const visitCommand = (command, options = {}) => within(2 * PARSE_LIMITS.maxMs, () => visit(command, options), () => options.onLimit?.("time") ?? null);
+
+function visit(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, onConstruct = null, ps = true, t0 = Date.now() }) {
+  const visiting = new Set(), aliases = new Map(), expanding = new Set();
   // `input()`: the text the command at hand reads as far as the command line tells it, or "".
   let vars = variables, actions = null, count = 0, depth = 0, stopped = null, exhausted = null, input = () => "";
   const exhaust = (kind) => { if (exhausted === null) { exhausted = kind; stopped ??= onLimit?.(kind) ?? null; } return true; };
   const over = () => exhausted !== null || (count >= PARSE_LIMITS.maxParts && exhaust("parts")) || (Date.now() - t0 > PARSE_LIMITS.maxMs && exhaust("time"));
   if (String(command ?? "").length > PARSE_LIMITS.maxChars) { exhaust("length"); return stopped; }
-  /** The programs `text` runs, those in its groups, substitutions and nested shells included. */
-  const programsIn = (text, as, bins = []) => { visitCommand(text, { variables: vars.copy(), ps: as, onConstruct, onPart: ({ unwrapped }) => { if (unwrapped.bin) bins.push(unwrapped.bin); } }); return bins; };
+  /** The programs `text` runs, those in its groups, substitutions and nested shells included. Without a complete list this walk is not complete either. */
+  const programsIn = (text, as, bins = []) => {
+    visit(text, { variables: vars.copy(), ps: as, onConstruct, t0, onLimit: exhaust, onPart: ({ unwrapped }) => { if (unwrapped.bin) bins.push(unwrapped.bin); } });
+    return bins;
+  };
   /** Reads the text of one shell, and at its end the actions of its traps again, which run with the values the variables have then. */
   const walkShell = (text, as) => {
     const outer = actions; actions = new Map([[text, as]]);
     for (const [unit, to] of actions) walkUnit(unit, to); actions = outer;
   };
   const walkApart = (texts, as) => { for (const text of texts) vars.joined(() => walkShell(text, as)); };
-  /** What a command reads: its here-string, or what `fed()` gives. */
-  const readBy = (tokens, names, fed) => { const here = redirectionsOf(tokens).findLast(({ op }) => op.endsWith("<<<")); return here ? told(here.target, names[here.at]) : fed(); };
+  /** What a command reads: its here-strings and what `fed()` gives. bash takes the last of them, zsh all. */
+  const readBy = (tokens, names, fed) => [...redirectionsOf(tokens).map(({ op, target, at }) => op.endsWith("<<<") && told(target, names[at])), fed()].filter(Boolean).join("\n");
   /** What the commands `text` print as far as their words tell it; `get` gives the variables and `fed()` what they read. */
   const printed = (text, mode, get, fed) => splitTopLevel(text, "list", null, mode).map((line) => splitTopLevel(line, "pipe", null, mode).reduce((read, part) => () => {
     const group = groupOf(part, mode), names = [], tokens = group ? [] : tokenizeShellArgs(part, { known: get, names, mode }), { bin, args, argOffset } = unwrapCommandTokens(tokens);
@@ -1336,7 +1326,7 @@ export function visitCommand(command, { variables = new Variables(), onPipeline 
 
   function walkText(text, mode, as, again, flat = false) {
     const { cuts, comments, heredocs, open, unsure, glob, deep } = read(text, mode), clean = cutText(text, cuts), ranges = [], waiting = new Set(heredocs);
-    if (deep) { exhaust("depth"); return; }
+    if (deep || heredocs.length > PARSE_LIMITS.maxParts) { exhaust(deep ? "depth" : "parts"); return; }
     // The text is read once more without its cuts, which must not change what is unclear in it.
     if (unsure || (glob && as === false) || read(clean, mode).unsure) { exhaust("ambiguous"); return; }
     // Fail closed (DECISIONS 2026-12-14): loops, conditionals, functions and blocks are refused, but for those `onConstruct` writes without them.
@@ -1453,7 +1443,7 @@ export function visitCommand(command, { variables = new Variables(), onPipeline 
     }
     // git and other programs start the editor, the pager and the browser these variables name.
     const started = [...tokens.slice(0, bin ? argOffset - 1 : argOffset), ...(bin === "export" ? args : [])].flatMap((word) => /^(?:\w*(?:EDITOR|PAGER)|VISUAL|BROWSER)=([\s\S]+)$/.exec(word)?.[1] ?? []);
-    const children = [...extractNestedCommands(reading, names.slice(argOffset), bin === "xargs" ? readBy(tokens, names, input) : ""), ...started], outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
+    const children = [...extractNestedCommands(reading, names.slice(argOffset), /^(?:xargs|cmd|pwsh|powershell)$/.test(bin) ? readBy(tokens, names, input) : ""), ...started], outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
     if (children.length === 0) return;
     if (!here) vars = outer.copy(); else if (tokens.assigned > 0) walkApart(children, inShell); // `x=1 trap "$x" EXIT` reads x before it is set
     const prefix = tokens.slice(0, argOffset - 1).map((word, i) => vars.assign(word, names[i])).filter(Boolean);
@@ -1479,7 +1469,7 @@ export function visitCommand(command, { variables = new Variables(), onPipeline 
 
   /** `pipeline`: the text of the pipeline the heredoc belongs to, which had it in the stage from `from` to `to`. */
   function walkHeredoc(hd, pipeline, [from, to], mode, as, again) {
-    if (stopped !== null || again("<<", hd.body, pipeline)) return;
+    if (stopped !== null || over() || again("<<", hd.body, pipeline)) return;
     // The shell expands `$( )`, backticks and bash 5.3 `${ …; }` in an unquoted body (DECISIONS 2026-12-14).
     for (const body of hd.quoted ? [] : joinedOrNot(hd.body)) {
       const { unsure, deep } = read(body, "body"), limit = deep ? "depth" : unsure ? "ambiguous" : hasBraceCommand(body, "body") ? "grammar" : "";

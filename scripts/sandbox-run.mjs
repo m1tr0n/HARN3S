@@ -237,7 +237,7 @@ const PYTHON_FLAGS = ["-I", "-S", "-c"];
 // loopback and binds folders into place, then gives up every right. The probe for these flags runs the same code.
 const KEEP_CAPS_FLAGS = ["-Unpfm", "--mount-proc", "--keep-caps"];
 const SETTLE_PY = `
-import ctypes, os, sys
+import ctypes, os, stat, sys
 
 libc = ctypes.CDLL(None, use_errno=True)
 SYS_CREATE = 444
@@ -256,9 +256,26 @@ def raise_loopback():
     need(s >= 0 and libc.ioctl(s, 0x8914, request) == 0, "raising loopback failed")
     os.close(s)
 
+# Opens target one name after another, from base on. A link that took the place of a folder since the check leads nowhere: then the result is None.
+def hold(target, base="/"):
+    fd = os.open(base, os.O_PATH | os.O_CLOEXEC)
+    for name in target[len(base):].strip("/").split("/"):
+        up, fd = fd, None
+        try:
+            fd = os.open(name or ".", os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=up)
+        except OSError:
+            return None
+        finally:
+            os.close(up)
+    return None if stat.S_ISLNK(os.fstat(fd).st_mode) else fd
+
 def bind(binds):
-    for src, dst in binds:  # A socket that is gone by now needs no cover.
-        need(libc.mount(os.fsencode(src), os.fsencode(dst), None, ctypes.c_ulong(4096 | 16384), None) == 0 or not os.path.lexists(dst), f"mount on {dst} failed")  # MS_BIND|MS_REC
+    for src, dst in binds:
+        fd = hold(src)
+        need(fd is not None, f"{src} is no longer what it was")
+        # A socket that is gone by now needs no cover.
+        need(libc.mount(b"/proc/self/fd/%d" % fd, os.fsencode(dst), None, ctypes.c_ulong(4096 | 16384), None) == 0 or not os.path.lexists(dst), f"mount on {dst} failed")  # MS_BIND|MS_REC
+        os.close(fd)
 
 def settle(binds):
     raise_loopback()
@@ -392,36 +409,26 @@ FILE_RW = FILE_RO | FS_WRITE_FILE | (FS_TRUNCATE if abi >= 3 else 0)
 DIR_RW = FILE_RW | FS_READ_DIR | FS_REMOVE_DIR | FS_REMOVE_FILE | FS_MAKE_DIR | FS_MAKE_REG | FS_MAKE_SOCK | FS_MAKE_FIFO | FS_MAKE_SYM | (FS_REFER if abi >= 2 else 0)
 DIR_LIST = FS_READ_DIR
 
-O_PATH = getattr(os, "O_PATH", 0o10000000)
-
 ruleset_fd = libc.syscall(SYS_CREATE, ctypes.byref(attr), ctypes.sizeof(attr), 0)
 need(ruleset_fd >= 0, "landlock_create_ruleset failed")
 
-def add_rule(target, is_dir_access, is_file_access, follow_links=False):
-    if not follow_links and os.path.islink(target):
+def add_rule(target, dir_access, file_access):
+    # The workspace itself may lie behind a link; every other path was resolved before.
+    fd = hold(target, policy["cwd"] if f"{target}/".startswith(f"{policy['cwd']}/") else "/")
+    if fd is None:
         return
-    if not os.path.exists(target):
-        return
-    try:
-        resolved = os.path.realpath(target) if follow_links else target
-        is_dir = os.path.isdir(resolved)
-        access = is_dir_access if is_dir else is_file_access
-        flags = O_PATH | os.O_CLOEXEC | (0 if follow_links else getattr(os, "O_NOFOLLOW", 0))
-        fd = os.open(resolved, flags)
-    except OSError:
-        return
-    pb = PathBeneathAttr(access, fd)
+    pb = PathBeneathAttr(dir_access if stat.S_ISDIR(os.fstat(fd).st_mode) else file_access, fd)
     need(libc.syscall(SYS_ADD_RULE, ruleset_fd, 1, ctypes.byref(pb), 0) == 0, f"landlock_add_rule failed for {target}")
     os.close(fd)
 
 for p in policy.get("dirListOnlyPaths", []):
-    add_rule(p, DIR_LIST, FILE_RO, follow_links=False)
+    add_rule(p, DIR_LIST, FILE_RO)
 for p in policy.get("systemRoPaths", []):
-    add_rule(p, DIR_RO, FILE_RO, follow_links=True)
+    add_rule(os.path.realpath(p), DIR_RO, FILE_RO)
 for p in policy.get("roPaths", []):
-    add_rule(p, DIR_RO, FILE_RO, follow_links=False)
+    add_rule(p, DIR_RO, FILE_RO)
 for p in policy.get("rwPaths", []):
-    add_rule(p, DIR_RW, FILE_RW, follow_links=False)
+    add_rule(p, DIR_RW, FILE_RW)
 
 if bridge_port is not None and abi >= 4:
     class NetPortAttr(ctypes.Structure):
@@ -572,33 +579,17 @@ export function sandboxCapabilities(options = {}) {
       kernelReason = "python3 unavailable for Landlock syscall ABI";
     } else {
       const abi = Number(String(probe.stdout || "").trim());
-      if (Number.isInteger(abi) && abi >= 1) {
-        return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, keepCaps, darwinSeatbelt, fallbackAvailable: true };
-      }
+      if (Number.isInteger(abi) && abi >= 1) return { supported: true, mechanism: "linux-landlock", abi, unshareNet, mountProc, keepCaps, darwinSeatbelt, fallbackAvailable: true };
       kernelReason = "Kernel Landlock disabled or ABI < 1";
     }
   } else if (process.platform === "darwin") {
     darwinSeatbelt = run("sandbox-exec", "-p", "(version 1)(allow default)", "true").status === 0;
-    if (darwinSeatbelt) {
-      return { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
-    }
+    if (darwinSeatbelt) return { supported: true, mechanism: "darwin-seatbelt", abi: 0, unshareNet: false, darwinSeatbelt: true, fallbackAvailable: true };
     kernelReason = "macOS sandbox-exec unavailable";
-  } else {
-    kernelReason = `Landlock is Linux-only (platform=${process.platform})`;
-  }
+  } else kernelReason = `Landlock is Linux-only (platform=${process.platform})`;
 
-  if (strictKernel) {
-    return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
-  }
-  return {
-    supported: true,
-    mechanism: "userspace-confinement",
-    abi: 0,
-    unshareNet,
-    mountProc,
-    darwinSeatbelt,
-    reason: `${kernelReason}; using userspace-confinement`,
-  };
+  if (strictKernel) return { supported: false, mechanism: null, abi: 0, unshareNet, darwinSeatbelt, reason: kernelReason };
+  return { supported: true, mechanism: "userspace-confinement", abi: 0, unshareNet, mountProc, darwinSeatbelt, reason: `${kernelReason}; using userspace-confinement` };
 }
 
 /** `unshare` flags for a command's own user, network and PID namespaces, with its own /proc where it works; `settled`: the launcher gives up the rights kept. */
@@ -622,12 +613,10 @@ export function buildSeatbeltProfile(policy = {}) {
   // Fix 18b (F36): the macOS system paths (dyld shared cache, frameworks) are always readable.
   const MAC_SYSTEM_RO = ["/System", "/Library", "/usr", "/bin", "/sbin", "/private/etc", "/private/var/db/timezone", "/dev"];
   const systemRo = [...new Set([...(policy.systemRoPaths?.length ? policy.systemRoPaths : ["/lib", "/private/var"]), ...MAC_SYSTEM_RO].flatMap(both))];
-  policy = {
-    ...policy,
-    dirListOnlyPaths: (policy.dirListOnlyPaths || []).flatMap(both),
-    roPaths: (policy.roPaths || []).flatMap(both),
-    rwPaths: (policy.rwPaths || []).flatMap(both),
-  };
+  // The other paths are resolved already, but for the way to the workspace. None is looked up again: a link may have taken the place of a folder since the check.
+  const cwd = String(policy.cwd ?? ""), place = both(cwd).at(-1);
+  const placed = (paths = []) => paths.flatMap((p) => (place !== cwd && `${p}/`.startsWith(`${cwd}/`) ? [p, place + p.slice(cwd.length)] : [p]));
+  policy = { ...policy, dirListOnlyPaths: placed(policy.dirListOnlyPaths), roPaths: placed(policy.roPaths), rwPaths: placed(policy.rwPaths) };
   const lines = [
     "(version 1)",
     "(deny default)",
@@ -652,19 +641,12 @@ export function buildSeatbeltProfile(policy = {}) {
       : policy.noNet ? "(deny network*)" : "(allow network*)",
   ];
   for (const p of systemRo) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
-  for (const p of policy.dirListOnlyPaths || []) lines.push(`(allow file-read* (literal ${sbplStr(p)}))`);
-  for (const p of policy.roPaths || []) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
-  if (!policy.roPaths?.length && !policy.rwPaths?.length && policy.cwd) {
-    lines.push(
-      policy.ro
-        ? `(allow file-read* (subpath ${sbplStr(policy.cwd)}))`
-        : `(allow file-read* file-write* (subpath ${sbplStr(policy.cwd)}))`
-    );
-  }
-  for (const p of policy.rwPaths || []) {
-    lines.push(p === "/dev/null" ? `(allow file-read* file-write* (literal "/dev/null"))` : `(allow file-read* file-write* (subpath ${sbplStr(p)}))`);
-  }
-  const secretDirs = [".ssh", ".aws", ".docker", ".kube", ".agent-harness"].map((dir) => path.posix.join(home, dir));
+  for (const p of policy.dirListOnlyPaths) lines.push(`(allow file-read* (literal ${sbplStr(p)}))`);
+  for (const p of policy.roPaths) lines.push(`(allow file-read* (subpath ${sbplStr(p)}))`);
+  if (!policy.roPaths.length && !policy.rwPaths.length && cwd) lines.push(`(allow file-read*${policy.ro ? "" : " file-write*"} (subpath ${sbplStr(cwd)}))`);
+  for (const p of policy.rwPaths) lines.push(`(allow file-read* file-write* (${p === "/dev/null" ? "literal" : "subpath"} ${sbplStr(p)}))`);
+  const atHome = (names) => names.map((name) => path.posix.join(home, name));
+  const secretDirs = atHome([".ssh", ".aws", ".docker", ".kube", ".agent-harness"]);
   const customHarnessHome = process.env.AGENT_HARNESS_HOME ? path.resolve(process.env.AGENT_HARNESS_HOME).replace(/\\/g, "/") : "";
   if (customHarnessHome && !secretDirs.includes(customHarnessHome)) secretDirs.push(customHarnessHome);
   lines.push("; Deny ~/.ssh, ~/.aws, ~/.docker, ~/.kube, ~/.agent-harness, and .env*");
@@ -672,7 +654,7 @@ export function buildSeatbeltProfile(policy = {}) {
   for (const sd of secretDirs) lines.push(`  (subpath ${sbplStr(sd)})`);
   lines.push(`  (regex #"(^|/)\\.env(\\..*)?$")`);
   lines.push(`  (regex #"(^|/)id_(rsa|dsa|ecdsa|ed25519)(\\.[^.]+)?$")`);
-  lines.push(`${[".git-credentials", ".npmrc", ".pypirc", ".netrc"].map((file) => `  (literal ${sbplStr(path.posix.join(home, file))})`).join("\n")})`);
+  lines.push(`${atHome([".git-credentials", ".npmrc", ".pypirc", ".netrc"]).map((file) => `  (literal ${sbplStr(file)})`).join("\n")})`);
   lines.push(`(allow file-read* (regex #"(^|/)\\.env\\.(example|sample|template|dist|defaults?|schema|test)$"))`);
   return `${lines.join("\n")}\n`;
 }
@@ -802,13 +784,30 @@ function closingEntry(absDir, base, temp = false, shared = null) {
 
 const MADE_AT = 1; // The time, in seconds, of an empty file made for a command: with any other time the command wrote it.
 
-/** Makes what a command is about to create: a folder (`kind` true), or an empty file with the rights of the file `kind` names. */
-function makeEntry(abs, kind, made) {
-  if (kind === true) { mkdirSync(abs, { recursive: true }); return; }
-  writeFileSync(abs, "", { flag: "wx", mode: kind ? (statSync(kind).mode & 0o777) | 0o200 : 0o666 });
-  utimesSync(abs, MADE_AT, MADE_AT);
-  made.push(abs);
+/** What `fn` gives inside the folder `dir`, which must lie at `place` (null: anywhere). A bare name stays in that folder, whatever takes the name of the folder by then. */
+function inFolder(dir, place, fn) {
+  const back = process.cwd();
+  process.chdir(dir);
+  try {
+    if (place !== null && process.cwd() !== place) throw new Error(`${dir} is no longer what it was`);
+    return fn();
+  } finally { process.chdir(back); }
 }
+
+/** Makes what a command is about to create in the folder at `place`: a folder (`kind` true), or an empty file with the rights of the file `kind` names. */
+const makeEntry = (abs, kind, made, place) => inFolder(path.dirname(abs), place, () => {
+  const name = path.basename(abs);
+  if (kind === true) { mkdirSync(name); return; }
+  writeFileSync(name, "", { flag: "wx", mode: kind ? (statSync(kind).mode & 0o777) | 0o200 : 0o666 });
+  utimesSync(name, MADE_AT, MADE_AT);
+  made.push([abs, place]);
+});
+
+/** Removes an empty file that was made for a command and never written. */
+const dropUnwritten = ([abs, place]) => inFolder(path.dirname(abs), place, () => {
+  const name = path.basename(abs), st = lstatSync(name, { throwIfNoEntry: false });
+  if (st?.isFile() && st.size === 0 && st.mtimeMs === MADE_AT * 1000) rmSync(name, { force: true });
+});
 
 export function buildLandlockPolicy(root, options = {}) {
   const wsRoot = path.resolve(root);
@@ -947,15 +946,15 @@ export function buildLandlockPolicy(root, options = {}) {
 
   classifyDir(wsRoot, "");
   if (shared.size > 0) return buildLandlockPolicy(root, { ...options, shared });
-  // DECISIONS 2026-12-23: a new entry the command names in a folder that takes none is made before the command starts.
-  const made = [];
-  for (const [abs, kind] of forceRo ? [] : options.writes ?? []) {
+  // DECISIONS 2026-12-23: a new entry the command names in a folder that takes none is made before the command starts; below a new folder it makes the rest.
+  const made = [], writes = forceRo ? [] : [...options.writes ?? []], place = writes.length > 0 ? inFolder(wsRoot, null, () => process.cwd()) : "";
+  for (const [abs, kind] of writes) {
     let top = abs;
     if (kind === true) while (!existsSync(path.dirname(top))) top = path.dirname(top);
     if (existsSync(top) || !dirListOnlySet.has(path.dirname(top)) || classifyWriteRefusal(abs, wsRoot)) continue;
     try {
       for (const p of [top, abs]) resolveExtraPath(p, "--rw");
-      makeEntry(abs, kind, made);
+      makeEntry(top, kind, made, place + path.dirname(top).slice(wsRoot.length));
       rwSet.add(top);
     } catch {}
   }
@@ -1740,7 +1739,7 @@ function openTemp({ writes, temp, passing }, policy, sandboxTmp, workTmp) {
       else if (st) open(name);
       // A new entry is made at once: the user sees it while the command runs and keeps it when the host stops the command. An
       // entry of an own /tmp that is bound into place cannot be removed or replaced, so what the command does that to waits.
-      else if (writes.has(name) && !closedTmpName(name) && !(own && passing.has(top))) { makeEntry(onDisk(name), writes.get(name), policy.made); open(top); }
+      else if (writes.has(name) && (writes.get(name) === true || name === top) && !closedTmpName(name) && !(own && passing.has(top))) { makeEntry(onDisk(top), writes.get(name), policy.made, realTmp); open(top); }
     } catch {} // It went away in the meantime, or cannot be made.
   }
   if (own) {
@@ -1749,7 +1748,7 @@ function openTemp({ writes, temp, passing }, policy, sandboxTmp, workTmp) {
     for (const name of opened) for (let dir = path.dirname(name); !shown.has(dir); dir = path.dirname(dir)) shown.add(dir);
     for (const dir of [...shown].filter((d) => !isOpen(d))) {
       let entries = [];
-      try { entries = readdirSync(dir, { withFileTypes: true }).slice(0, 1000); } catch {}
+      try { entries = inFolder(dir, dir, () => readdirSync(".", { withFileTypes: true }).slice(0, 1000)); } catch {}
       for (const entry of entries) {
         const name = path.join(dir, entry.name);
         if (existsSync(inOwn(name))) continue;
@@ -1769,16 +1768,23 @@ function openTemp({ writes, temp, passing }, policy, sandboxTmp, workTmp) {
         if (st && (st.mode & 0o777) === 0) try { (st.isDirectory() ? rmdirSync : unlinkSync)(inOwn(name)); } catch {}
         return !st;
       });
+      // What is kept gets into a closed folder beside its place first and takes its new name in one step: a link put in its way in between leads nowhere.
+      const left = [], tops = new Set();
+      let near = null;
       for (const name of names) {
         try {
           if (isOpen(name) || lstatSync(name, { throwIfNoEntry: false }) || around(name) !== "/tmp" || tmpRefusal(name, inOwn(name))) continue;
-          mkdirSync(path.dirname(name), { recursive: true });
-          try { renameSync(inOwn(name), name); } catch { cpSync(inOwn(name), name, { recursive: true }); }
+          const at = (near ??= mkdtempSync("/tmp/harness-sandbox-")) + name.slice(4);
+          mkdirSync(path.dirname(at), { recursive: true });
+          try { renameSync(inOwn(name), at); } catch { cpSync(inOwn(name), at, { recursive: true }); }
           opened.push(name);
+          tops.add(name.split("/", 3).join("/"));
         } catch {}
       }
+      for (const top of tops) try { renameSync(near + top.slice(4), top); } catch { left.push(top); }
+      if (near) rmSync(near, { recursive: true, force: true });
       message += say("/tmp in the sandbox is its own, and entries the command does not name are not removed", gone);
-      const left = [], look = (dir) => {
+      const look = (dir) => {
         for (const e of readdirSync(inOwn(dir), { withFileTypes: true })) {
           const name = path.join(dir, e.name);
           if (isOpen(name) || name.startsWith("/tmp/.")) continue;
@@ -1991,11 +1997,7 @@ export function runInSandbox(cmdArgs, options = {}) {
     return report(res, keepTemp() + scratchListOnlyHint(policy, res.status), { netRegistry: netRegistryMode, ...(seatbelt ? {} : { sandboxMode, nestedUnshareFallback }) });
   } finally {
     if (registry) { try { registry.child.kill(); } catch {} }
-    // An empty file made for the command goes when the command never wrote it.
-    for (const abs of policy?.made ?? []) {
-      const st = lstatSync(abs, { throwIfNoEntry: false });
-      if (st?.isFile() && st.size === 0 && st.mtimeMs === MADE_AT * 1000) rmSync(abs, { force: true });
-    }
+    for (const entry of policy?.made ?? []) try { dropUnwritten(entry); } catch {}
     rmSync(sandboxTmp, { recursive: true, force: true });
   }
 }
