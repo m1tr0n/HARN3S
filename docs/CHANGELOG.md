@@ -21,7 +21,7 @@
 - Linux and macOS: `git bisect run ./test.sh`, `git rebase --exec ./check.sh` and a git editor that is a script are refused with advice. The program needs the sandbox, and git cannot write its own folder there: let git start `node scripts/sandbox-run.mjs -- ./test.sh`.
 - `patch` runs in the sandbox, where it cannot change a file in the root of the project or next to a protected file; `git apply` can, and the guard reads its diff.
 - A script with a word such as `-e` or `-c` behind it (`node my-program.js -e production`) runs in the sandbox like the same script without that word.
-- A command in the sandbox starts 4 to 7 ms later on the Linux test machine; a decision of the guard takes as long as before.
+- On the Linux test machine the command guard answers 4 to 10 ms later than before for each command (a call of the hook took about 60 ms): every call is a new process that now loads longer modules and checks more. A decision in a running process, which the budget of 25 ms counts, takes 0.2 to 1.6 ms longer. A command in the sandbox starts 4 to 7 ms later.
 - `foreignCodeDestination` moved from `harness/global/core.mjs` to `.claude/hooks/guard-bash.mjs`, its only user.
 ### Tests
 - 16 tests, one for each kind of command, with refused, confined and allowed forms: 14 in a new file, `tests/command-spellings.test.mjs`, and two in `tests/review-2026-12-22.test.mjs` that open real sockets and hard links in the running sandbox.
