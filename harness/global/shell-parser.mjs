@@ -10,6 +10,8 @@ export const SCRIPT_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python
 // `-`, `noglob` and `nocorrect` stand in front of a command in zsh; WRAPPER_OPERANDS match a word between the flags and the command.
 export const WRAPPER_BINS = setOf("sudo doas command builtin noglob nocorrect - env nohup time exec nice timeout stdbuf setsid ionice unshare nsenter chroot flock taskset chrt busybox caffeinate");
 const WRAPPER_OPERANDS = { timeout: /^(?:[\s+.,]*\d|\+?(?:inf|nan))/i, chroot: /^/, flock: /^/, taskset: /^/, chrt: /^[\s+]*\d/ };
+/** The option of a wrapper for the folder it goes to first, and of `time` for the file it writes: the rest is read behind `cd` or a redirection. */
+const WRAPPER_LEADS = { __proto__: null, env: /^(?:-[iv0]*C|--c[a-z]*(?:=|$))([\s\S]*)$/, sudo: /^(?:-[AbBEeHiKklnPSsVv]*D|--chd[a-z]*(?:=|$))([\s\S]*)$/, unshare: /^(?:-[muinpUCTfrc]*w|--wd(?:=|$))([\s\S]*)$/, time: /^(?:-[pvaq]*o|--o[a-z]*(?:=|$))([\s\S]*)$/ };
 /** The flags of each wrapper as `wrapper:flag`. */
 const flagSet = (flags) => new Set(Object.entries(flags).flatMap(([bin, list]) => list.split(" ").map((flag) => `${bin}:${flag}`)));
 export const WRAPPER_VALUE_FLAGS = flagSet({
@@ -76,10 +78,7 @@ function readShell(text, mode) {
     return true;
   };
   const pop = (to) => { const g = stack.pop(); f = stack[stack.length - 1]; note(g, to, ++i); return g; };
-  const leaf = (kind, from, to) => {
-    if (to < 0) { push(kind, from); return goTo(n); }
-    note({ kind, start: i, from }, to, to + 1); moveTo(from); return goTo(to + 1);
-  };
+  const leaf = (kind, from, to) => { if (to < 0) { push(kind, from); return goTo(n); } note({ kind, start: i, from }, to, to + 1); moveTo(from); return goTo(to + 1); };
   const escapedUntil = (quote, j) => { for (; j < n; j++) { if (text[j] === "\\") j++; else if (text[j] === quote) return j; } return -1; };
   /** The end of the `$(` or `${` whose text begins at `from` for bash 3.2, which counts brackets of that `kind` and quotes and knows no heredocs. */
   const matched = (from, comments, kind = "(") => {
@@ -453,10 +452,7 @@ function onlyAnds(text, at) {
 /** `text` without `cuts`; each heredoc learns where it stood in the result. */
 export function cutText(text, cuts) {
   let out = "", pos = 0;
-  for (const [from, to, put, hd] of cuts.sort((a, b) => a[0] - b[0])) {
-    if (from < pos) continue;
-    out += text.slice(pos, from) + put; pos = to; if (hd) hd.cut = out.length;
-  }
+  for (const [from, to, put, hd] of cuts.sort((a, b) => a[0] - b[0])) { if (from < pos) continue; out += text.slice(pos, from) + put; pos = to; if (hd) hd.cut = out.length; }
   return out + text.slice(pos);
 }
 
@@ -626,7 +622,7 @@ const GIT_RUN_OPTIONS = ["exec", "extcmd", "upload-pack", "receive-pack", "open-
 const GIT_RUN_LETTERS = { __proto__: null, rebase: /^-[ivqnfkmpr]*x([\s\S]*)$/, difftool: /^-[ydg]*x([\s\S]*)$/, clone: /^-[lnqsv]*u([\s\S]*)$/, grep: /^-[^-ABCefm]*?O([\s\S]+)$/ };
 /** The command lines git starts on its own; `quoted(words, from)` writes words of `args` as one. */
 function gitRuns(args, quoted) {
-  const at = gitCommandAt(args), sub = args[at], runs = sub === "bisect" ? "run" : sub === "submodule" ? "foreach" : null, from = runs ? args.indexOf(runs, at) + 1 : 0, out = [];
+  const at = gitCommandAt(args), sub = args[at], runs = sub === "bisect" ? "run" : /^submodule(?:--helper)?$/.test(sub) ? "foreach" : null, from = runs ? args.indexOf(runs, at) + 1 : 0, out = [];
   // Both take words; `foreach` reads the first of them as shell text, as git does with the value of an option.
   const first = from > 0 ? args.findIndex((a, i) => i >= from && !a.startsWith("-")) : -1;
   if (first > 0) return [sub === "bisect" ? quoted(args.slice(first), first) : `${args[first]} ${quoted(args.slice(first + 1), first + 1)}`];
@@ -953,7 +949,7 @@ export const baseBin = (tok) => path.posix.basename(String(tok ?? "").replace(/^
 // first wrapper flag in neither WRAPPER_VALUE_FLAGS nor WRAPPER_BOOL_FLAGS takes a value (DECISIONS 2026-12-14, fail closed). `dumpsEnv`: `env` with no program.
 export function unwrapCommandTokens(tokens, forceValueAt = -1) {
   const end = tokens.words ?? tokens.length;
-  let idx = 0, envSplitCmd = null, env = false, ambiguousAt = -1, ambiguousCount = 0, assignment = ASSIGNMENT_RE;
+  let idx = 0, envSplitCmd = null, env = false, shell = false, ambiguousAt = -1, ambiguousCount = 0, assignment = ASSIGNMENT_RE;
   while (idx < end) {
     const tok = tokens[idx];
     if (tok === "!" || assignment.test(tok)) { idx++; continue; }
@@ -962,10 +958,15 @@ export function unwrapCommandTokens(tokens, forceValueAt = -1) {
     if (!WRAPPER_BINS.has(base) || (base === "command" && /^(?:-p )*-p*[vV]/.test(tokens.slice(idx + 1, idx + 4).join(" ")))) break;
     // `env` and `sudo` take any word with `=` for a variable, whatever its name.
     if (base === "env" || base === "sudo") assignment = /=/;
-    env ||= base === "env"; idx++;
+    env ||= base === "env"; shell = /^(?:unshare|chroot|nsenter)$/.test(base); idx++;
     while (idx < end && tokens[idx].startsWith("-")) {
-      const fl = tokens[idx], key = `${base}:${fl}`;
+      const fl = tokens[idx], key = `${base}:${fl}`, lead = WRAPPER_LEADS[base]?.exec(fl);
       if (fl === "--") { idx++; break; }
+      if (lead) {
+        const value = quoteWord(lead[1] || (tokens[++idx] ?? "")), rest = [tok, ...tokens.slice(idx + 1, end)].map((word) => quoteWord(word)).join(" ");
+        envSplitCmd = base === "time" ? `: >${value}; ${rest}` : `cd ${value} && ${rest}`; idx = end; break;
+      }
+      shell ||= /^(?:sudo|doas)$/.test(base) && /^(?:-[AbBEeHiKklnPSsVv]*[si]|--(?:she|logi))/.test(fl);
       // `env -S` splits its value into more words for itself; one with other characters than these is not read.
       const split = base === "env" ? /^(?:-[iv0]*S|--s[a-z-]*(?:=|$))([\s\S]*)$/.exec(fl) : null;
       if (split) {
@@ -985,7 +986,8 @@ export function unwrapCommandTokens(tokens, forceValueAt = -1) {
     if (idx < end && WRAPPER_OPERANDS[base]?.test(tokens[idx])) idx++;
     if (base === "flock" && /^(?:-c|--command)$/.test(tokens[idx] ?? "")) { envSplitCmd = tokens[idx + 1] ?? ""; idx = end; }
   }
-  const all = tokens.slice(idx, end), res = { bin: baseBin(all[0]), rawBin: all[0] ?? "", args: all.slice(1), all, argOffset: Math.min(idx + 1, end), envSplitCmd, dumpsEnv: env && idx >= end && !envSplitCmd };
+  // Some wrappers start a shell when no command follows.
+  const all = shell && idx >= end && !envSplitCmd && !/^-(?:h|V|-help|-version)$/.test(tokens[end - 1]) ? ["sh"] : tokens.slice(idx, end), res = { bin: baseBin(all[0]), rawBin: all[0] ?? "", args: all.slice(1), all, argOffset: Math.min(idx + 1, Math.max(end, all.length)), envSplitCmd, dumpsEnv: env && idx >= end && !envSplitCmd };
   if (forceValueAt < 0 && ambiguousAt >= 0) res.alt = unwrapCommandTokens(tokens, ambiguousAt);
   // Two or more unknown flags, in either reading, give 2^n readings; `visitCommand` refuses instead of guessing.
   if (ambiguousCount >= (forceValueAt < 0 ? 2 : 1) || res.alt?.tooAmbiguous) res.tooAmbiguous = true;
@@ -1047,7 +1049,8 @@ const quoteWord = (word, unknown = true) => (/^[\w@%+=:,./-]+$/.test(word) ? wor
   : unknown || RUN_VALUE_RE.test(word.replaceAll(INPUT, "")) ? `"${word.replace(/["\\]/g, "\\$&")}"` : word.split(INPUT).map((text) => `'${text.replaceAll("'", "'\\''")}'`).join(INPUT));
 /** `word` with INPUT in the place of its unknown parts (`names`). */
 const told = (word, names) => (names?.size > 0 || RUN_VALUE_RE.test(word)
-  ? word.replace(/\$\([\s\S]*\)|`[\s\S]*`|\$\{(?!(?:HOME|PWD|TMPDIR)\})[^}]*\}|\$(?!(?:HOME|PWD|TMPDIR)\b)[\w@*#?!$-]+/g, INPUT) : word);
+  ? word.replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`(?:[^`\\]|\\[\s\S])*`|\$\{(?!(?:HOME|PWD|TMPDIR)\})[^}]*\}|\$(?!(?:HOME|PWD|TMPDIR)\b)[\w@*#?!$-]+/g, INPUT)
+    .replace(/\$\((?!input\ufdd2)[\s\S]*\)|`[\s\S]*`/, INPUT) : word);
 
 const XARGS_LONG = { "arg-file": "a", delimiter: "d", eof: "e", "max-args": "n", "max-chars": "s", "max-lines": "l", "max-procs": "P", null: "0", "process-slot-var": "S", replace: "i" };
 /** The options of xargs by their letters, and `at`, where its command begins; `-i`, `-l` and `-e` take only what is attached to them. */
@@ -1084,17 +1087,19 @@ function printfText([format = "", ...values]) {
   return out;
 }
 
-/** What `find` finds in each of its folders, which stand in front of its tests: a file of any name and, unless it leaves some out, those it looks for. */
-function foundBy(args, names) {
-  const tests = args.findIndex((a) => /^(?:-[a-z]{2}|[(!])/.test(a)), folders = args.slice(0, tests < 0 ? undefined : tests).flatMap((a, i) => (a.startsWith("-") ? [] : [told(a, names?.[i])]));
+/** What `find` finds in each of its folders, which stand in front of its tests: a file of any name and, unless it leaves some out, those it looks for. The option `found` of `visitCommand` tells more. */
+function foundBy(args) {
+  const tests = args.findIndex((a) => /^(?:-[a-z]{2}|[(!])/.test(a)), folders = args.slice(0, tests < 0 ? undefined : tests).filter((a) => !a.startsWith("-"));
   const files = args.some((a) => /^(?:!|-not|-prune)$/.test(a)) ? [] : args.filter((_, i) => /^-i?name$/.test(args[i - 1]));
   return (folders.length > 0 ? folders : ["."]).flatMap((folder) => [INPUT, ...files].map((file) => `${folder}/${file}`)).slice(0, PARSE_LIMITS.maxParts + 1);
 }
 /** `file` as a shell gets it: what a pattern finds, not the pattern. */
 const matched = (file, at = file.lastIndexOf("/") + 1) => (/[*?[]/.test(file.slice(at)) ? file.slice(0, at) + INPUT : file);
 
+/** Programs for which the order of the files they are given does not matter. */
+const ANY_ORDER_BINS = setOf("rm unlink rmdir mkdir touch chmod chown ls stat file du wc cat head tail echo");
 /** The command lines a command hands to a shell, to `eval` or to the program it starts; `names`: what nobody can tell in each argument, `input`: what it reads. */
-export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, input = "") {
+export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, input = "", found = foundBy) {
   const nested = envSplitCmd ? [envSplitCmd] : [], rest = args[0] === "--" ? args.slice(1) : args;
   const quoted = (words, from) => words.map((word, i) => quoteWord(word, !names || names[from + i]?.size > 0)).join(" ");
   if (SHELL_BINS.has(bin) || bin === "emulate") {
@@ -1118,7 +1123,9 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, 
     // What the command line tells of the input goes in the place of the mark, or to the end: all of it, `-n` words at a time and a line at a time.
     const run = unwrapCommandTokens(filled(INPUT)), itemsOf = (part) => xargsItems(part, apart, mark).map((item) => (SHELL_BINS.has(run.bin) ? matched(item) : item));
     const items = itemsOf(text), some = set.n > 0 ? items.map((_, k) => (k % set.n ? [] : items.slice(k, k + +set.n))) : [], lines = (set.L ?? set.l) === undefined ? [] : text.split("\n").map((part) => itemsOf(part));
-    const known = mark ? items.map((item) => line(item)) : [items, ...some, ...lines].filter((list) => list.length > 0).map((list) => line("", list));
+    // For a program that takes files in any order all of them stand in one line.
+    const known = ANY_ORDER_BINS.has(run.bin) ? (items.length > 0 ? [mark ? own.flatMap((word) => (word.includes(mark) ? items.map((item) => quoteWord(word.replaceAll(mark, () => item), false)) : [quoteWord(word)])).join(" ") : line("", items)] : [])
+      : mark ? items.map((item) => line(item)) : [items, ...some, ...lines].filter((list) => list.length > 0).map((list) => line("", list));
     // Before that comes the command as if nothing were known: INPUT for the mark, or several words behind git, a shell and a command that lacks its program or script.
     const lacks = run.bin === "git" ? !mark || gitCommandOf(run.args) === undefined
       : (!mark && SHELL_BINS.has(run.bin)) || ((!run.bin || run.bin === bin || SCRIPT_INTERPRETER_BINS.has(run.bin)) && run.args.every((a) => a.startsWith("-")));
@@ -1130,7 +1137,7 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, 
         // Behind the code of a shell `{}` is a word of that shell. A program that gets the files is read with each folder they come from as well.
         const words = args.slice(from, i), run = unwrapCommandTokens(words), code = SHELL_BINS.has(run.bin) ? words.indexOf(extractNestedCommands(run)[0]) : -1;
         nested.push(quoted(words.map((word, k) => (code >= 0 && k > code ? word.replaceAll("{}", INPUT) : word)), from));
-        if (!run.rawBin?.includes("{}") && words.some((word) => word.includes("{}"))) nested.push(...foundBy(args, names).map((file) => quoted(words.map((word) => word.replaceAll("{}", () => (code < 0 ? file : matched(file)))), from)));
+        if (!run.rawBin?.includes("{}") && words.some((word) => word.includes("{}"))) nested.push(...found(args.map((a, k) => told(a, names?.[k])), from - 1).map((file) => quoted(words.map((word) => word.replaceAll("{}", () => (code < 0 ? file : matched(file)))), from)));
         from = -1;
       } else if (from < 0 && /^-(?:exec|ok)(?:dir)?$/.test(args[i] ?? "")) from = i + 1;
     }
@@ -1260,10 +1267,11 @@ export function within(ms, fn, late) {
 //   empty. `{ result }` stops the walk, `{ stopSubtree }` skips the commands it starts;
 // - `onPipeline(stages, binsOf)`: a pipeline; `binsOf(k)` lists the programs of stage `k`;
 // - `onHeredoc(hd, { bins, walk })`: a heredoc, the programs that may read it, and `walk()` to read it as shell code;
-// - `onConstruct(text, mode)`: the text to walk in the place of one with loops, conditions, blocks or brace lists, or null for the limit "grammar".
+// - `onConstruct(text, mode)`: the text to walk in the place of one with loops, conditions, blocks or brace lists, or null for the limit "grammar";
+// - `found(words, place)`: the files `find` with these words hands to the command behind `words[place]`, or prints.
 export const visitCommand = (command, options = {}) => within(2 * PARSE_LIMITS.maxMs, () => visit(command, options), () => options.onLimit?.("time") ?? null);
 
-function visit(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, onConstruct = null, ps = true, t0 = Date.now() }) {
+function visit(command, { variables = new Variables(), onPipeline = null, onPart = null, onHeredoc = null, onLimit = null, onConstruct = null, found = foundBy, ps = true, t0 = Date.now() }) {
   const visiting = new Set(), aliases = new Map(), expanding = new Set();
   // `input()`: the text the command at hand reads as far as the command line tells it, or "".
   let vars = variables, actions = null, count = 0, depth = 0, stopped = null, exhausted = null, input = () => "";
@@ -1272,29 +1280,26 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
   if (String(command ?? "").length > PARSE_LIMITS.maxChars) { exhaust("length"); return stopped; }
   /** The programs `text` runs, those in its groups, substitutions and nested shells included. Without a complete list this walk is not complete either. */
   const programsIn = (text, as, bins = []) => {
-    visit(text, { variables: vars.copy(), ps: as, onConstruct, t0, onLimit: exhaust, onPart: ({ unwrapped }) => { if (unwrapped.bin) bins.push(unwrapped.bin); } });
+    visit(text, { variables: vars.copy(), ps: as, onConstruct, found, t0, onLimit: exhaust, onPart: ({ unwrapped }) => { if (unwrapped.bin) bins.push(unwrapped.bin); } });
     return bins;
   };
   /** Reads the text of one shell, and at its end the actions of its traps again, which run with the values the variables have then. */
-  const walkShell = (text, as) => {
-    const outer = actions; actions = new Map([[text, as]]);
-    for (const [unit, to] of actions) walkUnit(unit, to); actions = outer;
-  };
+  const walkShell = (text, as) => { const outer = actions; actions = new Map([[text, as]]); for (const [unit, to] of actions) walkUnit(unit, to); actions = outer; };
   const walkApart = (texts, as) => { for (const text of texts) vars.joined(() => walkShell(text, as)); };
   /** What a command reads: its here-strings and what `fed()` gives. bash takes the last of them, zsh all. */
   const readBy = (tokens, names, fed) => [...redirectionsOf(tokens).map(({ op, target, at }) => op.endsWith("<<<") && told(target, names[at])), fed()].filter(Boolean).join("\n");
-  /** What the commands `text` print as far as their words tell it; `get` gives the variables and `fed()` what they read. */
-  const printed = (text, mode, get, fed) => splitTopLevel(text, "list", null, mode).map((line) => splitTopLevel(line, "pipe", null, mode).reduce((read, part) => () => {
+  /** What the commands `text` print as far as their words tell it; `get` gives the variables and `fed()` what they read; `some`: behind a filter, which may take out any of it. */
+  const printed = (text, mode, get, fed, some) => splitTopLevel(text, "list", null, mode).map((line) => splitTopLevel(line, "pipe", null, mode).reduce((read, part) => (some) => {
     const group = groupOf(part, mode), names = [], tokens = group ? [] : tokenizeShellArgs(part, { known: get, names, mode }), { bin, args, argOffset } = unwrapCommandTokens(tokens);
-    if (group) return printed(group.inner, mode, get, read);
+    if (group) return printed(group.inner, mode, get, read, some);
     const words = args.map((word, i) => told(word, names[argOffset + i]));
     if (bin === "printf") return printfText(words[0] === "--" ? words.slice(1) : words) ?? (exhaust("length"), "");
-    if (bin === "find") return foundBy(words).join(words.includes("-print0") ? "\0" : "\n");
+    if (bin === "find") return (some ? foundBy : found)(words).join(words.includes("-print0") ? "\0" : "\n");
     if (bin === "ls") return words.filter((word) => /^(?!-)(?:[\s\S]*[*?]|[\s\S]*\w$)/.test(word)).join("\n");
-    if (bin !== "echo") return /^(?:cat|tee|sort|uniq|head|tail|tac|grep)$/.test(bin) ? readBy(tokens, names, read) : "";
+    if (bin !== "echo") return /^(?:cat|tee|sort|uniq|head|tail|tac|grep)$/.test(bin) ? readBy(tokens, names, () => read(some || /^(?:head|tail|grep)$/.test(bin))) : "";
     const line = words.slice(words.findIndex((word) => !/^-[neE]+$/.test(word))).join(" ");
     return line.includes("\\") ? `${line}\n${escaped(line)}` : line;
-  }, fed)()).join("\n");
+  }, fed)(some)).join("\n");
 
   /** Reads `unit` in every way its shell may read it; `as` is `ps` for this text. */
   function walkUnit(unit, as) {
@@ -1314,11 +1319,7 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
       readings.forEach(([text, mode], k) => {
         let repeats = k > 0;
         // A later reading skips what an earlier one has walked, up to the first difference between them.
-        const again = (...what) => {
-          const at = readings.length > 1 && JSON.stringify(what);
-          if (at) { repeats &&= seen.has(at); seen.add(at); }
-          return at && repeats;
-        };
+        const again = (...what) => { const at = readings.length > 1 && JSON.stringify(what); if (at) { repeats &&= seen.has(at); seen.add(at); } return at && repeats; };
         if (k === 0) walkText(text, mode, as, again); else vars.joined(() => walkText(text, mode, as, again));
       });
     } finally { visiting.delete(key); depth--; }
@@ -1346,7 +1347,7 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
       const placeOf = (hd) => spots.findIndex(([s, e]) => hd.cut - from > s && hd.cut - from - 1 <= e);
       for (const hd of own) { waiting.delete(hd); walkHeredoc(hd, pipeline, spots[placeOf(hd)] ?? [0, pipeline.length], mode, as, again); }
       /** What stage `n` reads: its heredoc, or what the stage in front of it prints. */
-      const fed = (n, hd = own.findLast((h) => placeOf(h) === n)) => (texts[n] ??= hd ? bodyOf(hd, get, mode) : n > 0 ? printed(stages[n - 1], mode, get, () => fed(n - 1)) : outer());
+      const fed = (n, some = false, hd = own.findLast((h) => placeOf(h) === n)) => (texts[some ? n + stages.length : n] ??= hd ? bodyOf(hd, get, mode) : n > 0 ? printed(stages[n - 1], mode, get, (less) => fed(n - 1, less), some) : outer(some));
       if (stopped !== null || over()) return;
       if (onPipeline && stages.length > 1 && !again("|", pipeline)) {
         const bins = [], hit = onPipeline(stages, (n) => (bins[n] ??= programsIn(stages[n], as)));
@@ -1354,7 +1355,7 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
       }
       for (const [n, part] of stages.entries()) {
         if (stopped !== null || over()) return;
-        input = () => fed(n);
+        input = (some) => fed(n, some);
         // A stage of a pipeline and a background command run in a process of their own; in zsh a pipeline may end with `|`.
         if (stages.length > 1 || after === "&" || /\|&?\s*$/.test(pipeline)) vars.joined(() => walkPart(part, mode, as, again)); else walkPart(part, mode, as, again);
       }
@@ -1441,9 +1442,12 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
     } else if (aliases.has(rawBin) && !expanding.has(rawBin)) {
       expanding.add(rawBin); walkApart([[aliases.get(rawBin), ...args.map((word) => quoteWord(word))].join(" ")], inShell); expanding.delete(rawBin);
     }
-    // git and other programs start the editor, the pager and the browser these variables name.
-    const started = [...tokens.slice(0, bin ? argOffset - 1 : argOffset), ...(bin === "export" ? args : [])].flatMap((word) => /^(?:\w*(?:EDITOR|PAGER)|VISUAL|BROWSER)=([\s\S]+)$/.exec(word)?.[1] ?? []);
-    const children = [...extractNestedCommands(reading, names.slice(argOffset), /^(?:xargs|cmd|pwsh|powershell)$/.test(bin) ? readBy(tokens, names, input) : ""), ...started], outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
+    // git and other programs start the editor, the pager and the browser these variables name; one that the environment names is the owner's choice.
+    const exports = bin === "export" || (ENV_DECL_BINS.has(bin) && args.some((a) => /^-\w*x/.test(a))), started = tokens.slice(0, exports ? tokens.words : argOffset - (bin ? 1 : 0)).flatMap((word, i) => {
+      const value = /^(?:\w*(?:EDITOR|PAGER)|VISUAL|BROWSER)=([\s\S]+)$/.exec(word)?.[1];
+      return !value ? [] : [...names[i]].some((name) => vars.given.has(name)) ? [value] : [value.replace(/^(?:\$\{\w+:?[-=])+([^{}]*)\}+/, "$1").replace(/^\$(?!\{?(?:HOME|PWD|TMPDIR)\b)(?:\w+|\{\w+\})(?=\s|$)/, ":")];
+    });
+    const children = [...extractNestedCommands(reading, names.slice(argOffset), /^(?:xargs|cmd|pwsh|powershell)$/.test(bin) ? readBy(tokens, names, input) : "", found), ...started], outer = vars, before = new Map(vars.last), here = bin === "eval" || bin === "trap";
     if (children.length === 0) return;
     if (!here) vars = outer.copy(); else if (tokens.assigned > 0) walkApart(children, inShell); // `x=1 trap "$x" EXIT` reads x before it is set
     const prefix = tokens.slice(0, argOffset - 1).map((word, i) => vars.assign(word, names[i])).filter(Boolean);

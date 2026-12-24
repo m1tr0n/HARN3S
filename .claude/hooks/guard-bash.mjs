@@ -23,7 +23,7 @@ import {
   sandboxWrapDisabledReason,
   tooComplexReason,
 } from "../../harness/global/core.mjs";
-import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, gitCommandOf, read, redirectionAt, visitCommand, within } from "../../harness/global/shell-parser.mjs";
+import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, extractNestedCommands, gitCommandOf, read, redirectionAt, visitCommand, within } from "../../harness/global/shell-parser.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -320,7 +320,7 @@ const NETWORK_BINS = setOf("gh curl wget ssh scp sftp nc ncat telnet ping dig pg
 const PROCESS_BINS = setOf("pgrep pidof pkill killall ps lsof fuser ss netstat kill"), PACKAGE_BINS = setOf("npm pnpm yarn pip pip3");
 const THIS_MACHINE_RE = /\blocalhost\b|\b127\.0\.0\.1\b|\b0\.0\.0\.0\b|\[::1\]/, USER_FOLDER_RE = /^(?:~(?:\/|$)|\$\{?(?:HOME|TMPDIR)\b|\/(?:tmp|var|home|root|Users|Volumes|private|run|mnt|media|srv|data)(?:\/|$))/;
 
-const GIT_LOCK_COMMANDS = setOf("add am checkout cherry-pick commit merge mv rebase reset restore revert rm switch");
+const GIT_LOCK_COMMANDS = setOf("add am bisect checkout cherry-pick commit filter-branch merge mv rebase reset restore revert rm switch");
 /** Whether git, started in `dir`, takes a repository inside the project: the sandbox closes the `.git` of the project only. */
 function inInnerRepository(dir, root) {
   for (let at = dir; at !== root && at !== path.dirname(at); at = path.dirname(at)) if (existsSync(path.join(at, ".git"))) return true;
@@ -328,22 +328,32 @@ function inInnerRepository(dir, root) {
 }
 
 /**
- * Why a command with a loop, condition, block or brace list would fail, be misled or never end in the sandbox, with advice, or null: it calls the
- * network, writes to `.git`, looks at other processes, or waits for a file outside the project. What the command started itself it can reach there.
+ * Why a command that runs in the sandbox would fail, be misled or never end there, with advice, or null. One with a loop, condition, block or brace
+ * list (`constructs`) calls the network, writes to `.git`, looks at other processes, or waits for a file outside the project; what the command started
+ * itself it can reach there. In another, git writes to `.git` and starts the program that needs the sandbox.
  */
-function hiddenBySandbox(command, root, cwd = root) {
+function hiddenBySandbox(command, root, cwd = root, constructs = true) {
   const starts = /(?<!&)&(?!&)/.test(command.replace(QUOTED_RE, "''").replace(FD_COPY_RE, " ")), found = {};
   let dir = path.resolve(cwd), inner = inInnerRepository(dir, root);
   visitCommand(command, {
     ps: false,
     onConstruct: flattenControl,
-    onPart: ({ tokens, unwrapped: { bin, args } }) => {
+    onPart: ({ tokens, unwrapped }) => {
+      const { bin, args, argOffset } = unwrapped;
       if (/^command\0-[vV]/.test(tokens.join("\0")) || args.some((a) => /^(?:--version|--help|-V)$/.test(a))) return;
       const git = bin === "git" ? gitCommandOf(args) ?? "" : "";
       const calls = NETWORK_BINS.has(bin) || /^(?:push|pull|fetch|clone|ls-remote)$/.test(git) || (bin === "rsync" && args.some((a) => /^[^/:]+:/.test(a)))
         || (PACKAGE_BINS.has(bin) && /^(?:install|i|ci|add|view|publish)$/.test(args.find((a) => !a.startsWith("-")) ?? ""));
       if (calls && !(starts && THIS_MACHINE_RE.test(tokens.join(" ")))) found.network ??= bin;
-      if (GIT_LOCK_COMMANDS.has(git) || (git === "stash" && !/^(?:list|show)$/.test(args[args.indexOf(git) + 1] ?? ""))) found.git ??= `git ${git}`;
+      if (GIT_LOCK_COMMANDS.has(git) || (git === "stash" && !/^(?:list|show)$/.test(args[args.indexOf(git) + 1] ?? ""))) {
+        found.git ??= `git ${git}`;
+        const edits = tokens.slice(0, argOffset - 1).flatMap((word) => /^(?:\w*EDITOR|VISUAL)=([\s\S]+)$/.exec(word)?.[1] ?? []);
+        for (const child of constructs ? [] : [...extractNestedCommands(unwrapped), ...edits]) {
+          const own = sandboxRequirementFor(child, { root, cwd: dir, ps: false });
+          if (own) found.started ??= { git: `git ${git}`, child, advice: edits.includes(child) ? "a script cannot edit a text in `.git` there, so give the text with an option such as `-m`, or name `sed -i` as the editor"
+            : `let git start this in its place, so that only the program runs there: \`${own.wrappedCommand}\`` };
+        }
+      }
       if (bin === "cd" || bin === "pushd") {
         dir = path.resolve(dir, args.find((a) => !a.startsWith("-")) ?? "");
         inner ||= /[$`*?[\ufdd0-\ufdd2]/.test(dir) || inInnerRepository(dir, root);
@@ -354,6 +364,10 @@ function hiddenBySandbox(command, root, cwd = root) {
       found.file ??= tokens.find((t) => USER_FOLDER_RE.test(t) && (t[0] !== "/" || path.relative(root, t).startsWith("..")));
     },
   });
+  if (!constructs) {
+    const { git, child, advice } = found.started ?? {};
+    return !git || inner ? null : `\`${git}\` writes to \`.git\`, which the OS sandbox closes, and it starts \`${child.slice(0, 80)}\`, which needs that sandbox; ${advice}`;
+  }
   const why = (what, problem, advice) => `\`${what.slice(0, 60)}\` ${problem}, which the OS sandbox closes, and a command with a loop, condition, block or brace list runs there; run it once per call, or ${advice}`;
   if (found.network) return why(found.network, "needs the network", "let it wait itself: `gh run watch <id> --exit-status`, `curl --retry 30 --retry-delay 2 --retry-connrefused <url>`");
   if (found.git && !inner) return why(found.git, "writes to `.git`", "write it without one: `git add a b && git commit -m x`");
@@ -423,7 +437,7 @@ function judge(payload, root, _opts) {
   const kernel = req && !isPowerShell && !onWindows ? { onConstruct, confined: !/\w\[[^\]]*(?:\$\(|`)/.test(command) } : {};
   let refusal = classifyCommandRefusal(command, { protectedPaths, root, cwd, ps, homeOpen: onWindows, ...kernel }) ||
     (meant !== command ? classifyCommandRefusal(meant, { protectedPaths, root, cwd, ps, homeOpen: onWindows }) : null);
-  const hidden = !refusal && constructs ? hiddenBySandbox(command, root, cwd) : null;
+  const hidden = !refusal && (constructs || (req && !isPowerShell && !onWindows && /\bgit\b/.test(command))) ? hiddenBySandbox(command, root, cwd, constructs) : null;
   if (hidden) refusal = { ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: hidden };
   if (refusal) {
     return {
@@ -560,7 +574,7 @@ export function foreignCodeDestination(command, { root = null, cwd = null } = {}
         dest = d ? path.resolve(git.at, expandHomePath(d)) : null;
       } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
         dest = cloneDest(args.slice(2));
-      } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
+      } else if (bin === "tar" || bin === "bsdtar") {
         const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
         if (extracting) dest = flagValue(args, ["C"], ["--directory"]) ?? ".";
       } else if (bin === "unzip") {

@@ -100,11 +100,7 @@ export function withFileLock(filePath, fn, timeoutMs = 500, staleMs = 5000) {
 }
 
 export function updateJsonState(filePath, mutator, fallback = {}) {
-  return withFileLock(filePath, () => {
-    const next = mutator(readJsonSafe(filePath, fallback));
-    try { writeAtomicJson(filePath, next); } catch {}
-    return next;
-  });
+  return withFileLock(filePath, () => { const next = mutator(readJsonSafe(filePath, fallback)); try { writeAtomicJson(filePath, next); } catch {} return next; });
 }
 
 /** Reads non-comment paths in `docs/PROTECTED.txt`, falling back to built-in control files (audit F32). */
@@ -144,9 +140,7 @@ export function stripNtfsArtifacts(raw) {
     let seg = parts[i];
     if (!seg || seg === "." || seg === "..") continue;
     seg = seg.replace(/:.*$/, "");
-    if (seg && seg !== "." && seg !== "..") {
-      seg = seg.replace(/[. ]+$/, "");
-    }
+    if (seg && seg !== "." && seg !== "..") { seg = seg.replace(/[. ]+$/, ""); }
     parts[i] = seg;
   }
   return `${drive}${parts.join("")}`;
@@ -193,10 +187,7 @@ function isEnvFamilyShortName(seg) {
 function expandShortRel(rel, candidates) {
   const segs = String(rel).split("/");
   if (!segs.some(isShortNameSeg)) return [];
-  return candidates.filter((c) => {
-    const cs = c.split("/");
-    return cs.length === segs.length && cs.every((p, i) => p.toLowerCase() === segs[i].toLowerCase() || shortNameMatches(segs[i], p));
-  });
+  return candidates.filter((c) => { const cs = c.split("/"); return cs.length === segs.length && cs.every((p, i) => p.toLowerCase() === segs[i].toLowerCase() || shortNameMatches(segs[i], p)); });
 }
 
 /** True when a path, filename, or glob targets live credentials or private keys. */
@@ -227,10 +218,9 @@ const SECRET_GLOB_PROBES = [
 ];
 
 /** Regex source for a shell glob. What stands between two stars is taken where it fits first and for good (groups `g<at>_…`): with twenty stars, trying the other places would take minutes. */
-const globSource = (glob, at = 0) => glob.replace(/\[([\s\S][^\]]*)\]|\*+|[?.+^${}()|\\/[\]]/g, (c, set) =>
-  (set ? `[${set.replace(/^!/, "^").replace(/\\/g, "\\\\")}]` : { "*": "\0", "?": "[^/]" }[c[0]] ?? `\\${c}`)).split("\0")
-  .map((part, i, all) => (i === 0 ? part : i === all.length - 1 ? `[^/]*${part}` : `(?=(?<g${at}_${i}>[^/]*?${part}))\\k<g${at}_${i}>`)).join("");
-
+const globSource = (glob, at = 0, any = "[^/]") => glob.replace(/\[([\s\S][^\]]*)\]|\*+|[?.+^${}()|\\/[\]]/g, (c, set) =>
+  (set ? `[${set.replace(/^!/, "^").replace(/[\\\]]/g, "\\$&")}]` : { "*": "\0", "?": any }[c[0]] ?? `\\${c}`)).split("\0")
+  .map((part, i, all) => (i === 0 ? part : i === all.length - 1 ? `${any}*${part}` : `(?=(?<g${at}_${i}>${any}*?${part}))\\k<g${at}_${i}>`)).join("");
 /** Regex source for glob path segments; a `**` segment spans directories. */
 const globSegmentsToRegex = (segs) => segs.map((seg, i) => (seg === "**" ? ".*" : globSource(seg, i))).join("/");
 
@@ -246,19 +236,12 @@ export function globMayMatchSecret(raw) {
   const hasDir = gsegs.length > 1, base = gsegs[gsegs.length - 1], literalStart = !/^[*?[]/.test(base);
   const baseHasLiteral = Boolean(base.replace(/[*?[\]!]/g, ""));
   for (const [probe, kind] of SECRET_GLOB_PROBES) {
-    if (kind === "d") {
-      if (!hasDir) continue;
-    } else {
-      if (!baseHasLiteral) continue;
-      if (kind === "g" && !literalStart) continue;
-    }
+    if (kind === "d") { if (!hasDir) continue; } else { if (!baseHasLiteral) continue; if (kind === "g" && !literalStart) continue; }
     const psegs = probe.split("/"), n = Math.min(psegs.length, gsegs.length);
     if (kind === "d" && n < psegs.length) continue;
     const tailG = gsegs.slice(-n);
     if (kind === "d" && !tailG.slice(0, -1).every((s) => s !== "**" && Boolean(s.replace(/[*?[\]!]/g, "")))) continue;
-    try {
-      if (new RegExp(`^${globSegmentsToRegex(tailG)}$`, "i").test(psegs.slice(-n).join("/"))) return true;
-    } catch { /* malformed glob: ignore */ }
+    try { if (new RegExp(`^${globSegmentsToRegex(tailG)}$`, "i").test(psegs.slice(-n).join("/"))) return true; } catch { /* malformed glob: ignore */ }
   }
   return false;
 }
@@ -291,9 +274,7 @@ export function extractReadCandidates(toolName, input = {}) {
     // A Glob pattern lists file names, it does not read contents (audit F07: `**/.env*` was refused).
     if (k.toLowerCase() === "pattern" && (name === "Glob" || name === "find_by_name")) continue;
     if (k.toLowerCase() === "pattern" && typeof v === "string" && !/[/*\\]/.test(v)) continue;
-    for (const item of typeof v === "string" ? [v] : Array.isArray(v) ? v : []) {
-      if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item);
-    }
+    for (const item of typeof v === "string" ? [v] : Array.isArray(v) ? v : []) { if (typeof item === "string" && item.length > 0 && item.length < 1024) candidates.push(item); }
   }
   return candidates;
 }
@@ -315,12 +296,7 @@ const PS_DYNAMIC_CODE_RE = new RegExp([
 ].join("|"));
 // Quoted text is data: PowerShell quoting (no `\` escapes, typographic quotes) ends a string earliest.
 const PS_QUOTED_RE = /['‘’‚‛][^'‘’‚‛]*['‘’‚‛]|["“”„][^"“”„]*["“”„]/g;
-const PS_WRITE_BINS = new Set([
-  "set-content", "sc", "add-content", "ac", "out-file",
-  "clear-content", "clc", "new-item", "ni",
-  "remove-item", "ri", "del", "erase", "rd", "rmdir",
-  "tee-object",
-]);
+const PS_WRITE_BINS = new Set(["set-content", "sc", "add-content", "ac", "out-file", "clear-content", "clc", "new-item", "ni", "remove-item", "ri", "del", "erase", "rd", "rmdir", "tee-object"]);
 const PS_COPY_BINS = new Set(["copy-item", "cpi", "copy"]);
 const PS_MOVE_BINS = new Set(["move-item", "mi", "move", "rename-item", "rni", "ren"]);
 const PS_PATH_FLAG_RE = /^-(?:path|literalpath|filepath|destination|target|newname)$/i;
@@ -351,9 +327,7 @@ export function realpathThroughAncestor(abs, depth = 0) {
   for (;;) {
     try { return path.join(realpathSync(cur), ...rest); } catch {}
     // A dangling symlink still names its future target.
-    try {
-      if (depth < 40 && lstatSync(cur).isSymbolicLink()) return realpathThroughAncestor(path.join(path.resolve(path.dirname(cur), readlinkSync(cur)), ...rest), depth + 1);
-    } catch {}
+    try { if (depth < 40 && lstatSync(cur).isSymbolicLink()) return realpathThroughAncestor(path.join(path.resolve(path.dirname(cur), readlinkSync(cur)), ...rest), depth + 1); } catch {}
     const up = path.dirname(cur);
     if (up === cur) return path.resolve(abs);
     rest.unshift(path.basename(cur));
@@ -394,10 +368,7 @@ const protectedDirOf = (rel) => PROTECTED_DIRS.find((d) => String(rel).toLowerCa
 const findProtectedHit = (tok, protectedList, root) => {
   const { rels, glob, globRel } = tokenTargets(tok, root);
   const dirs = protectedList.length > 0;
-  if (glob) {
-    const literal = String(globRel ?? "").split(/[*?[]/)[0];
-    return protectedList.find((t) => glob.test(t.replace(/^\.\//, ""))) ?? (dirs && protectedDirOf(literal) ? globRel : null);
-  }
+  if (glob) { const literal = String(globRel ?? "").split(/[*?[]/)[0]; return protectedList.find((t) => glob.test(t.replace(/^\.\//, ""))) ?? (dirs && protectedDirOf(literal) ? globRel : null); }
   if (!rels.length) return null;
   const listed = protectedList.map((t) => t.replace(/^\.\//, ""));
   return protectedList.find((t) => rels.includes(t.replace(/^\.\//, "").toLowerCase())) ??
@@ -453,10 +424,10 @@ const protectedPathspecHit = (tok, protectedList, root) => {
 const HOME_HOOK_FILES = [".claude/settings.json", ".claude/settings.local.json", ".claude.json",
   // Start-up files: code written here runs in every later shell or session (audit F27).
   ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", ".config/fish/config.fish",
-  ".ssh/authorized_keys", ".ssh/config", ".gitconfig", ".config/git/config"];
+  ".ssh/authorized_keys", ".ssh/config", ".gitconfig", ".config/git/config", ".claude/CLAUDE.md"];
 function homeHookFileHit(token) {
   const home = os.homedir().replace(/\\/g, "/");
-  const raw = homePath(stripNtfsArtifacts(token));
+  const raw = stripNtfsArtifacts(homePath(token));
   if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
   const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
   // The harness state (verify cache, Stop start mark, sensors) is outside the workspace so the agent cannot forge it.
@@ -500,10 +471,7 @@ function claudeUserFolderHit(abs, home, env = process.env) {
 const MANAGED_POLICY_DIRS = ["/etc/claude-code", "/library/application support/claudecode", "c:/program files/claudecode", "c:/programdata/claudecode"];
 
 /** The managed policy folder that `abs` (absolute, `/`-separated, lower case) is or lies in, or null. */
-function managedPolicyHit(abs) {
-  const dir = MANAGED_POLICY_DIRS.find((d) => abs === d || abs.startsWith(`${d}/`));
-  return dir ? `managed Claude Code policy (${dir}/)` : null;
-}
+function managedPolicyHit(abs) { const dir = MANAGED_POLICY_DIRS.find((d) => abs === d || abs.startsWith(`${d}/`)); return dir ? `managed Claude Code policy (${dir}/)` : null; }
 
 /** Folders a bulk copy, sync or unpack may not fill: home itself and those holding start-up or config files. */
 const BULK_HOME_DIRS = ["", ".ssh", ".config", ".config/git", ".config/fish"];
@@ -517,7 +485,7 @@ function bulkHomeDirHit(token, cwd = null) {
   const hit = homeHookFileHit(t);
   if (hit) return hit;
   const home = os.homedir().replace(/\\/g, "/");
-  const raw = homePath(stripNtfsArtifacts(t));
+  const raw = stripNtfsArtifacts(homePath(t));
   if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return null;
   const abs = path.resolve(raw).replace(/\\/g, "/").toLowerCase();
   const d = BULK_HOME_DIRS.find((p) => abs === path.resolve(home, p).replace(/\\/g, "/").toLowerCase());
@@ -558,7 +526,7 @@ function claudeConfigCommandWhy(lowerArgs) {
 /** `token` read from the working directory `cwd` when it is a relative path; other tokens, or no `cwd`, unchanged. */
 function atCwd(token, cwd) {
   const t = String(token ?? "");
-  if (!cwd || !t || t.startsWith("-") || /^(?:~|\$\{?HOME\}?)(?=[\\/]|$)/.test(t)) return t;
+  if (!cwd || !t || t.startsWith("-") || /^(?:~|\$\{?(?:env:)?(?:HOME|USERPROFILE)\}?|%(?:HOME|USERPROFILE)%)(?=[\\/]|$)/i.test(t)) return t;
   const slashed = t.replace(/\\/g, "/");
   if (path.isAbsolute(t) || path.posix.isAbsolute(slashed) || /^[a-zA-Z]:\//.test(slashed)) return t;
   return path.resolve(cwd, t);
@@ -577,17 +545,11 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd, texts = []) {
       const long = longs.find((l) => a === l || a.startsWith(`${l}=`));
       if (long) { out.push(a === long ? words[++i] : a.slice(long.length + 1)); continue; }
       if (a.length < 2 || a[0] !== "-" || a[1] === "-") continue;
-      for (let j = 1; j < a.length; j++) {
-        if (shorts.includes(a[j])) { out.push(j + 1 < a.length ? a.slice(j + 1) : words[++i]); break; }
-        if (!/[a-zA-Z0-9]/.test(a[j])) break;
-      }
+      for (let j = 1; j < a.length; j++) { if (shorts.includes(a[j])) { out.push(j + 1 < a.length ? a.slice(j + 1) : words[++i]); break; } if (!/[a-zA-Z0-9]/.test(a[j])) break; }
     }
     return out.filter((v) => typeof v === "string" && v !== "");
   };
-  const firstHit = (vals, at = cwd) => {
-    for (const v of new Set(vals)) { const hit = hitAt(v, at); if (hit) return hit; }
-    return null;
-  };
+  const firstHit = (vals, at = cwd) => { for (const v of new Set(vals)) { const hit = hitAt(v, at); if (hit) return hit; } return null; };
   const dirHit = (dir) => (dir ? homeHookFileHit(dir) : null);
   // A tool that names its own files from the download or archive may not fill home or its config folders.
   const bulkInto = (dirs) => (dirs.length ? dirs.map((d) => bulkHomeDirHit(d, cwd)).find(Boolean) ?? null : (cwd ? bulkHomeDirHit(cwd) : null));
@@ -616,6 +578,8 @@ function toolWriteHit(bin, args, hitAt, joinedHit, cwd, texts = []) {
   if (bin === "git") {
     const git = readGitCommand(args, cwd), sub = git.args[0], words = git.args.slice(1).map(wholeGitOption), named = words.filter((a) => !a.startsWith("-"));
     if (sub === "clone") return firstHit(named, git.at) || dirHit(git.at);
+    // `git merge-file [options] <file> <base> <other>` writes to its first file.
+    if (sub === "merge-file") return words.some((a) => /^-(?:[a-z]*p|-stdout)$/.test(a)) ? null : firstHit([git.args.at(-3)], git.at);
     // `git commit -o` and `git push -o` name no file.
     const files = valuesOf(sub === "archive" || sub === "format-patch" ? ["o"] : [], ["--output", "--output-directory"], words);
     return firstHit(sub === "bundle" && named[0] === "create" ? [...files, named[1]] : files, git.at);
@@ -630,8 +594,8 @@ function parseCopyTargets(args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") { positional.push(...args.slice(i + 1)); break; }
-    if (a.startsWith("--target-directory=")) targetDir = a.slice("--target-directory=".length);
-    else if (a === "-t" || a === "--target-directory") targetDir = args[++i] ?? null;
+    if (/^--t[a-z-]*=/.test(a)) targetDir = a.slice(a.indexOf("=") + 1);
+    else if (a === "-t" || /^--t[a-z-]*$/.test(a)) targetDir = args[++i] ?? null;
     else if (/^-[^-]*t/.test(a)) { const t = a.indexOf("t"); targetDir = t < a.length - 1 ? a.slice(t + 1) : (args[++i] ?? null); }
     else if (COPY_VALUE_FLAGS.has(a)) i++;
     else if (!a.startsWith("-")) positional.push(a);
@@ -640,10 +604,7 @@ function parseCopyTargets(args) {
 }
 
 function isInlineEvalCommand(bin, args) {
-  if (bin === "powershell" || bin === "pwsh") {
-    const kind = parsePowerShellCli(args).kind;
-    return kind === "command" || kind === "encoded" || kind === "positional";
-  }
+  if (bin === "powershell" || bin === "pwsh") { const kind = parsePowerShellCli(args).kind; return kind === "command" || kind === "encoded" || kind === "positional"; }
   if (bin === "cmd") return parseCmdCli(args).kind === "command";
   return programOf(bin, args).kind === "code";
 }
@@ -652,18 +613,18 @@ function isInlineEvalCommand(bin, args) {
 const NODE_OPTIONS = {
   takes: /^(?:-[rC]|--(?:require|import|(?:experimental-)?loader|preload|env-file(?:-if-exists)?|input-type|conditions|inspect-port|title|test-(?:(?:name|skip)-pattern|reporter(?:-destination)?|concurrency|shard|timeout)))$/,
   code: /^(?:-(?:e|p|pe)|--(?:eval|print)(?:=[\s\S]*)?)$/, tells: /^(?:-[hvc]|--(?:version|help|check|v8-options|completion-bash))$/,
-  switches: /^--(?:no-|enable-|inspect(?:-brk|-wait)?$|trace-(?!event|require)|watch$)/,
+  switches: /^--(?:no-|enable-|inspect(?:-brk|-wait)?$|trace-(?!event|require)|watch$)/, more: /^-(?:i|-interactive)$/,
 }, PYTHON_OPTIONS = {
-  takes: /^(?:-[bBdEiIOPqRsSuvx]*[WX]|--check-hash-based-pycs)$/, code: /^-[bBdEiIOPqRsSuvx]*c/, module: /^-[bBdEiIOPqRsSuvx]*m([\s\S]*)$/, tells: /^(?:-[bBdEiIOPqRsSuvx]*[hV?]|--(?:version|help))/,
+  takes: /^(?:-[bBdEiIOPqRsSuvx]*[WX]|--check-hash-based-pycs)$/, code: /^-[bBdEiIOPqRsSuvx]*c/, module: /^-[bBdEiIOPqRsSuvx]*m([\s\S]*)$/, more: /^-[bBdEIOPqRsSuvx]*i/, tells: /^(?:-[bBdEiIOPqRsSuvx]*[hV?]|--(?:version|help))/,
 }, BUN_OPTIONS = { takes: /^--conditions$/, code: /^(?:-[a-zA-Z]*[epE]|--(?:eval|print)$|--eval=)/, tells: /^(?:-[hV]|--(?:version|help))$/ };
 const INTERPRETER_OPTIONS = {
   __proto__: null, node: NODE_OPTIONS, nodejs: NODE_OPTIONS, tsx: NODE_OPTIONS, python: PYTHON_OPTIONS, python3: PYTHON_OPTIONS, bun: BUN_OPTIONS, deno: { ...BUN_OPTIONS, takes: /^(?:-[cL]|--(?:config|import-map|cert|location|seed|ext|log-level))$/, code: /^$/ },
   perl: { takes: /^-[\dacdfglnpsStTuUwWX]*I$/, code: /^-[\dacdfglnpsStTuUwWX]*[eE]/, tells: /^-(?:[hv]|-(?:version|help)$)/, told: /^-V/ },
-  ruby: { takes: /^-[\dacdlnpsSUwWy]*[IrCE]$/, code: /^-[\dacdlnpsSUwWy]*e/, tells: /^(?:-h|--(?:version|help|copyright)$)/, told: /^-v$/ },
+  ruby: { takes: /^-[\dacdlnpsSUvwWy]*[IrCE]$/, code: /^-[\dacdlnpsSUvwWy]*e/, tells: /^(?:-h|--(?:version|help|copyright)$)/, told: /^-v$/ },
 };
 /**
  * What an interpreter runs, by `kind` ("code", "module", "script", "test", "input", or "tells": nothing), the index `at` of the word that says so, and the `words` that name programs.
- * `unsure`: the program stands behind an option that may take it for its value, and what would then run comes later.
+ * `unsure`: the program stands behind an option that may take it for its value, and what would then run comes later. `more`: `-i` goes on with the input.
  */
 function programOf(bin, args) {
   if (SHELL_BINS.has(bin)) {
@@ -672,12 +633,14 @@ function programOf(bin, args) {
   }
   const how = INTERPRETER_OPTIONS[bin], found = [], runs = bin === "deno" || bin === "bun";
   let test = false, told = false, options = true, i = 0;
-  if (!how || (runs && /^(?:eval|test)$/.test(args[0]))) return { kind: how && (args[0] === "eval" ? "code" : "tells"), at: 0, words: [] };
-  for (i = runs && args[0] === "run" ? 1 : 0; i < args.length && (test || found.length === 0); i++) {
+  const verb = runs ? args.findIndex((a, k) => !a.startsWith("-") && !how.takes.test(args[k - 1])) : -1;
+  if (!how || /^(?:eval|test)$/.test(args[verb])) return { kind: how && (args[verb] === "eval" ? "code" : "tells"), at: verb, words: [] };
+  for (i = args[verb] === "run" ? verb + 1 : 0; i < args.length && (test || found.length === 0); i++) {
     const a = args[i], module = how.module?.exec(a);
     if (options && a === "--") options = false;
     else if (!options || a === "-" || !a.startsWith("-")) found.push(i);
-    else if (how.code.test(a)) return { kind: "code", at: i, words: [] };
+    // `node -p` without code takes its input for it. With `-i` python and node go on with the input; for perl and ruby it means an edit in place.
+    else if (how.code.test(a)) return { kind: how === NODE_OPTIONS && i === args.length - 1 && !a.includes("=") ? "input" : "code", at: i, words: [], more: args.slice(0, how === PYTHON_OPTIONS ? i + 1 : undefined).some((b) => how.more?.test(b)) };
     else if (module) return { kind: "module", at: i, words: [module[1] || (args[i + 1] ?? "")] };
     else if (how.tells.test(a)) return { kind: "tells", at: i, words: [] };
     else if (how.takes.test(a)) i++;
@@ -705,15 +668,16 @@ function parsePowerShellPathArgs(args) {
 
 const IN_PLACE_RE = { __proto__: null, sed: /^-(?:[nErsuzalb]*[iI]|-i)/, perl: /^-(?:0x[\da-fA-F]{1,8}|[\dacdfglnpsStTuUwWX])*i/, ruby: /^-[\dacdlnpsSUvwWy]*i/ };
 /** Whether `sed`, `perl`, `ruby` or `awk` writes to the files it is given; `-I` does so in the sed of macOS. */
-export const editsInPlace = (bin, args) => args.some((a) => (bin === "awk" ? /^(?:-i|--include=)?(?:.*\/)?inplace(?:\.awk)?$/ : IN_PLACE_RE[bin])?.test(a));
-
+export const editsInPlace = (bin, args) => args.some((a) => (bin === "awk" ? /^(?:-i|--inc[a-z]*=)?(?:.*\/)?inplace(?:\.awk)?$/ : IN_PLACE_RE[bin])?.test(a));
 function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = null) {
   // A relative path is judged where it lands: from the working directory, not the repository root.
-  const hitAt = (tok, at) => {
-    const norm = atCwd(deobfuscatePsToken(tok), at);
-    return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root) || homeHookFileHit(norm);
-  };
+  const hitAt = (tok, at) => { const norm = atCwd(deobfuscatePsToken(tok), at); return findProtectedHit(norm, protectedList, root) || isProtectedGitPath(norm, root) || homeHookFileHit(norm); };
   const hitOf = (tok) => hitAt(tok, cwd);
+  /** The protected file in the folder `tok` names, or the one it is. */
+  const holds = (tok) => {
+    const at = atCwd(deobfuscatePsToken(tok), cwd ?? root), { glob } = tokenTargets(at, root), abs = path.resolve(homePath(at));
+    return hitOf(tok) ?? (root ? protectedList.find((p) => (glob ? p.split("/").some((_, i, all) => glob.test(all.slice(0, i).join("/"))) : !/^\.\.|^[a-z]:/i.test(path.relative(abs, path.join(root, p))))) : null);
+  };
   const firstPosHit = (arr, skip = null) => {
     for (let i = 0; i < arr.length; i++) { if (skip && arr[i] === skip) { i++; continue; } if (!arr[i].startsWith("-")) { const h = hitOf(arr[i]); if (h) return h; } }
     return null;
@@ -726,10 +690,7 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
   if (bin === "dd") return args.filter((a) => a.startsWith("of=")).map((a) => hitOf(a.slice(3))).find(Boolean) ?? null;
   const joinedHit = (dir, srcs) => {
     const d = normalizeRelative(deobfuscatePsToken(dir));
-    return srcs.map((s) => {
-      const sb = baseBin(deobfuscatePsToken(s));
-      return hitOf(d === "." ? sb : `${d}/${sb}`);
-    }).find(Boolean) ?? null;
+    return srcs.map((s) => { const sb = baseBin(deobfuscatePsToken(s)); return hitOf(d === "." ? sb : `${d}/${sb}`); }).find(Boolean) ?? null;
   };
   const toolHit = toolWriteHit(bin, args, hitAt, joinedHit, cwd, hereStringsOf(tokens));
   if (toolHit) return toolHit;
@@ -739,12 +700,9 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
     const bulkDst = targetDir ?? (positional.length >= 2 ? positional[positional.length - 1] : null);
     const bulkSrcs = targetDir ? positional : positional.slice(0, -1);
     const recursive = bin === "mv" || args.some((a) => a === "--recursive" || a === "--archive" || /^-[a-zA-Z]*[rRa]/.test(a));
-    if ((bin === "cp" || bin === "mv") && bulkDst && recursive && bulkSrcs.some(isContentsSource)) {
-      const bulk = bulkHomeDirHit(deobfuscatePsToken(bulkDst), cwd);
-      if (bulk) return bulk;
-    }
+    if ((bin === "cp" || bin === "mv") && bulkDst && recursive && bulkSrcs.some(isContentsSource)) { const bulk = bulkHomeDirHit(deobfuscatePsToken(bulkDst), cwd); if (bulk) return bulk; }
     // `mv` removes the source name; `ln` and `cp -l` give a protected file a second, unprotected name (audit F28).
-    if (bin === "mv" || bin === "ln" || (bin === "cp" && args.some((a) => /^(?:-(?!filter|include|[Ll]iteral|[Pp]ass[Tt])[abcdfHiLnPpRrTuvxXZ]*[ls]|--(?:l|sy))/.test(a)))) { const h = positional.map(hitOf).find(Boolean); if (h) return h; }
+    if (bin === "mv" || bin === "ln" || (bin === "cp" && args.some((a) => /^(?:-(?!filter|include|[Ll]iteral|[Pp]ass[Tt])[abcdfHiLnPpRrTuvxXZ]*[ls]|--(?:l|sy))/.test(a)))) { const h = (bin === "ln" ? [] : bulkSrcs).map(holds).find(Boolean) ?? positional.map(hitOf).find(Boolean); if (h) return h; }
     if (targetDir) return hitOf(targetDir) || joinedHit(targetDir, positional);
     if (positional.length >= 2) { const dst = positional[positional.length - 1]; return (bin === "mv" ? null : hitOf(dst)) || joinedHit(dst, positional.slice(0, -1)); }
     return bin === "ln" && positional.length === 1 ? hitOf(baseBin(positional[0])) : null;
@@ -762,7 +720,7 @@ function checkProtectedMutation(tokens, unwrapped, protectedList, root, cwd = nu
     const srcs = sources.length > 0 || destinations.length === 0 ? from : positional;
     return any(destinations.length > 0 ? destinations : srcs.length > 0 && positional.length > 0 ? [last] : [], (d) => hitOf(d) || joinedHit(d, srcs));
   }
-  const direct = any([...sources, ...destinations, ...newNames, ...positional], hitOf);
+  const direct = any([...sources, ...destinations, ...newNames, ...positional], hitOf) ?? (PS_MOVE_BINS.has(psBin) ? any(from, holds) : null);
   if (direct) return direct;
   if (PS_WRITE_BINS.has(psBin)) return psBin === "new-item" || psBin === "ni" ? any(names, hitOf) ?? any(all, (dir) => joinedHit(dir, names)) : null;
   if (all.length === 0) return null;
@@ -788,7 +746,7 @@ export function readGitCommand(args, cwd = null) {
   return { args: args.slice(i), overrides, at };
 }
 
-const isTreeWildcard = (w) => w === ":/" || new Set([".", "..", "*"]).has(w.replace(/\\/g, "/").replace(/\/+$/, ""));
+const isTreeWildcard = (w) => w === ":/" || new Set([".", "..", "*"]).has(w.replace(/\\/g, "/").replace(/(?:\/\.?)+$/, ""));
 
 const GIT_SIMPLE_RULES = [
   ["reset", (r) => r.includes("--hard"), REFUSAL_RULES.GIT_RESET_HARD, "`git reset --hard` discards uncommitted work irreversibly"],
@@ -799,10 +757,10 @@ const GIT_SIMPLE_RULES = [
 ];
 
 // Git config keys whose value git runs as a program, or that redirect commands (audit F23, F27).
-const GIT_EXEC_KEY_RE = /^(?:core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|filter\.[^.]+\.(?:clean|smudge|process)|diff\.[^.]+\.(?:textconv|command)|(?:diff|merge)tool\..+\.(?:cmd|path)|merge\.[^.]+\.driver|alias\..+|credential\.(?:.+\.)?helper|uploadpack\.packobjectshook|pager\..+|interactive\.difffilter|init\.templatedir|include\.path|includeif\..+\.path|exec-path)$/i;
+const GIT_EXEC_KEY_RE = /^(?:tar\..+\.command|remote\..+\.(?:uploadpack|receivepack)|core\.(?:fsmonitor|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|filter\.[^.]+\.(?:clean|smudge|process)|diff\.[^.]+\.(?:textconv|command)|(?:diff|merge)tool\..+\.(?:cmd|path)|merge\.[^.]+\.driver|alias\..+|credential\.(?:.+\.)?helper|uploadpack\.packobjectshook|pager\..+|interactive\.difffilter|init\.templatedir|include\.path|includeif\..+\.path|exec-path)$/i;
 const GIT_HARMLESS_PROGRAM_RE = /^(?:true|:|cat|less|more)$/;
 const gitExecKeyRefusal = (key, value) =>
-  GIT_EXEC_KEY_RE.test(key) && !(value !== undefined && /^(?:core\.(?:pager|editor)|sequence\.editor|pager\..+)$/i.test(key) && GIT_HARMLESS_PROGRAM_RE.test(String(value).trim()))
+  (GIT_EXEC_KEY_RE.test(key) || (/^submodule\..+\.update$/i.test(key) && /^\s*!|[$`]/.test(value ?? ""))) && !(value !== undefined && /^(?:core\.(?:pager|editor)|sequence\.editor|pager\..+)$/i.test(key) && GIT_HARMLESS_PROGRAM_RE.test(String(value).trim()))
     ? { ruleId: REFUSAL_RULES.GIT_CONFIG_EXEC, reason: `git config key \`${key}\` makes git run a program or redirect a command; set it by hand if it is really needed` }
     : null;
 const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "-l", "--list", "--get-urlmatch", "get", "list"]);
@@ -810,7 +768,7 @@ const GIT_CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "-l
 const GIT_CONFIG_VERB_RE = /^(?:list|get|set|add|edit|unset|(?:rename|remove)-section)$/, GIT_CONFIG_VALUE_FLAGS = new Set(["-f", "--file", "--blob", "-t", "--type", "--default", "--comment", "--value", "--url"]);
 /** The long options the rules below look for. git takes the beginning of one for the whole: `--har` is `--hard`. */
 const GIT_LONG = ("--hard --force --no-verify --all --update --delete --discard-changes --mirror --prune --keep --merge --stdin --apply --repo --output --output-directory "
-  + "--expire --expire-unreachable --unset --remove-section --rename-section").split(" ");
+  + "--expire --expire-unreachable --unset --remove-section --rename-section --create --force-create --orphan").split(" ");
 const wholeGitOption = (w) => { const name = /^--\w[\w-]*/.exec(w)?.[0]; return name ? (GIT_LONG.find((o) => o.startsWith(name)) ?? name) + w.slice(name.length) : w; };
 const GIT_SECRET_KEY_RE = /credential|extraheader|token|password|passwd|secret/i;
 
@@ -945,8 +903,8 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
     return { ruleId: fromFileRule, reason: `\`git ${sub} --pathspec-from-file\` takes its paths from a file the guard cannot check against docs/PROTECTED.txt; name the paths on the command line` };
   }
   if (sub === "checkout" || sub === "switch") {
-    const isCo = sub === "checkout", vFlags = isCo ? GIT_FLAGS.checkout : GIT_FLAGS.switch, crRe = isCo ? /^-[bB]./ : /^-[cC]./;
-    const crFlags = isCo ? new Set(["-b", "-B", "--orphan"]) : new Set(["-c", "-C", "--orphan"]);
+    const isCo = sub === "checkout", vFlags = isCo ? GIT_FLAGS.checkout : GIT_FLAGS.switch, crRe = isCo ? /^(?:-[bB].|--orphan=)/ : /^(?:-[cC].|--(?:(?:force-)?create|orphan)=)/;
+    const crFlags = isCo ? new Set(["-b", "-B", "--orphan"]) : new Set(["-c", "-C", "--create", "--force-create", "--orphan"]);
     let sawCreate = false, afterDD = false;
     const pos = [];
     for (let i = 0; i < rest.length; i++) {
@@ -965,7 +923,7 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
     }
     const to = pos.length === 1 && !(isCo && afterDD) ? pos[0] : null;
     // `git checkout <name>` means the file of that name where there is one.
-    const guess = !isCo || rest.at(-1) === "--" || !existsSync(path.resolve(cwd ?? root ?? "", to ?? ""));
+    const guess = !isCo || rest.at(-1) === "--" || !existsSync(path.resolve(parsedGit.at ?? root ?? "", to ?? ""));
     const why = to ? moveRefusal(`git ${sub}`, to, protectedList, root, guess) : null;
     if (why) return why;
   }
@@ -975,6 +933,12 @@ function checkGitCommand(parsedGit, protectedList, root, cwd) {
   }
   if (sub === "read-tree" && restLower.some((w) => /^-[a-z]*u[a-z]*$/.test(w))) {
     return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: "`git read-tree -u` rewrites the working tree from a tree the guard does not check; `git switch` and `git checkout <rev>` are checked" };
+  }
+  // `git -C <folder>` names a repository of its own there, such as a clone.
+  let top = path.resolve(parsedGit.at ?? root ?? "");
+  while (root && top !== path.resolve(root) && top !== path.dirname(top) && existsSync(top) && !existsSync(path.join(top, ".git"))) top = path.dirname(top);
+  if (sub === "sparse-checkout" && /^(?:set|init|reapply)$/.test(restLower[0]) && protectedList.length > 0 && root && top === path.resolve(root)) {
+    return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: "`git sparse-checkout` takes files out of the working tree, the guards and other protected files among them; for another repository use `git -C <its folder> sparse-checkout …`" };
   }
   if (sub === "apply" || sub === "am") {
     const files = rest.filter((w) => w === "-" || !w.startsWith("-"));
@@ -1043,8 +1007,9 @@ function checkRmCommand(bin, args) {
   let recursive = false;
   const targets = [];
   for (const a of args) { const low = a.toLowerCase(); if (low === "--recursive" || low === "-recurse" || low === "/s" || /^-[a-z]*r[a-z]*$/.test(low)) recursive = true; else if (!low.startsWith("-") || low === "-") targets.push(a); }
-  if (!recursive) return null;
-  for (const t of targets) {
+  // Any file that `find` found below a folder: `find . -type f -exec rm {} +`.
+  const found = bin === "rmdir" ? [] : targets.filter((t) => t.endsWith(`/./${INPUT}`)).map((t) => t.slice(0, -INPUT.length - 2) || "/");
+  for (const t of recursive ? [...targets, ...found] : found) {
     let norm = t.replace(/\\/g, "/");
     if (norm === "/*") norm = "/"; else if (norm.endsWith("/*")) norm = norm.slice(0, -2) || "/";
     if (norm !== "~" && !norm.startsWith("$")) norm = path.posix.normalize(norm);
@@ -1070,7 +1035,7 @@ const PRELOAD_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--exp
 const INLINE_RUNTIME_RE = /(['"`]\s*[+.]\s*|\s*[+.]\s*['"`]|\$\{|\[\s*['"`]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3}|\b(?:fs|node:fs|child_process|node:child_process|os|sys|pathlib|shutil|subprocess|socket|urllib|requests|http|https|net|dgram|tls|vm|worker_threads|module|builtins|io|codecs|glob|process\.env|process\.mainModule|environ|getenv|require|import|__import__|open|readFile|readFileSync|writeFile|writeFileSync|appendFile|readdir|stat|lstat|unlink|rmSync|mkdir|rename|copyFile|spawn|exec|execSync|execFile|fork|fetch|eval|Function|compile|getattr|globals|locals|vars|chr|ord|fromCharCode|fromCodePoint|atob|btoa|Buffer\.from|base64|fromhex|decode|encode|read_text|read_bytes|write_text|write_bytes|system|qx|File|IO|Dir|ENV|Net|Socket|Deno|Bun)\b)/;
 
 function isSecretArg(tok) {
-  const cleaned = deobfuscatePsToken(tok);
+  const cleaned = deobfuscatePsToken(tok).replaceAll(`${INPUT}/`, "");
   const eq = cleaned.indexOf("="), at = cleaned.indexOf("@");
   const rhs = cleaned.startsWith("-") ? (eq !== -1 ? cleaned.slice(eq + 1) : at !== -1 ? cleaned.slice(at + 1) : "") : (eq !== -1 ? cleaned.slice(eq + 1) : cleaned);
   return rhs ? isSecretPath(rhs.startsWith("@") ? rhs.slice(1) : rhs) : false;
@@ -1089,16 +1054,13 @@ function checkPsEncodedCommandRefusal(bin, args) {
   if (bin !== "powershell" && bin !== "pwsh") return null;
   const parsed = parsePowerShellCli(args);
   if (parsed.kind === "encoded" && !isPrintableUtf16LePayload(parsed.payload)) {
-    return {
-      ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER,
-      reason: "executing an opaque or dynamic PowerShell -EncodedCommand payload bypasses static inspection",
-    };
+    return { ruleId: REFUSAL_RULES.PIPE_CODEC_TO_INTERPRETER, reason: "executing an opaque or dynamic PowerShell -EncodedCommand payload bypasses static inspection" };
   }
   return null;
 }
 
 // In `-e --exclude .env` the option is the value of another one: behind such a letter, or as a value of a bundle such as `tar cf`.
-const EXCLUDE_VALUE_LETTERS = { grep: "efmABCDd", egrep: "efmABCDd", fgrep: "efmABCDd", tar: "bCfFgHIKLNTVX", bsdtar: "bCfITXs", rsync: "efBTM", rg: "efgtTmABCMjrdE", diff: "xXUCIWFL" }, isNot = (a) => a === "-not" || a === "!", isOr = (a) => a === "-o" || a === "-or";
+const EXCLUDE_VALUE_LETTERS = { grep: "efmABCDd", egrep: "efmABCDd", fgrep: "efmABCDd", tar: "bCfFgHIKLNTVX", bsdtar: "bCfITXs", rsync: "efBTM", rg: "efgtTmABCMjrdE", diff: "xXUCIWFL" };
 /** Whether argument `i` names what the command leaves out, or what it only tests or keeps as a value, so that no file of this name is read. */
 function onlyNames(bin, args, i) {
   const option = args[i - 1] ?? "", before = args[i - 2] ?? "", letters = EXCLUDE_VALUE_LETTERS[bin];
@@ -1109,12 +1071,85 @@ function onlyNames(bin, args, i) {
       && (!before.startsWith("-") || /^--(?:[\w-]+=|delete|archive$|verbose$|progress$|recursive$|create$)/.test(before) || (/^-\w+$/.test(before) && !letters.includes(before.at(-1))))));
   }
   if (bin !== "find" || !/^-i?(?:name|path|regex|wholename)$/.test(option)) return false;
-  let depth = 0;
-  const levels = args.map((a) => (depth += (a === "(") - (a === ")")));
-  if (levels[i] !== 0 || !isNot(before)) return levels[i] === 0 && args[i + 1] === "-prune" && isOr(args[i + 2]);
-  // In `-printf ! -name .env` the `!` is a value; behind an `-o` other files, those of this name too, get the next action.
-  return !/^(?:!|-(?!(?:o|or|a|and|print|print0|prune|mount|xdev|depth|empty)$))/.test(args[i - 3] ?? "") && !args.some((a, k) => k > i && levels[k] === 0 && (isOr(a) || a === ","));
+  const from = findTestsAt(args);
+  return playFind(args.slice(from), { fit: i - from }).gets.size === 0;
 }
+// --- What `find` hands on. The rules know some files by their place, so its tests are played through for these.
+/** Where the tests of `find` begin, behind the folders. */
+const findTestsAt = (args) => { const at = args.findIndex((a) => /^(?:-[a-z]{2}|[(!])/.test(a)); return at < 0 ? args.length : at; };
+// Words of `find` that take no value, those among them only the disk can answer, and those that act on a file.
+const FIND_ALONE_RE = /^-(?:acl|d|depth|daystart|delete|empty|executable|false|follow|(?:no)?ignore_readdir_race|ls|mount|no(?:group|user|leaf|warn)|print0?|prune|quit|readable|sparse|true|warn|writable|x|xattr|xdev)$/;
+const FIND_RUNS_RE = /^-(?:exec|ok)(?:dir)?$/, FIND_DISK_RE = /^-(?:acl|delete|empty|executable|no(?:group|user)|quit|readable|sparse|writable|xattr)$/, FIND_ACTS_RE = /^-(?:(?:exec|ok)(?:dir)?|delete|f?(?:ls|print[0f]?))$/;
+/** Whether `glob` fits all of `text` as `find` reads it: a star takes slashes and dots as well. */
+const findFits = (glob, text) => { try { return new RegExp(`^${globSource(glob.replace(/\\([^\\\]!^])/g, "[$1]"), 0, "[^]")}$`).test(text); } catch { return false; } };
+/** 0 where the pattern of `-regex` cannot fit, else 0.5: an option says whether it is written as for emacs, grep or egrep, and with a repeated group or many repeats it may take endless time. */
+const findRegexFits = (value, text, fold) => {
+  if (/\)\\?[*+?{]|(?:[*+?{][^*+?{]*){6}/.test(value)) return 0.5;
+  const swapped = (chars) => value.replace(chars, (c) => (c.length === 1 ? `\\${c}` : c[1]));
+  try { return [value, swapped(/\\?[()|]/g), swapped(/\\?[(){}|+?]/g)].some((re) => new RegExp(`^(?:${re})$`, fold).test(text)) ? 0.5 : 0; } catch { return 0.5; }
+};
+/** Plays the tests of `find` through for one file: `gets` are the places of the actions that get it, -1 where `find` prints it; `left`: `-prune` keeps `find` out of it. Known of the file may be its
+ * name `base`, its path `at` as `find` prints it, its `depth`, whether it is a folder with files (`dir`), and `fit`, the place of a pattern that fits it. */
+function playFind(tests, { base, at, depth, dir, fit }) {
+  if (tests.length > 600) return { gets: { has: () => true, size: 1 }, left: false }; // too many to play: any action may get the file
+  const gets = new Set(), acts = tests.some((a) => FIND_ACTS_RE.test(a)), late = tests.some((a) => /^-(?:d|depth|delete)$/.test(a));
+  let i = 0, left = false, least = 0, most = Infinity;
+  const one = (run) => { // 1: yes, 0: no, 0.5: nobody can tell; `run`: whether `find` gets to this test
+    const place = i++, test = tests[place] ?? "", value = tests[i] ?? "", [, fold, what] = /^-(i?)(name|path|wholename|regex)$/.exec(test) ?? [], text = what === "name" ? base : at;
+    if (test === "!" || test === "-not") return 1 - one(run);
+    if (test === "(") { const res = any(run); i++; return res; }
+    if (run > 0 && FIND_ACTS_RE.test(test)) gets.add(/^-(?:ls|print[0f]?)$/.test(test) ? -1 : place);
+    if (FIND_RUNS_RE.test(test)) { while (i < tests.length && tests[i] !== ";" && !(tests[i] === "+" && tests[i - 1] === "{}")) i++; i++; return 0.5; }
+    if (test === "-prune") left ||= run === 1 && !late;
+    if (FIND_ALONE_RE.test(test) && !(test === "-depth" && /^\d+$/.test(value))) return test === "-false" || (test === "-empty" && dir) ? 0 : FIND_DISK_RE.test(test) ? 0.5 : 1;
+    // A word nobody can tell, such as `$x`, hides no action.
+    if (test[0] === "-" && !FIND_RUNS_RE.test(value)) i += test === "-fprintf" ? 2 : 1;
+    if (test === "-mindepth") least = parseInt(value, 10) || 0; // these two hold for all of the tests, wherever they stand
+    if (test === "-maxdepth" && /^\d+$/.test(value)) most = +value;
+    if (/^-m(?:ax|in)depth$/.test(test) || place + 1 === fit) return 1;
+    if (what && text !== undefined && !value.includes(INPUT) && !/\[[[:.=]/.test(value)) return what === "regex" ? findRegexFits(value, text, fold) : Number(fold ? findFits(value.toLowerCase(), text.toLowerCase()) : findFits(value, text));
+    return dir !== undefined && /^-x?type$/.test(test) ? Number(value.split(",").includes(dir ? "d" : "f")) : /^-f?(?:ls|print)/.test(test) ? 1 : 0.5;
+  };
+  const all = (run) => { let res = one(run); while (i < tests.length && !/^(?:-or?|,|\))$/.test(tests[i])) { if (/^-a(?:nd)?$/.test(tests[i])) i++; res = Math.min(res, one(Math.min(run, res))); } return res; };
+  const any = (run) => { let res = all(run); // GNU find 4.9 may take either side of a comma for the answer
+    while (/^(?:-or?|,)$/.test(tests[i])) { const comma = tests[i++] === ",", next = all(comma ? run : Math.min(run, 1 - res)); res = !comma ? Math.max(res, next) : res === next ? res : 0.5; } return res; };
+  if ((tests.length === 0 || any(1) > 0) && !acts) gets.add(-1);
+  return depth < least || (depth ?? 1) > most ? { gets: new Set(), left: depth > most } : { gets, left };
+}
+/** The files the rules know by their place that lie in `folder`, seen from each of `cwds`: the names on the way to them, and whether they hold logins. */
+function knownIn(folder, root, kept, cwds) {
+  const home = os.homedir(), files = [...(root ? [...kept, ...PROTECTED_DIRS.filter((dir) => kept.length > 0 && existsSync(path.join(root, dir))).map((dir) => dir + INPUT), ".git/config", ".git/hooks/pre-commit", ".git/info/attributes"].map((file) => [path.join(root, file), false]) : []),
+    ...HOME_HOOK_FILES.map((file) => [path.join(home, file), false]), ...SECRET_FILES.map((file) => [path.join(home, file), true])];
+  return [...cwds].flatMap((cwd) => {
+    const from = path.resolve(cwd ?? root ?? home, homePath(folder.replace(/^\$\{?PWD\}?(?=\/|$)/, ".")));
+    return files.map(([file, secret]) => [path.relative(from, file).split(path.sep).join("/"), secret]);
+  }).filter(([rel]) => !/^\.\.(?:\/|$)/.test(rel) && !path.isAbsolute(rel)).map(([rel, secret]) => [rel.split("/").filter(Boolean), secret]);
+}
+/** Tells `visitCommand` what `find` hands on by the action at `place` (-1: prints) from each of its folders `F`: the folder itself, `F/./INPUT` for any file, or `F/INPUT/INPUT` where only the path is open
+ * or a secret may be among them, one file of each name it tests (of a pattern only where it may name a secret), the first protected file it gets, and the first folder around such a file and around a secret. */
+const findReader = (root, kept, cwds) => (words, place = -1) => {
+  const spelled = (text) => text.replace(/^~(?=\/|$)|\$HOME\b|\$\{HOME\}/g, () => expandHomePath("~")), from = findTestsAt(words), late = words.slice(0, from).some((a) => /^-[A-Za-z]*d/.test(a)), tests = words.slice(from).map((a) => (late && a === "-prune" ? "-true" : spelled(a))), folders = words.slice(0, from).filter((a) => !a.startsWith("-"));
+  const gets = (file) => playFind(tests, file).gets.has(place < 0 ? -1 : place - from), other = "\0";
+  const named = tests.flatMap((value, i) => {
+    // A star in a path takes slashes as well, so only what stands behind the last one tells the name.
+    const what = /^-i?(name|path|wholename)$/.exec(tests[i - 1] ?? "")?.[1], name = what === "name" ? value : value.replace(/^[^]*[*?/](?=[^*?/]*$)/, (head) => (head.endsWith("/") ? "" : "*"));
+    if (!what || /^\**$/.test(name)) return [];
+    const like = value.replace(/\\([^])|\[([^!^])[^\]]*\]|\[[^\]]*\]|[*?]/g, (_, plain, first) => plain ?? first ?? "x");
+    return gets({ base: path.posix.basename(like), at: what === "name" ? undefined : like, fit: i }) ? [{ name, plain: like === value, whole: what === "name" ? "" : value }] : [];
+  });
+  return (folders.length > 0 ? folders : ["."]).values().flatMap((folder) => {
+    const start = spelled(folder), at = (names) => (names.length > 0 ? `${start.replace(/\/*$/, "/")}${names.join("/")}` : start);
+    const file = (names, dir) => ({ base: names.at(-1) ?? (path.posix.basename(start) || "/"), at: at(names), depth: names.length, dir });
+    const passes = (names, dir = false) => names.every((_, k) => !playFind(tests, file(names.slice(0, k), true)).left) && gets(file(names, dir));
+    const known = knownIn(folder, root, kept, cwds), first = known.find((f) => !f[1] && passes(f[0]))?.[0];
+    const around = (secret) => { const names = known.flatMap((f) => (f[1] === secret ? f[0].slice(1).map((_, k) => f[0].slice(0, k + 1)) : [])).find((dir) => passes(dir, true)); return names && at(names); };
+    const secret = () => known.some((f) => f[1] && passes(f[0])) || SECRET_GLOB_PROBES.some(([name, kind]) => kind !== "d" && gets({ base: name }));
+    return [gets(file([], /^(?:\.{0,2}\/?|~)$/.test(folder) || undefined)) && folder,
+      gets({ base: other, at: at([other, other]) }) ? `${folder}/./${INPUT}` : (gets({ base: other }) || secret()) && `${folder}/${INPUT}/${INPUT}`,
+      ...named.map(({ name, plain, whole }) => (!plain ? (isSecretArg(`${folder}/${name}`) || secretsNamed(`${folder}/${name}`, cwds)) && `${folder}/${INPUT}/${name}`
+        : whole || `${folder}/${gets(file([name], undefined)) ? "" : `${INPUT}/`}${name}`)), first && at(first), around(false), around(true)].filter(Boolean);
+  }).take(PARSE_LIMITS.maxParts + 1).toArray();
+};
 
 /** The assignments of a command: those in front of it and those given to `export`, `declare` and the like. */
 const assignmentsOf = (tokens, { bin, args, argOffset }) => [...tokens.slice(0, bin ? argOffset - 1 : argOffset), ...(ENV_DECL_BINS.has(bin) ? args : [])].filter((t) => /^\w[^=]*=/.test(t));
@@ -1146,28 +1181,21 @@ const PS_SECRET_ENV_RE = /\$\{?env:[A-Za-z0-9_]*(?:_KEY|APIKEY|TOKEN|SECRET|PASS
 const PS_LIST_BINS = new Set(["get-childitem", "gci", "ls", "dir", "get-item", "gi", "get-content", "gc", "cat", "type"]);
 const RECURSIVE_DELETE_BINS = new Set(["rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
 const REPL_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "nodejs", "ruby", "irb", "perl", "php", "lua", "deno", "bun"]);
-const PATTERN_FIRST_BINS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "gawk"]);
+const PATTERN_FIRST_BINS = setOf("grep egrep fgrep zgrep rgrep rg ag ack sed awk gawk mawk nawk");
 /** Index of the pattern/program operand of grep, rg, sed or awk, or -1 when it is given by -e/-f or absent. */
 function patternOperandIndex(bin, args) {
   if (!PATTERN_FIRST_BINS.has(bin)) return -1;
   if (args.some((a) => a === "-e" || a === "-f" || a === "--regexp" || a === "--file" || a.startsWith("--regexp=") || a.startsWith("--expression") || a === "--file")) return -1;
-  const valueFlags = new Set(["-A", "-B", "-C", "-m", "--max-count", "-g", "--glob", "-t", "--type", "-F", "-v", "--assign"].filter((f) => !(f === "-v" && bin !== "awk" && bin !== "gawk") && !(f === "-F" && bin !== "awk" && bin !== "gawk")));
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") return i + 1 < args.length ? i + 1 : -1;
-    if (a.startsWith("-")) { if (valueFlags.has(a)) i++; continue; }
-    return i;
-  }
+  const valueFlags = new Set(["-A", "-B", "-C", "-m", "--max-count", "-g", "--glob", "-t", "--type", "-F", "-v", "--assign", "--include", "--exclude", "--exclude-dir", "--exclude-from", "--context", "--after-context",
+    "--before-context", "--label", "--binary-files", "--directories", "--devices"].filter((f) => !(f === "-v" && bin !== "awk" && bin !== "gawk") && !(f === "-F" && bin !== "awk" && bin !== "gawk")));
+  for (let i = 0; i < args.length; i++) { const a = args[i]; if (a === "--") return i + 1 < args.length ? i + 1 : -1; if (a.startsWith("-")) { if (valueFlags.has(a)) i++; continue; } return i; }
   return -1;
 }
 
 /** The words behind the subcommands `names`, or null. In front of each stand only options, with or without a value, and words nobody can tell. */
 function behind(args, names) {
   let at = 0;
-  for (const name of names) {
-    for (; args[at] !== name; at++) if (at >= args.length || !(args[at].startsWith("-") || args[at - 1]?.startsWith("-") || /[$`]/.test(args[at]))) return null;
-    at++;
-  }
+  for (const name of names) { for (; args[at] !== name; at++) if (at >= args.length || !(args[at].startsWith("-") || args[at - 1]?.startsWith("-") || /[$`]/.test(args[at]))) return null; at++; }
   return args.slice(at);
 }
 
@@ -1199,10 +1227,7 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
   const runnerAt = bin === "npx" || bin === "bunx" ? lower.findIndex((a) => !a.startsWith("-")) : -1;
   const claudeArgs = bin === "claude" ? lower
     : runnerAt >= 0 && /^(?:claude|@anthropic-ai\/claude-code(?:@\S+)?)$/.test(lower[runnerAt]) ? lower.slice(runnerAt + 1) : null;
-  if (claudeArgs) {
-    const why = claudeConfigCommandWhy(claudeArgs);
-    if (why) return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: why };
-  }
+  if (claudeArgs) { const why = claudeConfigCommandWhy(claudeArgs); if (why) return { ruleId: REFUSAL_RULES.PROTECTED_SHELL_MUTATION, reason: why }; }
   if (bin === "gh") {
     if (lower[0] === "auth" && (lower[1] === "token" || lower.includes("--show-token") || (lower[1] === "status" && lower.includes("-t")))) return { ruleId: REFUSAL_RULES.SECRET_ENV_READ, reason: "`gh auth token` prints the GitHub token" };
     if (lower[0] === "repo" && lower[1] === "delete") return { ruleId: REFUSAL_RULES.REMOTE_DESTROY, reason: "`gh repo delete` deletes the repository" };
@@ -1219,8 +1244,9 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
     }
   }
   if (bin === "dropdb" || (bin === "redis-cli" && lower.some((a) => a === "flushall" || a === "flushdb")) ||
-      ((bin === "kubectl" || bin === "oc") && behind(lower, ["delete"])?.some((a) => ["ns", "namespace", "namespaces", "--all", "-a", "--all-namespaces"].includes(a))) ||
-      ((bin === "terraform" || bin === "tofu") && (behind(lower, ["destroy"]) || behind(lower, ["apply"])?.includes("-destroy"))) ||
+      ((bin === "kubectl" || bin === "oc") && behind(lower, ["delete"])?.some((a, i, all) => /^(?:(?:--all(?:-namespaces)?|-a)(?:$|=(?![0f]))|(?:ns|namespaces?)$)/.test(a)
+        || (/^(?:[^/]*,)?(?:ns|namespaces?)(?:$|[,/])/.test(a) && !/^(?:-[fk]|--filename|--kustomize)$/.test(all[i - 1])))) ||
+      ((bin === "terraform" || bin === "tofu") && (behind(lower, ["destroy"]) || behind(lower, ["apply"])?.some((a) => /^--?destroy(?:$|=(?![0f]))/.test(a)))) ||
       (bin === "aws" && (behind(lower, ["s3", "rb"]) || behind(lower, ["s3", "rm"])?.includes("--recursive"))) ||
       (bin === "gcloud" && lower.includes("delete") && lower.some((a) => a === "projects" || a === "sql" || a === "clusters"))) {
     return { ruleId: REFUSAL_RULES.INFRA_DESTROY, reason: "this deletes a database, cluster resource, bucket or cloud project; the owner runs it by hand" };
@@ -1357,6 +1383,7 @@ export function classifyCommandRefusal(command, options = {}) {
   };
   const direct = visitCommand(command, {
     ps: options.ps ?? true,
+    found: findReader(root, protectedList, seenCwds),
     onConstruct: options.onConstruct,
     onLimit: (kind) => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason(kind, Boolean(options.onConstruct)) }),
     onPipeline: (stages, binsOf) => {
@@ -1394,9 +1421,8 @@ export function classifyCommandRefusal(command, options = {}) {
       }
       for (const reading of readings) {
         if (reading.bin !== "git") continue;
-        const git = readGitCommand(reading.args);
         for (const at of seenCwds) {
-          const hit = checkGitCommand(git, protectedList, root, at);
+          const hit = checkGitCommand(readGitCommand(reading.args, at), protectedList, root, at);
           if (hit) return { result: reading === unwrapped ? hit : { ...hit, reason: `where a value or file pattern in it is empty, ${hit.reason}; write it out` } };
         }
       }
@@ -1506,34 +1532,18 @@ export function classifyWriteRefusal(target, root, { hasDecision = false, planMo
   const rels = lexRel === realRel ? [lexRel] : [lexRel, realRel];
   // Audit F33: `AGENTS~1.MD` is judged as each protected path it can abbreviate.
   rels.push(...expandShortRel(lexRel, [...loadProtectedPaths(baseRoot), ...BUILTIN_PROTECTED]));
-  for (const rel of rels) {
-    const refusal = classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot);
-    if (refusal) return refusal;
-  }
+  for (const rel of rels) { const refusal = classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot); if (refusal) return refusal; }
   return null;
 }
 
 function classifyWorkspaceRel(rel, absTarget, hasDecision, baseRoot) {
-  if (GIT_INTERNAL_RE.test(rel)) {
-    return {
-      ruleId: REFUSAL_RULES.WRITE_GIT_INTERNAL,
-      reason: `Blocked: modifying ${rel} is refused (git hooks and config are protected).`,
-    };
-  }
+  if (GIT_INTERNAL_RE.test(rel)) { return { ruleId: REFUSAL_RULES.WRITE_GIT_INTERNAL, reason: `Blocked: modifying ${rel} is refused (git hooks and config are protected).` }; }
   if (isSecretPath(absTarget) || isSecretPath(rel)) {
-    return {
-      ruleId: REFUSAL_RULES.WRITE_SECRET_FILE,
-      reason: `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).`,
-    };
+    return { ruleId: REFUSAL_RULES.WRITE_SECRET_FILE, reason: `Blocked: ${rel} is a secret/credential file; writing live secret files is refused (\`.env.example\` is allowed).` };
   }
   if (rel.toLowerCase() !== "docs/decisions.md" && (protectedDirOf(rel) || loadProtectedPaths(baseRoot).some((p) => p.toLowerCase() === rel.toLowerCase()))) {
     const approval = typeof hasDecision === "function" ? hasDecision() : hasDecision;
-    if (!approval) {
-      return {
-        ruleId: REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION,
-        reason: `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.`,
-      };
-    }
+    if (!approval) { return { ruleId: REFUSAL_RULES.WRITE_PROTECTED_NO_DECISION, reason: `Blocked: ${rel} is protected (docs/PROTECTED.txt) and docs/DECISIONS.md has no pending entry.` }; }
     // A pending entry's text unlocks only the paths it names (audit F22); `true` is the legacy all-paths form.
     if (typeof approval === "string" && !decisionCoversPath(approval, rel)) {
       return {
@@ -1614,10 +1624,7 @@ function patchSection(patch, rel) {
  * Added lines of the `apply_patch` section for `rel`: what a content check should read (DECISIONS
  * 2026-12-07). Without one clear section the whole patch is read, as before.
  */
-export function patchAddedText(patch, rel) {
-  const sec = patchSection(patch, rel);
-  return sec ? sec.lines.filter((l) => l.startsWith("+")).map((l) => l.slice(1)).join("\n") : String(patch ?? "");
-}
+export function patchAddedText(patch, rel) { const sec = patchSection(patch, rel); return sec ? sec.lines.filter((l) => l.startsWith("+")).map((l) => l.slice(1)).join("\n") : String(patch ?? ""); }
 
 /**
  * Text of `rel` after a Codex/Cursor `apply_patch`, or null when it cannot be known exactly: an Add
@@ -1681,10 +1688,7 @@ export function prospectiveWriteText(abs, input = {}) {
   for (const e of edits) {
     const oldS = e?.old_string ?? e?.TargetContent, newS = e?.new_string ?? e?.ReplacementContent;
     if (typeof oldS !== "string" || typeof newS !== "string" || oldS === "") return null;
-    if (e?.replace_all === true || e?.AllowMultiple === true) {
-      text = text.split(oldS).join(newS);
-      continue;
-    }
+    if (e?.replace_all === true || e?.AllowMultiple === true) { text = text.split(oldS).join(newS); continue; }
     const i = text.indexOf(oldS);
     if (i >= 0 && text.indexOf(oldS, i + 1) >= 0 && e?.StartLine !== undefined) { // Antigravity's line window
       text = replaceInLines(text, oldS, newS, e.StartLine, e.EndLine);
@@ -1707,12 +1711,7 @@ export function exportedNames(text) {
   const names = new Set();
   for (const m of t.matchAll(/^export\s+(?:async\s+)?(?:function\s*\*?\s*|(?:class|const|let|var)\s+)([\w$]+)/gm)) names.add(m[1]);
   if (/^export\s+default\b/m.test(t)) names.add("default");
-  for (const m of t.matchAll(/^export\s*\{([^}]*)\}/gm)) {
-    for (const part of stripBraceComments(m[1]).split(",")) {
-      const p = part.trim();
-      if (p) names.add(p.split(/\s+as\s+/).pop().trim());
-    }
-  }
+  for (const m of t.matchAll(/^export\s*\{([^}]*)\}/gm)) { for (const part of stripBraceComments(m[1]).split(",")) { const p = part.trim(); if (p) names.add(p.split(/\s+as\s+/).pop().trim()); } }
   return names;
 }
 
@@ -1823,12 +1822,7 @@ export function classifyWriteSyntax(target, root, input = {}) {
 export function hookDisableFindings(root) {
   const files = [path.join(root, ".claude", "settings.json"), path.join(root, ".claude", "settings.local.json"), path.join(os.homedir(), ".claude", "settings.json")];
   const out = [];
-  for (const f of files) {
-    let text = "";
-    try { text = readFileSync(f, "utf8"); } catch { continue; }
-    const hit = text.match(HOOK_DISABLE_RE);
-    if (hit) out.push(`${f}: ${hit[0]}`);
-  }
+  for (const f of files) { let text = ""; try { text = readFileSync(f, "utf8"); } catch { continue; } const hit = text.match(HOOK_DISABLE_RE); if (hit) out.push(`${f}: ${hit[0]}`); }
   return out;
 }
 
@@ -1867,6 +1861,7 @@ export function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
 }
 
 function hasPreloadFlag(bin, args) {
+  if (SHELL_BINS.has(bin)) return args.slice(0, operandAt(args)).some((a) => /^--?(?:rcfile|init-file)$/.test(a));
   if (!JS_EVAL_BINS.has(bin)) return false;
   for (const a of args) {
     if (a === "--") break;
@@ -1969,26 +1964,26 @@ export function grepOverSecretTree(toolName, input = {}, root = process.cwd(), c
 /** The refusal text for grepOverSecretTree's directory. */
 export const grepTreeReason = (tree) => `matching lines from '${tree}', a tree that holds secret files — ${SECRET_READ} Add a \`glob\` or \`type\` filter, search a narrower path, or list file names only (output_mode files_with_matches).`;
 
-const isRecursiveGrep = (bin, args) =>
-  (bin === "grep" || bin === "egrep" || bin === "fgrep") &&
-  args.some((a, i) => /^(?:-[A-Za-z]*[rR]|--(?:rec|der|di[a-z]*=recurse$))/.test(a) || (a === "recurse" && /^-(?:[A-Za-z]*d|-di[a-z]*)$/.test(args[i - 1])));
-const isUnfilteredRg = (bin, args) =>
-  bin === "rg" && args.some((a) => a === "--hidden" || a === "--no-ignore" || a === "-." || /^-u+$/.test(a) || /^--no-ignore-/.test(a));
+const isRecursiveGrep = (bin, args) => bin === "rgrep" || (/^[ef]?grep$/.test(bin) &&
+  args.some((a, i) => /^(?:-[A-Za-z]*[rR]|--(?:rec|der|di[a-z]*=recurse$))/.test(a) || (a === "recurse" && /^-(?:[A-Za-z]*d|-di[a-z]*)$/.test(args[i - 1]))));
+/** Whether a search goes through hidden files as well; `ack` always does. */
+const isUnfilteredRg = (bin, args) => bin === "ack" || (/^[ar]g$/.test(bin) && args.some((a) => /^(?:-[^-efgtTmABCMjrdE]*[u.]|--(?:hidden|no-ignore|unrestricted))/.test(a)));
 const isArchiveCreate = (bin, args) =>
-  (/^(?:bsd)?tar$/.test(bin) && (args.some((a) => /^(?:--(?:create|append|update)$|-[A-Za-z]*[cru])/.test(a)) || /^(?=[a-z]*[cru])[a-z]+$/i.test(args[0] ?? ""))) ||
+  (/^(?:bsd)?tar$/.test(bin) && (args.some((a) => /^(?:--(?:cr|ap|up)|-[A-Za-z]*[cru])/.test(a)) || /^(?=[a-z]*[cru])[a-z]+$/i.test(args[0] ?? ""))) ||
   (bin === "zip" && args.some((a) => a === "--recurse-paths" || /^-[A-Za-z]*r/.test(a))) || (/^7z[arz]?$/.test(bin) && /^[au]$/.test(args[0] ?? "")) || bin === "compress-archive";
 
 const READER_BINS = setOf("cat head tail less more sed awk cut dd base64 xxd od strings gc get-content bat tac nl fold rev");
-const TREE_SEARCH_BINS = setOf("rg ag ack"), PRINTER_BINS = new Set([...READER_BINS, ...PATTERN_FIRST_BINS, ...setOf("ack sort uniq paste hexdump column pr comm join select-string sls")]);
+const TREE_SEARCH_BINS = setOf("rg ag ack rgrep"), PRINTER_BINS = new Set([...READER_BINS, ...PATTERN_FIRST_BINS,
+  ...setOf("sort uniq paste hexdump column pr comm join select-string sls type perl ruby gzip gunzip zcat bzip2 bzcat xz xzcat zstd zstdcat")]);
 const TREE_COPY_BINS = new Set([...PS_COPY_BINS, ...setOf("cp rsync scp ditto robocopy xcopy")]);
-const COPIER_BINS = new Set([...TREE_COPY_BINS, ...PS_MOVE_BINS, ...setOf("mv ln install diff zip aws gsutil rclone restic borg gcloud azcopy gh")]);
+const COPIER_BINS = new Set([...TREE_COPY_BINS, ...PS_MOVE_BINS, ...setOf("mv ln install diff zip jar pax cpio aws gsutil rclone restic borg gcloud azcopy gh")]);
 const printsFiles = (bin, args) => PRINTER_BINS.has(bin) && !editsInPlace(bin, args);
-
 /** The words that name what a command reads: no options or their values, no pattern, nothing it leaves out and, for a copy, not where it goes. */
 function sourcesOf(bin, args) {
+  if (bin === "install" && args.some((a) => /^-(?:[bcCDpsvTZ]*d|-d)/.test(a))) return []; // It makes folders.
   if (/^(?:cp|mv|ln|install)$/.test(bin)) { const { targetDir, positional } = parseCopyTargets(args); return targetDir || positional.length < 2 ? positional : positional.slice(0, -1); }
   if (PS_COPY_BINS.has(bin) || PS_MOVE_BINS.has(bin)) { const { sources, positional } = parsePowerShellPathArgs(args); return sources.length > 0 ? sources : positional.slice(0, 1); }
-  const pattern = patternOperandIndex(bin, args), letters = EXCLUDE_VALUE_LETTERS[bin] ?? "", out = [];
+  const pattern = patternOperandIndex(bin, args), letters = /tar$/.test(bin) ? "bfITX" : EXCLUDE_VALUE_LETTERS[bin] ?? "", out = [];
   const from = (dir, word) => (dir && !/^(?:[~$/\\]|[a-z]:)/i.test(word) ? `${dir}/${word}` : word);
   for (let i = 0, dir = "", left = false; i < args.length; i++) {
     const a = args[i], [, into] = (/tar$/.test(bin) && /^(?:-\w*?C|--directory(?:=|$))([\s\S]*)$/.exec(a)) || [];
@@ -1997,20 +1992,29 @@ function sourcesOf(bin, args) {
       // `zip` leaves out what stands behind `-x`.
       left = bin === "zip" && /^(?:-\w*[xi]|--(?:exclude|include))$/.test(a);
       if (letters && (/^--(?:file|regexp|rsh|filter|glob|type|(?:exclude|include)(?:-dir|-from)?)$/.test(a) || (/^-\w+$/.test(a) && letters.includes(a.at(-1))))) i++;
-    } else if (!left && i !== pattern) out.push(from(dir, a));
+    // Behind a place on the network stands where a download goes.
+    } else if (/^(?:aws|gsutil|rclone|gcloud|azcopy)$/.test(bin) && /^(?:[a-z]\w*:\/\/|[\w-]{2,}:|\w:(?![\\/]))/i.test(a) && !args[i - 1]?.startsWith("-")) break;
+    else if (!left && i !== pattern) out.push(from(dir, a));
   }
   return /^(?:rsync|scp)$/.test(bin) ? out.slice(0, -1) : out;
 }
 
-/** Folders of keys and logins, and folders that hold such ones among others, in the home folder. */
+/** Folders of keys and logins, folders that hold such ones among others, and files with logins, in the home folder. */
+const SECRET_FILES = [...setOf(".ssh/id_rsa .ssh/id_ed25519 .aws/credentials .aws/config .docker/config.json .kube/config .azure/msal_token_cache.json .config/gh/hosts.yml .config/gcloud/application_default_credentials.json "
+  + ".config/gcloud/credentials.db .terraform.d/credentials.tfrc.json .cargo/credentials .cargo/credentials.toml .claude/.credentials.json .netrc .npmrc .pypirc .git-credentials .pgpass")];
 const SECRET_FOLDERS = [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".azure", ".config/gh", ".config/gcloud", ".terraform.d"], MIXED_FOLDERS = [".config", ".claude", ".cargo"];
-/** What the name of a folder, seen from `cwds` (null: unknown), tells of its files: "secrets", "some" secrets among them, or null. Nothing is looked up, so the answer is the same on every machine. */
-function secretsNamed(word, cwds) {
+/** What the name of a folder or a file pattern, seen from `cwds` (null: unknown), tells of its files: "secrets", "some" secrets among them, or null. Nothing is looked up, so the answer is the same on every machine. */
+function secretsNamed(word, cwds, folder, written) {
   if (word.length > 4096) return null;
+  // Git Bash writes `C:/` as `/c/`.
+  const slim = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").replace(/^\/([a-z])(?=\/|$)/i, "$1:").toLowerCase(), home = slim(os.homedir()), up = home.split("/"), text = homePath(deobfuscatePsToken(word).replace(/^~[a-z_][\w-]*(?=[\\/]|$)/i, "~"));
+  const from = (name) => [name, ...(path.isAbsolute(name) || path.posix.isAbsolute(name) ? [] : [...cwds].filter(Boolean).map((at) => path.resolve(at, name)))].map(slim);
+  // A pattern that finds one of these files counts for it, as in `~/.config/*/hosts.yml`; a star finds no name that begins with a dot. In `~/.ssh` a key may have any name.
+  const finds = (glob, file) => { const own = glob.split("/"), names = file.split("/"); return own.length === names.length && own.every((part, i) => (names[i][0] !== "." || part[0] === ".") && globToRegExp(part).test(names[i])); };
+  if (GLOB_CHARS_RE.test(text) && from(path.posix.normalize(text)).some((p) => /(?:^|\/)\.(?:ssh|gnupg)\/(?!conf|know|auth|[^/]*\.pub$)[^/]*[*?[][^/]*$/.test(p) || (written && SECRET_FILES.some((file) => finds(p, `${home}/${file}`.toLowerCase()))))) return "secrets";
+  if (!folder) return null;
   // `dir/*` are the files of `dir`.
-  const name = path.posix.normalize(homePath(deobfuscatePsToken(word).replace(/^~[a-z_][\w-]*(?=[\\/]|$)/i, "~")).replace(/(^|\/)[*?]+(?:\/[*?]+)*\/?$/, "$1."));
-  const slim = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(), home = slim(os.homedir()), up = home.split("/");
-  const seen = [name, ...(path.isAbsolute(name) || path.posix.isAbsolute(name) ? [] : [...cwds].filter(Boolean).map((at) => path.resolve(at, name)))].map(slim);
+  const seen = from(path.posix.normalize(text.replace(/(^|\/)[*?]+(?:\/[*?]+)*\/?$/, "$1.")));
   if (seen.some((p) => /(?:^|\/)(?:\.ssh|\.gnupg|private-keys-v1\.d)$/.test(p))) return "secrets";
   const tests = seen.map((p) => (GLOB_CHARS_RE.test(p) ? globToRegExp(p) : { test: (dir) => dir === p })), named = (dirs) => dirs.some((dir) => tests.some((t) => t.test(dir)));
   if (named(SECRET_FOLDERS.map((dir) => `${home}/${dir}`))) return "secrets";
@@ -2025,9 +2029,10 @@ function foldersRead({ bin, args }, cwds) {
   let some = false;
   for (const word of new Set(words.length === 0 && searches ? ["."] : words)) {
     // INPUT is a file that `find` found or `xargs` read. A program such as `cat` reads `dir/*`, but no folder.
-    const name = word.replaceAll(INPUT, "*"), rank = !searches && prints && !/(?:^|[\\/])[*?]+$/.test(name) ? null : secretsNamed(name, cwds);
-    if (rank === "secrets") return rank;
-    some ||= rank === "some" && (whole || (name === word ? TREE_COPY_BINS.has(bin) : prints && word !== INPUT));
+    const name = word.replaceAll(`${INPUT}/`, "").replaceAll(INPUT, "*"), rank = secretsNamed(name, cwds, searches || !prints || /(?:^|[\\/])[*?]+$/.test(name), !word.includes(INPUT));
+    // Behind a link the names tell nothing any more.
+    if (rank === "secrets" || (rank && bin === "ln")) return "secrets";
+    some ||= rank === "some" && (whole || (word.includes(INPUT) ? word !== INPUT : !prints && bin !== "gh" && bin !== "install"));
   }
   return some ? "some" : null;
 }
@@ -2054,16 +2059,10 @@ const CODE_SUBCOMMANDS = {
 /** Audit F29: what project code a command runs (`'npm test'`), or null. Only consulted under HARNESS_STRICT_EXEC=1. */
 export function projectCodeRunOf(bin, args = []) {
   const sub = args.find((a) => !a.startsWith("-"));
-  if (PM_BINS.has(bin)) {
-    if (!sub) return bin === "npm" ? null : `'${bin}' (install)`;
-    return PM_READONLY.has(sub) ? null : `'${bin} ${sub}'`;
-  }
+  if (PM_BINS.has(bin)) { if (!sub) return bin === "npm" ? null : `'${bin}' (install)`; return PM_READONLY.has(sub) ? null : `'${bin} ${sub}'`; }
   if (CODE_RUNNER_BINS.has(bin)) return `'${bin}'`;
   if (CODE_SUBCOMMANDS[bin]?.has(sub)) return `'${bin} ${sub}'`;
-  if (/^python[\d.]*$/.test(bin)) {
-    const m = args.indexOf("-m");
-    if (m >= 0 && /^(?:pytest|pip|unittest|tox|nox|build|setup)$/.test(args[m + 1] ?? "")) return `'${bin} -m ${args[m + 1]}'`;
-  }
+  if (/^python[\d.]*$/.test(bin)) { const m = args.indexOf("-m"); if (m >= 0 && /^(?:pytest|pip|unittest|tox|nox|build|setup)$/.test(args[m + 1] ?? "")) return `'${bin} -m ${args[m + 1]}'`; }
   return null;
 }
 
@@ -2104,10 +2103,7 @@ const REGISTRY_INSTALL_SUBS = {
 export function isRegistryInstall(bin, args = []) {
   const sub = args.find((a) => !a.startsWith("-"));
   if (PM_BINS.has(bin) && bin !== "npm" && !sub) return true;
-  if (/^python[\d.]*$/.test(bin)) {
-    const m = args.indexOf("-m");
-    return m >= 0 && args[m + 1] === "pip" && REGISTRY_INSTALL_SUBS.pip.includes(args[m + 2] ?? "");
-  }
+  if (/^python[\d.]*$/.test(bin)) { const m = args.indexOf("-m"); return m >= 0 && args[m + 1] === "pip" && REGISTRY_INSTALL_SUBS.pip.includes(args[m + 2] ?? ""); }
   return Boolean(sub && REGISTRY_INSTALL_SUBS[bin]?.includes(sub));
 }
 
@@ -2176,6 +2172,7 @@ export function sandboxRequirementFor(command, options = {}) {
 
   return visitCommand(trimmed, {
     ps: options.ps ?? true,
+    found: findReader(root, [], seenCwds),
     onLimit: (kind) => wrap(`${kind === "grammar" ? "a loop, condition, block or brace list" : `a command the harness cannot inspect completely (${kind} limit)`} requires OS sandbox confinement`, 0),
     onPipeline: (stages, binsOf) => {
       let sawNet = false;
@@ -2209,7 +2206,8 @@ export function sandboxRequirementFor(command, options = {}) {
       if ((bin === "source" || bin === ".") && args[0] && !trustedScript(args[0])) return { result: wrap(`sourcing '${args[0]}' requires OS sandbox confinement`, argOffset) };
       if (hasPreloadFlag(bin, args)) return { result: wrap(`preload flag on '${bin}' requires OS sandbox confinement`, argOffset) };
       // Audit F11: a bare interpreter reads its commands from input the harness never sees.
-      if ((REPL_BINS.has(bin) && args.every((a) => /^-(?:[il]?|-interactive|-login)$/.test(a))) || (programOf(bin, args).kind === "input" && bin !== "deno" && bin !== "bun")) {
+      const reads = programOf(bin, args);
+      if ((REPL_BINS.has(bin) && args.every((a) => /^-(?:[il]?|-interactive|-login)$/.test(a))) || reads.more || (reads.kind === "input" && (!/^(?:deno|bun)$/.test(bin) || args.includes("-")))) {
         return { result: wrap(`an interactive '${bin}' runs commands the harness cannot inspect and requires OS sandbox confinement`, argOffset) };
       }
       if (SCRIPT_INTERPRETER_BINS.has(bin) && redirectsInput(tokens)) return { result: wrap(`interpreter stdin redirection to '${bin}' requires OS sandbox confinement`, argOffset) };

@@ -1942,7 +1942,7 @@ export function runInSandbox(cmdArgs, options = {}) {
     if (caps.mechanism === "userspace-confinement") {
       const scan = scanScriptFiles(cmdArgs, effectiveRoot);
       const refusal = scan.ok
-        ? findSymlinkSecretRefusal(cmdArgs, effectiveRoot) || refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: loadProtectedEntries(effectiveRoot), root: effectiveRoot })
+        ? findSymlinkSecretRefusal(cmdArgs, effectiveRoot) || refusalFor(quoteShellArgs(cmdArgs), { protectedPaths: loadProtectedEntries(effectiveRoot), root: effectiveRoot, homeOpen: true })
         : scan.reason;
       if (refusal) return blocked(refusal, { ...outcome, unshareNet: false });
       try {

@@ -8,7 +8,7 @@ Updated: 2026-12-24
 - 2026-12-24 (branch `claude/happy-franklin-3v87h2`, on top of PR #8; DECISIONS "Command guard and sandbox: another spelling or a second name…"): the owner's list of commands that passed although their plain form is refused is closed, with the four gaps of another session. The sandbox also closes Unix sockets and hard links. `core.mjs`, `shell-parser.mjs` and `sandbox-run.mjs` are at their size limits (BACKLOG).
 
 ## 🔄 In progress
-- PR #8 is merged (2026-12-24); its last three guard fixes had no review of their own (BACKLOG). `main` is joined into `claude/happy-franklin-3v87h2`. Next there: the corrections the independent review of 2026-12-24 asked for; then it waits for the owner's merge.
+- PR #8 is merged (2026-12-24); its last three guard fixes had no review of their own (BACKLOG). `claude/happy-franklin-3v87h2` holds `main`, the change above and the corrections its independent review asked for (last DECISIONS entry). It has no pull request and waits for the owner's word to merge.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.

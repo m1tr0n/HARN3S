@@ -2,26 +2,29 @@
 
 ## [Unreleased] - another spelling or a second name gets the same answer (2026-12-24)
 ### Security
-- Printing, copying, packing or searching a whole folder of keys or logins in the home folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh` and the like) is refused, as reading `~/.ssh/id_rsa` was. A command that reads the whole home folder, a folder above it, `~/.config`, `~/.claude` or `~/.cargo` runs in the OS sandbox, which closes the secret files there; on Windows it is refused.
+- Printing, copying, packing or searching a whole folder of keys or logins in the home folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh` and the like) is refused, as reading `~/.ssh/id_rsa` was. A command that reads the whole home folder, a folder above it, `~/.config`, `~/.claude` or `~/.cargo` runs in the OS sandbox, which closes the secret files there; on Windows it is refused. A pattern that finds a file with logins (`cat ~/.config/*/hosts.yml`) and a link to a folder that holds some are refused as well.
 - `env` behind a wrapper such as `time`, `nohup` or `sudo`, and a variable called like a secret in a heredoc that the shell expands, are refused like `env` and `echo`.
-- The words that `xargs` and `find` put into a command are judged in their place wherever the command line itself tells them.
-- The commands git starts (`rebase --exec`, `bisect run`, `submodule foreach`, `difftool -x`, `grep -O` and others) and those in `EDITOR`, `PAGER` and the like are read as commands, and the files its options write (`--output`, `archive -o`, `bundle create`) as writes. `git --exec-path=<folder>` is refused like `GIT_EXEC_PATH=<folder>`.
+- The words that `xargs` and `find` put into a command are judged in their place wherever the command line itself tells them. The tests of `find` are played through for the files the rules know: a bulk edit, move or delete that would reach a protected file, a login or a folder around one gets the answer of the same command on that file, and the refusal names the file. With an exclusion (`! -name AGENTS.md`, `-not -path './docs/*'`) the command passes.
+- The commands git starts (`rebase --exec`, `bisect run`, `submodule foreach`, `difftool -x`, `grep -O` and others) and those in `EDITOR`, `PAGER` and the like are read as commands, and the files its options write (`--output`, `archive -o`, `bundle create`) as writes. `git --exec-path=<folder>` is refused like `GIT_EXEC_PATH=<folder>`, and so are settings that name the program for an archive, a submodule or a remote. `git merge-file` into a protected file and `git sparse-checkout set` in the project are refused.
 - `git checkout <name>` and `git switch <name>` for a branch that only a remote has are refused when that branch holds other protected files, like `git checkout origin/<name>`.
-- One more option or word no longer hides what an interpreter runs, and neither does a pipe into it: `python3 -u`, `bash -s` and the like run in the sandbox.
-- `unshare`, `nsenter`, `chroot`, `flock`, `taskset`, `chrt`, `doas`, `busybox` and `caffeinate` are read as wrappers, and `timeout` with every spelling of its time (`.5`, `infinity`). Options of Java that load code, `patch`, and a file that `find -exec {}` runs go to the sandbox. Options in front of a subcommand of `docker`, `kubectl`, `terraform` and `aws` do not hide it.
-- An edit in place by `sed`, `perl`, `ruby` or `awk` is found in every spelling, and `cp -l` and `cp -s` of a protected file are refused like `ln`.
-- Linux: a command in the sandbox no longer reaches Docker, D-Bus, an ssh agent or a database of this machine through a Unix socket. Where the sandbox has only Landlock, sockets stay reachable (BACKLOG).
+- One more option or word no longer hides what an interpreter runs, and neither does a pipe into it: `python3 -u`, `bash -s` and the like run in the sandbox. So do a wrapper that starts a shell of its own (`sudo -s`), an interpreter that goes on with its input (`python3 -ic`, `node -i`) and `bash --rcfile <file>`.
+- `unshare`, `nsenter`, `chroot`, `flock`, `taskset`, `chrt`, `doas`, `busybox` and `caffeinate` are read as wrappers, and `timeout` with every spelling of its time (`.5`, `infinity`). The folder a wrapper goes to first (`env -C`) and the file `time -o` writes are read too. Options of Java that load code, `patch`, and a file that `find -exec {}` runs go to the sandbox. Options in front of a subcommand of `docker`, `kubectl`, `terraform` and `aws` do not hide it, nor does another spelling (`kubectl delete ns/a`, `terraform apply --destroy`).
+- An edit in place by `sed`, `perl`, `ruby` or `awk` is found in every spelling, and `cp -l` and `cp -s` of a protected file are refused like `ln`. Moving a folder that holds protected files (`mv docs x`) or copying it as hard links is refused.
+- Linux: a command in the sandbox no longer reaches Docker, D-Bus, an ssh agent or a database of this machine through a Unix socket. Where the sandbox has only Landlock, or is started without an option that turns the network off, sockets stay reachable (BACKLOG).
+- Where the system offers no sandbox of the kernel, the fallback refuses a command that reads the home folder as a whole.
 - The sandbox closes a protected or secret file under each of its names (hard links), also in the copy that `--ephemeral` works on.
 - A file pattern with many stars or question marks is compared in milliseconds. Before, it could keep the guard busy past the time limit of a hook, and a hook that runs out of time refuses nothing.
 ### Fixed
 - `command -v node`, `command -v "$1"`, `node -c a.js`, `python3 -Im venv x` and `perl -0pe …` on a file are no longer refused or confined.
 ### Changed
-- In a project that holds secret files, `find … -exec cat {} +` and other programs that print what `find` finds run in the sandbox, as `grep -r` does.
+- In a project that holds secret files, `find . -type f -exec cat {} +` and other programs that print what `find` finds run in the sandbox, as `grep -r` does. A search by names that no secret file has (`find . -name '*.js' -exec grep -n x {} +`) runs as before.
+- Linux and macOS: `git bisect run ./test.sh`, `git rebase --exec ./check.sh` and a git editor that is a script are refused with advice. The program needs the sandbox, and git cannot write its own folder there: let git start `node scripts/sandbox-run.mjs -- ./test.sh`.
+- `patch` runs in the sandbox, where it cannot change a file in the root of the project or next to a protected file; `git apply` can, and the guard reads its diff.
 - A script with a word such as `-e` or `-c` behind it (`node my-program.js -e production`) runs in the sandbox like the same script without that word.
 - A command in the sandbox starts 4 to 7 ms later on the Linux test machine; a decision of the guard takes as long as before.
 - `foreignCodeDestination` moved from `harness/global/core.mjs` to `.claude/hooks/guard-bash.mjs`, its only user.
 ### Tests
-- 14 tests, one for each kind of command, with refused, confined and allowed forms: 12 in a new file, `tests/command-spellings.test.mjs`, and two in `tests/review-2026-12-22.test.mjs` that open real sockets and hard links in the running sandbox.
+- 16 tests, one for each kind of command, with refused, confined and allowed forms: 14 in a new file, `tests/command-spellings.test.mjs`, and two in `tests/review-2026-12-22.test.mjs` that open real sockets and hard links in the running sandbox.
 
 ## [Unreleased] - loops run in the sandbox, harmless commands pass (2026-12-23)
 ### Fixed
