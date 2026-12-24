@@ -1,6 +1,6 @@
 # Session State
 
-Updated: 2026-12-23
+Updated: 2026-12-24
 
 ## ✅ Done
 - Audits 2026-12-03 and 2026-12-07, Opus 5.5 plan, second wave (step A), fallback write guard (step B), optimizer round 2026-12-11, Claude Code's user folder, sandbox path and agent-config work: history in CHANGELOG, decisions in DECISIONS.
@@ -11,7 +11,7 @@ Updated: 2026-12-23
 - 2026-12-22/23, owner's "Одобряю пункты 1-3", done on the same branch, one DECISIONS entry per commit. Point 1: Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. Point 2: the command guard reads text as bash, zsh, dash and PowerShell do; loops, conditions and brace lists run in the kernel sandbox (not on Windows); `PYTHONPATH` may name project folders. Recorded commands refused: 67 of 16,962 instead of 387. `harness/global/shell-parser.mjs` is at its size limit. Point 3: the sandbox gives a command the new files it names, its own `/tmp` and loopback (Linux); on macOS bash 3.2 wants the closed `/tmp` for a heredoc.
 
 ## 🔄 In progress
-- PR #8 waits for the owner's merge. None of its commits had an independent review (BACKLOG).
+- PR #8 is not ready to merge yet. An independent review of 444a33f (2026-12-23) found three errors: two are fixed (260b686, 2254e4d), the third, a small one, is next.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then fast-forward `main`. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
