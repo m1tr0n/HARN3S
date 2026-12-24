@@ -104,3 +104,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-23 — Command guard: loops go to the kernel sandbox, and harmless commands are no longer refused · active · `.claude/hooks/guard-bash.mjs`, `.claude/hooks/guard-docs.mjs`, `docs/DECISIONS.md`, `harness/global/core.mjs`, `harness/global/shell-parser.mjs`
 - 2026-12-23 — Command guard: a search through a folder nobody can tell runs in the sandbox · active · `docs/DECISIONS.md`, `harness/global/core.mjs`
 - 2026-12-23 — Sandbox: it opens the folders it has checked, not whatever has their name by then · active · `docs/DECISIONS.md`, `scripts/sandbox-run.mjs`
+- 2026-12-23 — Command guard: it answers before the host stops waiting · active · `.claude/hooks/guard-bash.mjs`, `docs/DECISIONS.md`, `harness/global/core.mjs`, `harness/global/shell-parser.mjs`

@@ -9,8 +9,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, EACH, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
-  findDynamicArithmetic, findDynamicArithmeticInText, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
-  parsePowerShellCli, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
+  findDynamicArithmetic, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, INPUT, isPureNumericArith, JS_EVAL_BINS, PARSE_LIMITS, parseCmdCli,
+  parsePowerShellCli, read, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
   visitCommand, withoutSingleQuoted,
 } from "./shell-parser.mjs";
 
@@ -128,7 +128,7 @@ export function loadProtectedPaths(root) {
 const SAFE_ENV_SUFFIX = /\.(example|sample|template|dist|defaults?|schema|test)$/i;
 // For text in small letters: under the flag `i` a class like `[^/]` makes V8 pair all letters of Unicode, and every hook is a new process.
 const SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/(?:credentials|config|\*)|\.docker\/config\.json|\.kube\/config|\.config\/gh\/hosts\.yml|\.claude\/\.credentials\.json|\.agent-harness(?:\/.*)?|\.(?:git-credentials|pgpass|my\.cnf|yarnrc\.yml|pnpmrc|credentials\.json)|credentials\.json|service-account[^/]*\.json|[^/]+\.tfvars(?:\.json)?|\.cargo\/credentials(?:\.toml)?|\.terraform\.d\/credentials\.tfrc\.json|\.config\/gcloud\/(?:application_default_credentials\.json|credentials\.db|access_tokens\.db)|proc\/(?:self|thread-self|\d+)\/environ)$/;
-const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
+export const expandHomePath = (p) => String(p ?? "").replace(/^~(?=\/|$)/, os.homedir().replace(/\\/g, "/"));
 
 /** Strips Windows NTFS Alternate Data Stream suffixes (`::$DATA`, `:stream`) and trailing dots/spaces on every path segment while preserving drive letters and `.`/`..`. */
 export function stripNtfsArtifacts(raw) {
@@ -791,7 +791,7 @@ const GIT_FLAGS = {
   checkout: setOf("-U --unified --conflict --pathspec-from-file"), switch: setOf("--conflict"),
 };
 /** The words behind git's own options, the settings given there with `-c` or `--config-env`, and the folder `-C` leads to from `cwd`. */
-function readGitCommand(args, cwd = null) {
+export function readGitCommand(args, cwd = null) {
   const overrides = [];
   let i = 0, at = cwd;
   for (; args[i]?.startsWith("-"); i++) {
@@ -1297,7 +1297,7 @@ function checkInlineCodeRefusal(code, protectedList, root) {
 }
 
 /** `loops`: the guard that asks can read loops, conditions, blocks and brace lists. */
-const tooComplexReason = (kind, loops = false) => {
+export const tooComplexReason = (kind, loops = false) => {
   if (kind === "grammar" && loops) return "functions, `case`, `select`, `coproc`, short forms of zsh, and a loop, condition or brace list that is incomplete, very long or part of a redirection are not read in a one-line command; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
   if (kind === "grammar") return "shell control constructs (if/for/while/until/case/select, functions, `!`, `{ … }` blocks, PowerShell script blocks such as `if (…) {…}`, `foreach`, `try`, `% {…}`) are not allowed in a one-line command, because the harness does not read them; put the logic in a script under .scratch/ and run it through the Bash tool, where it runs in the OS sandbox";
   if (kind === "ambiguous") return "shells read the quotes, brackets or heredocs of this command in different ways, so the harness cannot tell what runs; close every quote and heredoc in it, or put the logic in a script under .scratch/";
@@ -1308,6 +1308,34 @@ const tooComplexReason = (kind, loops = false) => {
   }[kind] || "an inspection limit";
   return `the command is too complex for the harness to inspect completely (${what}), so it is refused rather than allowed on a partial read; split it into smaller commands`;
 };
+
+function checkParamExpansionArith(body, confined) {
+  // Indirect expansion reads a name from a value, subscript included; only name lists and keys pass.
+  if (body[0] === "!") return /^!(?:[A-Za-z_][A-Za-z0-9_]*(?:[*@]|\[[*@]\])|#)$/.test(body) ? null : "${!name}";
+  // The flag `e` of zsh expands what the value holds, and `P` takes it for the name of a variable.
+  if (/^\([^)]*[eP]/.test(body)) return "${(e)name}";
+  const m = /^#?(?:[A-Za-z_]\w*|\d+|[@*])(\[\s*(?:[@*]|[+-]?\d+)\s*\])?/.exec(body), rest = m ? body.slice(m[0].length) : "";
+  if (/^(?:\[[\s\S]*\])?@P/.test(rest)) return "${var@P}";
+  if (confined || !rest) return null;
+  return rest[0] === "[" ? "${var[…]}" : /^:[^=+?-]/.test(rest) && !isPureNumericArith(rest.slice(1)) ? "${var:offset}" : null;
+}
+
+// The first arithmetic in `text` whose variables bash evaluates as code (`$((…))`, `$[…]`, `${arr[…]}`, `${var:offset}`,
+// `((…))`; DECISIONS 2026-12-15), or null. Numbers are harmless; what stands in a substitution is judged when that is walked.
+// `confined`: the command runs in the sandbox, so arithmetic may take values, but a name or a prompt string still may not.
+function findDynamicArithmeticInText(text, { allowCmdArith = false, heredocBody = false, confined = false } = {}) {
+  const str = String(text ?? "");
+  for (const g of read(str, heredocBody ? "body" : "sh").nodes.values()) {
+    if (g.sub) continue;
+    const body = str.slice(g.from, g.to), dynamic = !confined && (g.open || !isPureNumericArith(body));
+    if (g.kind === "$((" && dynamic) return "$(( … ))";
+    if (g.kind === "$[" && dynamic) return "$[ … ]";
+    if (g.kind === "((" && allowCmdArith && dynamic) return "(( … ))";
+    const hit = g.kind === "${" ? checkParamExpansionArith(body, confined) : null;
+    if (hit) return hit;
+  }
+  return null;
+}
 
 const PIPE_CODEC_BINS = setOf("base64 xxd openssl rev gzip"), NET_FETCH_BINS = setOf("curl wget");
 const PIPE_INTERPRETER_BINS = new Set([...SHELL_BINS, "python", "python3", "node", "perl", "ruby", "eval"]);
@@ -1407,6 +1435,7 @@ export function classifyCommandRefusal(command, options = {}) {
       if (hasSecretArg) return { result: { ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ } };
       if (DOTNET_IO_RE.test(part)) { const w = checkInlineCodeRefusal(part, protectedList, root); if (w) return { result: w }; }
       if (isInlineEvalCommand(bin, args) && !SHELL_BINS.has(bin)) { const w = checkInlineCodeRefusal(args.join(" "), protectedList, root); if (w) return { result: w }; }
+      if (mode !== "ps") noteDynamicArith(findDynamicArithmeticInText(part, { allowCmdArith: true, confined: options.confined }));
       noteDynamicArith(findDynamicArithmetic({ part, tokens, unwrapped, unresolvedList, mode, confined: options.confined }));
       return null;
     },
@@ -1417,63 +1446,6 @@ export function classifyCommandRefusal(command, options = {}) {
     },
   });
   return direct ?? deferredRefusal;
-}
-
-/**
- * Where a command puts third-party code inside the workspace `root`: the workspace-relative folder that `git clone`,
- * `gh repo clone`, `tar` extraction or `unzip` writes, or null. Claude Code loads a `CLAUDE.md` found inside the
- * project as instructions, so guard-bash adds a note (not a refusal: vendoring and tests clone into the tree).
- */
-export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
-  // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.
-  if (!root || !/clone|tar|unzip/i.test(command)) return null;
-  const base = path.resolve(root);
-  let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
-  const inside = (dir) => {
-    if (!dir) return null;
-    const rel = path.relative(base, path.resolve(at, expandHomePath(String(dir)))).split(path.sep).join("/");
-    return rel.startsWith("..") || path.isAbsolute(rel) ? null : (rel || ".");
-  };
-  const flagValue = (args, shorts, longs) => {
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i], long = longs.find((l) => a === l || a.startsWith(`${l}=`));
-      if (long) return a === long ? args[i + 1] : a.slice(long.length + 1);
-      if (/^-[a-zA-Z]+$/.test(a) && shorts.includes(a[a.length - 1])) return args[i + 1];
-      if (shorts.some((s) => a.startsWith(`-${s}`) && a.length > 2 && !a.startsWith("--"))) return a.slice(2);
-    }
-    return null;
-  };
-  const cloneDest = (rest) => {
-    const pos = [];
-    for (let i = 0; i < rest.length; i++) {
-      if (rest[i] === "--") { pos.push(...rest.slice(i + 1)); break; }
-      if (/^-[bocju]$/.test(rest[i]) || /^--(?:branch|origin|config|jobs|upload-pack|depth|reference|template|separate-git-dir|filter)$/.test(rest[i])) { i++; continue; }
-      if (!rest[i].startsWith("-")) pos.push(rest[i]);
-    }
-    return pos[1] ?? (pos[0] ? pos[0].replace(/[\\/]+$/, "").split(/[\\/:]/).pop().replace(/\.git$/i, "") : null);
-  };
-  visitCommand(String(command ?? ""), {
-    onPart: ({ unwrapped }) => {
-      const { bin, args } = unwrapped;
-      if (!bin) return null;
-      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
-      let dest = null;
-      if (bin === "git") {
-        const git = readGitCommand(args, at), d = git.args[0] === "clone" ? cloneDest(git.args.slice(1)) : null;
-        dest = d ? path.resolve(git.at, expandHomePath(d)) : null;
-      } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
-        dest = cloneDest(args.slice(2));
-      } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
-        const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
-        if (extracting) dest = flagValue(args, ["C"], ["--directory"]) ?? ".";
-      } else if (bin === "unzip") {
-        dest = flagValue(args, ["d"], []) ?? ".";
-      }
-      found = found ?? inside(dest);
-      return null;
-    },
-  });
-  return found;
 }
 
 /** The reason why `command` is refused, or null; `options` as for `classifyCommandRefusal`. */
@@ -1891,7 +1863,7 @@ export function isTrustedRepoScript(scriptPath, root, cwd = root) {
 }
 
 /** Directory after a `cd`/`pushd`/`popd` part, or `null` when it cannot be known statically. */
-function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
+export function nextCwd(cwd, bin, args, argOffset, unresolvedList) {
   if (bin === "popd") return null;
   const operands = args.map((a, i) => [a, i]).filter(([a]) => !/^-[LPe@]+$/.test(a));
   if (operands.length === 0) return bin === "pushd" ? null : os.homedir();

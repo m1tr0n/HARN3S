@@ -11,16 +11,19 @@ import {
   REFUSAL_RULES,
   classifyCommandRefusal,
   deobfuscatePsToken,
-  foreignCodeDestination,
+  expandHomePath,
   loadProtectedPaths,
+  nextCwd,
   powerShellOpaqueExec,
   powerShellSandboxRewrite,
+  readGitCommand,
   reasonFor,
   sandboxRequirementFor,
   sandboxWrapDisabled,
   sandboxWrapDisabledReason,
+  tooComplexReason,
 } from "../../harness/global/core.mjs";
-import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, gitCommandOf, read, redirectionAt, visitCommand } from "../../harness/global/shell-parser.mjs";
+import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, gitCommandOf, read, redirectionAt, visitCommand, within } from "../../harness/global/shell-parser.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -358,15 +361,29 @@ function hiddenBySandbox(command, root, cwd = root) {
   return found.sleeps && found.file ? why(found.file, "is outside the project", "wait for a file under .scratch/") : null;
 }
 
+const callOf = (payload) => ({
+  command: String(payload?.tool_input?.command ?? ""),
+  sessionId: payload?.session_id || payload?.conversationId || "default",
+  shell: payload?.shell || "claude-code",
+  tool: String(payload?.tool_name || "Bash"),
+});
+/** The longest a decision may take. A host gives the hook 10 or 15 seconds and then runs the command without an answer. */
+const DECISION_MS = 8000;
+
 /**
  * Pure synchronous Query function (Command-Query Separation).
- * Computes the guard verdict with zero disk/audit/anomaly side effects.
+ * Computes the guard verdict with zero disk/audit/anomaly side effects. `opts` (tests): `platform`, `limitMs`.
  */
-export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
-  const sessionId = payload?.session_id || payload?.conversationId || "default";
-  const shell = payload?.shell || "claude-code";
-  const tool = String(payload?.tool_name || "Bash");
-  const command = String(payload?.tool_input?.command ?? "");
+export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
+  return within(opts.limitMs ?? DECISION_MS, () => judge(payload, root, opts), () => {
+    const rawReason = tooComplexReason("time");
+    return { decision: "deny", status: 0, ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: reasonFor(rawReason), rawReason, ...callOf(payload) };
+  });
+}
+
+/** The verdict of `decide`, without its limit of time. */
+function judge(payload, root, _opts) {
+  const { command, sessionId, shell, tool } = callOf(payload);
   if (!command.trim()) {
     return {
       decision: "allow",
@@ -497,6 +514,63 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
     tool,
     note: foreignCodeNote(command, root, cwd),
   };
+}
+
+/**
+ * Where a command puts third-party code inside the workspace `root`: the workspace-relative folder that `git clone`,
+ * `gh repo clone`, `tar` extraction or `unzip` writes, or null. Claude Code loads a `CLAUDE.md` found inside the
+ * project as instructions, so the guard adds a note (not a refusal: vendoring and tests clone into the tree).
+ */
+export function foreignCodeDestination(command, { root = null, cwd = null } = {}) {
+  // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.
+  if (!root || !/clone|tar|unzip/i.test(command)) return null;
+  const base = path.resolve(root);
+  let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
+  const inside = (dir) => {
+    if (!dir) return null;
+    const rel = path.relative(base, path.resolve(at, expandHomePath(String(dir)))).split(path.sep).join("/");
+    return rel.startsWith("..") || path.isAbsolute(rel) ? null : (rel || ".");
+  };
+  const flagValue = (args, shorts, longs) => {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i], long = longs.find((l) => a === l || a.startsWith(`${l}=`));
+      if (long) return a === long ? args[i + 1] : a.slice(long.length + 1);
+      if (/^-[a-zA-Z]+$/.test(a) && shorts.includes(a[a.length - 1])) return args[i + 1];
+      if (shorts.some((s) => a.startsWith(`-${s}`) && a.length > 2 && !a.startsWith("--"))) return a.slice(2);
+    }
+    return null;
+  };
+  const cloneDest = (rest) => {
+    const pos = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--") { pos.push(...rest.slice(i + 1)); break; }
+      if (/^-[bocju]$/.test(rest[i]) || /^--(?:branch|origin|config|jobs|upload-pack|depth|reference|template|separate-git-dir|filter)$/.test(rest[i])) { i++; continue; }
+      if (!rest[i].startsWith("-")) pos.push(rest[i]);
+    }
+    return pos[1] ?? (pos[0] ? pos[0].replace(/[\\/]+$/, "").split(/[\\/:]/).pop().replace(/\.git$/i, "") : null);
+  };
+  visitCommand(String(command ?? ""), {
+    onPart: ({ unwrapped }) => {
+      const { bin, args } = unwrapped;
+      if (!bin) return null;
+      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
+      let dest = null;
+      if (bin === "git") {
+        const git = readGitCommand(args, at), d = git.args[0] === "clone" ? cloneDest(git.args.slice(1)) : null;
+        dest = d ? path.resolve(git.at, expandHomePath(d)) : null;
+      } else if (bin === "gh" && args[0] === "repo" && args[1] === "clone") {
+        dest = cloneDest(args.slice(2));
+      } else if (bin === "tar" || bin === "bsdtar" || bin === "gtar") {
+        const extracting = args.some((a) => a === "--extract" || a === "--get" || /^-[a-zA-Z]*x/.test(a)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(args[0] ?? "");
+        if (extracting) dest = flagValue(args, ["C"], ["--directory"]) ?? ".";
+      } else if (bin === "unzip") {
+        dest = flagValue(args, ["d"], []) ?? ".";
+      }
+      found = found ?? inside(dest);
+      return null;
+    },
+  });
+  return found;
 }
 
 /** A note when the command clones or unpacks third-party code inside the workspace, or null. */

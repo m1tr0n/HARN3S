@@ -372,6 +372,32 @@ describe("Commands are read as bash reads them (2026-12-22)", () => {
     }
   });
 
+  it("answers before the host stops waiting, whatever the text holds", () => {
+    // A host gives the hook 10 seconds and then runs the command.
+    const forms = {
+      "heredocs on one line": `${"cat <<A ".repeat(2_000)}\n${"A\n".repeat(2_000)}${RESET}`,
+      "find in find with heredocs": `${"find . -exec <<'A' ".repeat(140)}\n${"A\n".repeat(140)}${RESET}`,
+    };
+    for (const [name, command] of Object.entries(forms)) {
+      const t0 = Date.now(), verdict = decideBash({ tool_input: { command } }, ROOT);
+      assert.ok(Date.now() - t0 < 9_000, `${name}: ${Date.now() - t0} ms`);
+      assert.equal(verdict.decision, "deny", name);
+    }
+  });
+
+  it("stops a decision that takes too long, wherever it is then", async () => {
+    const command = "true; ".repeat(140), stopped = decideBash({ tool_input: { command } }, ROOT, { limitMs: 1 });
+    assert.deepEqual([stopped.decision, stopped.ruleId, stopped.command], ["deny", "COMMAND_TOO_COMPLEX", command]);
+    assert.equal(decideBash({ tool_input: { command } }, ROOT).decision, "allow");
+    const { within } = await import("../harness/global/shell-parser.mjs"), late = () => "late", endless = () => { for (;;); };
+    assert.equal(within(60_000, () => "value", late), "value");
+    assert.throws(() => within(60_000, () => { throw new TypeError("x"); }, late), TypeError);
+    assert.equal(within(50, endless, late), "late");
+    assert.equal(within(50, () => /^(a+)+$/.test(`${"a".repeat(60)}!`), late), "late", "inside one regular expression");
+    assert.equal(within(50, () => within(60_000, endless, () => "inner"), late), "late", "a limit inside another gives no more time");
+    assert.equal(within(60_000, () => "value", late), "value", "after a stop");
+  });
+
   const { posix, powershell } = JSON.parse(readFileSync(new URL("./fixtures/shell-reading.json", import.meta.url), "utf8"));
 
   it("refuses or confines every example that some shell runs as a destructive git command", () => {

@@ -867,3 +867,15 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Known limits:** `--ephemeral` copies the workspace by name, as before; no guard uses it.
 - **Verified by:** tests written before the change that swap each kind of folder at the worst moment.
 - **Status:** active.
+
+## 2026-12-23 — Command guard: it answers before the host stops waiting
+
+- **Decision:** With the owner's approval in this session on 2026-12-22 ("Одобряю пункты 1-3", point 2), the protected paths changed under this entry are `.claude/hooks/guard-bash.mjs`, `docs/DECISIONS.md`, `harness/global/core.mjs` and `harness/global/shell-parser.mjs`.
+  1. A decision of the command guard takes at most 8 seconds, whatever the text holds; the shortest time a host gives the hook is 10. `within` of the parser stops the function it is given at any point, inside a regular expression as well. The answer is then the refusal of a command that is too complex. A single walk of the parser ends after 4 seconds in the same way, for the global guards and the Codex adapter, which start walks themselves.
+  2. The limit of 2 seconds inside a walk covers the walks it starts to find the programs of a pipeline, and is looked at before each heredoc too. When one of these walks cannot be finished, the walk that started it is not finished either. A text with more than 150 heredocs is refused without reading them. The words behind the `-exec` of a `find` are read a second time only when they start a shell, so one `find` inside another no longer doubles the work.
+  3. The parser is at its size limit, so code that a single file uses moves to that file, unchanged: `foreignCodeDestination` from the core to the guard, `findDynamicArithmeticInText` from the parser to the core.
+- **Why:** An independent review of the branch found texts of a few kilobytes that kept the guard busy for longer than a host waits. A host goes on without the answer of a hook that is too late, so a slow guard is no guard. The limit of time was looked at only between two commands of the text.
+- **Rejected alternatives:** Only making the slow places fast (they are fast now, but the next one would open the guard again). A thread or a process that is stopped from outside (each command would pay for its start). A longer time limit of the hooks (it moves the line, and the files that hold it are not part of the approval).
+- **Known limits:** What Node does outside JavaScript, such as waiting for a slow disk, is not stopped. Some long texts still take seconds to read; they are refused when the time is over.
+- **Verified by:** tests written before the change: two texts that took 46 seconds and more than 14 seconds are refused in less than half a second, and `within` stops an endless loop and a single regular expression. The whole hook, run as its own process on the slowest of 3,851 random texts of 6 to 64 KB and on 14 written ones, answers in 8.1 seconds at most. The 16,962 recorded commands get the same answers as before. The limit costs about 0.4 ms for each decision (p95 2.3 ms instead of 1.6 ms). `npm test`; `npm run verify -- --full`; CI on 3 OSes.
+- **Status:** active.
