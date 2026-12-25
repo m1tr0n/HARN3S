@@ -21,7 +21,7 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { appendHookAudit, trackSessionAnomaly } from "./audit.mjs";
+import { appendHookAudit, firstCall, gitLine, handoff, trackSessionAnomaly } from "./audit.mjs";
 import {
   FAIL_CLOSED_REASON,
   REFUSAL_RULES,
@@ -30,11 +30,8 @@ import {
   classifyWriteContent,
   classifyWriteRefusal,
   extractReadCandidates,
-  firstCall,
-  gitLine,
   grepOverSecretTree,
   grepTreeReason,
-  handoff,
   isSecretPath,
   loadProtectedPaths,
   pendingDecisionText,

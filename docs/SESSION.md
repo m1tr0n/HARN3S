@@ -6,16 +6,17 @@ Updated: 2026-12-25
 - Up to 2026-12-21: audits, Opus 5.5 plan, fallback write guard, optimizer rounds, PR #4 to #7 merged (CHANGELOG, DECISIONS). A self-locked guard is a known limit (BACKLOG).
 - 2026-12-22/23 (branch `claude/festive-noether-btxujb`, PR #8): `npm test` lists its files by hand, so add each new test file to it. Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. The command guard reads text as bash, zsh, dash and PowerShell do; loops, conditions and brace lists run in the kernel sandbox (not on Windows). The sandbox gives a command the new files it names, its own `/tmp` and loopback (Linux).
 - 2026-12-24 (branch `claude/happy-franklin-3v87h2`, on top of PR #8, both in `main` as 9ab553b; DECISIONS "Command guard and sandbox: another spelling or a second name…"): the owner's list of commands that passed although their plain form is refused is closed. `core.mjs`, `shell-parser.mjs` and `sandbox-run.mjs` are at their size limits (BACKLOG).
-- 2026-12-24/25 (branch `claude/kind-fermat-t2l9eo`, from 161fc46; DECISIONS "Six small faults…"): Floor Guard, verify and the Stop hook work without a commit; adoption fills `.gitignore` and checks its options; kept output is private, recognised secrets are cut; line endings change only in the project; leftovers of another project are gone. Open: BACKLOG.
+- 2026-12-24/25 (in `main` as d1bf8b4; DECISIONS "Six small faults…"): Floor Guard, verify and the Stop hook work without a commit; adoption fills `.gitignore`; kept output is private, recognised secrets are cut. Open: BACKLOG.
+- 2026-12-25 (branch `claude/wizardly-brown-f8ezr0`, from d1bf8b4; DECISIONS "Command guard: a folder git tracks…"): a recursive delete is compared with git's list of tracked files, asked for once; no complete answer means a refusal.
 
 ## 🔄 In progress
-- `claude/kind-fermat-t2l9eo` waits for the owner's word for `main`; it leaves `core.mjs`, `shell-parser.mjs` and the command guards to other sessions.
+- `claude/wizardly-brown-f8ezr0` waits for the owner's word for `main`. Two sessions wait to change `core.mjs` after it, one after the other.
 - No review of their own had: the last three guard fixes of PR #8, the corrections after the review of the other branch, the redaction in `after-bash.mjs` (BACKLOG).
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then, on the owner's word, fast-forward `main`. A macOS job cancelled after 15 minutes without a step (run 51547775770) found no free machine: run the failed jobs again. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
 - Owner decisions: a plan for the self-lock limit; billed evals.
-- Done 2026-12-11/12 (owner's picks, CHANGELOG): auto memory off … rule check 23; test first; then (/goal) faster after-docs, `ASSERTION_WEAKENED`, F37 remainder (merge/rebase/cherry-pick left as gap `f37-commit-import`).
+- Left from 2026-12-11/12 (CHANGELOG): merge, rebase and cherry-pick of protected files, gap `f37-commit-import`.
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
 
 ## ⏸ Blocker

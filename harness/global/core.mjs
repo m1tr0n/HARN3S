@@ -6,20 +6,17 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   ASSIGNMENT_RE, baseBin, CMD_SWITCH_RE, EACH, endsTest, ENV_DECL_BINS, extractBackticks, extractBalancedSubshells, extractNestedCommands,
   findDynamicArithmetic, GIT_VALUE_FLAGS, gitCommandOf, hasProcessSubstitution, hereStringsOf, INPUT, isPureNumericArith, JS_EVAL_BINS, operandAt, PARSE_LIMITS, parseCmdCli,
   parsePowerShellCli, read, redirectionsOf, SAFE_RUNTIME_VARS, SCRIPT_INTERPRETER_BINS, segments, SHELL_BINS, tokenizeShellArgs,
-  visitCommand, withoutSingleQuoted,
+  visitCommand, within, withoutSingleQuoted,
 } from "./shell-parser.mjs";
 
 export { extractBalancedSubshells, segments, tokenizeShellArgs };
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOME = process.env.AGENT_HARNESS_HOME || path.join(os.homedir(), ".agent-harness");
 const harnessHome = () => process.env.AGENT_HARNESS_HOME || HOME;
-const stateDir = () => path.join(harnessHome(), "state");
 
 export const REFUSAL_TAIL = "Do not ask the owner to run it by hand; say that it was refused and why, and change approach.";
 export const FAIL_CLOSED_REASON = "Refused: malformed hook payload or guard failure (fail-closed)";
@@ -1019,6 +1016,48 @@ function checkRmCommand(bin, args) {
   return null;
 }
 
+/** Regex source for the names in git's list, each ended by `\0`, that begin with `glob`; `\0` in front of `*`, `?` or `[` makes it a pattern. No pattern finds a name with a dot in front, and `**` as a whole name spans folders. */
+const listed = (glob, id) => glob.replace(/\0?[*?[]/g, (c) => c[1] ?? `[${c}]`).split("/").map((part, i, parts) => {
+  if (part === "**" && parts[i + 1]) return "(?:[^/.\\0][^/\\0]*/)*";
+  const source = globSource(part, `${id}_${i}`, "[^/\\0]").replace(/\[\^(?!\/)/g, "[^/\\x00");
+  return `${/^[*?[]/.test(part) ? "(?!\\.)" : ""}${source}${i < parts.length - 1 ? "/" : ""}`;
+}).join("");
+
+/** Refuses recursive deletes that take files git tracks. `deletes`: each folder such a command may run in, with its words. Git lists its files once for all of them. */
+function trackedTreeDelete(deletes, root) {
+  const taken = new Set(), reals = new Map(), real = (dir) => reals.get(dir) ?? reals.set(dir, realpathThroughAncestor(dir)).get(dir);
+  const fold = /^(?:win32|darwin)$/.test(process.platform) ? "i" : "", fits = (glob, name) => { try { return new RegExp(`^${listed(glob, 0)}$`, fold).test(name); } catch { return false; } };
+  const drive = (p, lead) => (process.platform === "win32" ? p.replace(lead, "$1:/") : p); // Git Bash writes `/c/x` for `C:\x`
+  for (const [cwd, words] of deletes) {
+    // A folder that is not there may be a pattern: `cd s*c`.
+    const at = !cwd || existsSync(cwd) ? cwd ?? root : drive(cwd, /^[a-z]:[\\/]([a-z])(?:[\\/]|$)/i).replace(/[*?[]/g, "\0$&");
+    for (const word of words.map((w) => w.replace(/^-(?:literal)?path:/i, "")).filter((w, i, all) => w && (!w.startsWith("-") || all.indexOf("--") < i && all.includes("--"))).map((w) => drive(homePath(w), /^\/([a-z])(?:\/|$)/i))) {
+      // The quotes are gone, so `[id]` may be a name or a pattern, beside a star as well: `"app/[id]"/*`. zsh and `extglob` have patterns in parentheses; `[[:lower:]]` counts as any sign.
+      for (const form of new Set([word.replace(/[*?]/g, "\0$&"), word.replace(/[?*+@!]\([^()]*\)|\([^()]*\|[^()]*\)/g, "*").replace(/\[[^\]]*(?:\[:\w+:\][^\]]*)+\]/g, "?").replace(/[*?[]/g, "\0$&")])) {
+        // The system follows the links in front of the last part of a name, and with a slash behind it that one too.
+        const abs = path.resolve(at, form), dir = form.endsWith("/") ? abs : path.dirname(abs);
+        const place = path.relative(real(root), path.join(real(dir), path.relative(dir, abs))).split(path.sep).join("/");
+        // A pattern above the project may find the folders the project lies in, and the project itself.
+        const parts = place.split("/"), ups = parts.findIndex((part) => part !== ".."), above = ups > 0 ? real(root).split(path.sep).slice(-ups) : [];
+        const rest = parts.slice(ups < 0 ? parts.length : ups), met = !path.isAbsolute(place) && above.every((name) => rest.length === 0 || rest[0] === "\0*\0*" || fits(rest.shift(), name));
+        // What lies in a folder counts, and behind a lone star at the end single files too.
+        if (met) taken.add(rest.join("") === "" ? "" : listed(rest.join("/") + (/(?:^|\/)(?:\0\*)+$/.test(form) ? "" : "/"), taken.size));
+      }
+    }
+  }
+  if (taken.size === 0) return null;
+  const r = spawnSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", timeout: 3000, maxBuffer: 1 << 28 });
+  // A class such as `[z-a]` is no pattern.
+  const sources = [...taken].filter((source) => { try { return new RegExp(source); } catch { return false; } });
+  const [file] = new RegExp(`(?<=\0)(?:${sources.join("|")})[^\0]+`, fold).exec(`\0${r.stdout ?? ""}`) ?? [];
+  if (file) return { ruleId: REFUSAL_RULES.TRACKED_TREE_DELETE, reason: `this deletes files git tracks, such as ${file.slice(0, 120)}, and any uncommitted changes beside them; use \`git rm -r\` so the change is reviewable` };
+  const inRepository = (dir) => existsSync(path.join(dir, ".git")) || (dir !== path.dirname(dir) && inRepository(path.dirname(dir)));
+  // A list that was cut off may come with status 0.
+  if ((r.status === 0 && !r.error) || !inRepository(path.resolve(root))) return null;
+  const said =String(r.stderr || r.error?.message || "no answer").trim().split(/\r?\n/)[0].slice(0, 120);
+  return { ruleId: REFUSAL_RULES.TRACKED_TREE_DELETE, reason: `git did not list the files it tracks (${said}), so the harness cannot tell whether this deletes any; see what \`git ls-files\` says first` };
+}
+
 function checkFindDelete(args) {
   if (!args.includes("-delete")) return null;
   const searchPaths = [];
@@ -1200,7 +1239,7 @@ function behind(args, names) {
 }
 
 /** Destructive remote, infrastructure and data commands, secret dumps and dynamic command names (audit F23–F25). */
-function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
+function checkMiscCommand({ part, tokens, unwrapped, mode }) {
   const { bin, args, rawBin } = unwrapped, unquoted = withoutSingleQuoted(part, mode);
   const lower = args.map((a) => a.toLowerCase());
   const firstReal = tokens.slice(0, tokens.words).find((t) => !ASSIGNMENT_RE.test(t));
@@ -1250,17 +1289,6 @@ function checkMiscCommand({ part, tokens, unwrapped, mode, root }) {
       (bin === "aws" && (behind(lower, ["s3", "rb"]) || behind(lower, ["s3", "rm"])?.includes("--recursive"))) ||
       (bin === "gcloud" && lower.includes("delete") && lower.some((a) => a === "projects" || a === "sql" || a === "clusters"))) {
     return { ruleId: REFUSAL_RULES.INFRA_DESTROY, reason: "this deletes a database, cluster resource, bucket or cloud project; the owner runs it by hand" };
-  }
-  if (RECURSIVE_DELETE_BINS.has(bin) && root && args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive" || /^-recurse$/i.test(a))) {
-    for (const a of args.filter((x) => !x.startsWith("-"))) {
-      const rel = path.relative(path.resolve(root), path.resolve(root, a)).split(path.sep).join("/");
-      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
-      const r = spawnSync("git", ["ls-files", "-z", "--", rel], { cwd: root, encoding: "utf8", timeout: 1500, maxBuffer: 1 << 16 });
-      const inside = rel === "." ? () => true : (f) => f.toLowerCase().startsWith(`${rel.replace(/\/+$/, "").toLowerCase()}/`);
-      if (r.status === 0 && r.stdout && r.stdout.split("\0").some((f) => f && inside(f))) {
-        return { ruleId: REFUSAL_RULES.TRACKED_TREE_DELETE, reason: `\`rm -r ${a}\` deletes a directory with tracked files and any uncommitted changes in it; use \`git rm -r\` so the change is reviewable` };
-      }
-    }
   }
   return null;
 }
@@ -1370,6 +1398,8 @@ export function classifyCommandRefusal(command, options = {}) {
   // A tracked `cd` may never run (`false && cd /tmp`, an ambiguous wrapper reading), so a write is judged
   // from every directory the command has `cd`-ed through, the start included (DECISIONS 2026-12-14).
   const seenCwds = new Set([cwd]);
+  // The recursive deletes: each folder one may run in, with its words.
+  const deletes = [];
   // Dynamic bash arithmetic (`$((x))`, `((x))`, `let`, `[[ x -eq … ]]`, `${a[x]}`) can evaluate runtime
   // values as commands (DECISIONS 2026-12-15); recorded as a deferred refusal so direct hits keep priority.
   let deferredRefusal = null;
@@ -1403,6 +1433,7 @@ export function classifyCommandRefusal(command, options = {}) {
       if (envRefusal) return { result: envRefusal };
       const { bin, args } = unwrapped;
       if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { cwd = nextCwd(cwd, bin, args, unwrapped.argOffset, unresolvedList); seenCwds.add(cwd); }
+      if (root && RECURSIVE_DELETE_BINS.has(bin) && args.some((a) => /^(?:-[a-z]*r|--r|\/(?:\w\/)*s\b)/i.test(a))) for (const at of seenCwds) deletes.push([at, args]);
       const psEncRefusal = checkPsEncodedCommandRefusal(bin, args);
       if (psEncRefusal) return { result: psEncRefusal };
       // A value may be empty and a file pattern gone: `git ${x} reset --hard` is `git reset --hard`, `cp x AGENTS.md zz*` is `cp x AGENTS.md`.
@@ -1426,7 +1457,7 @@ export function classifyCommandRefusal(command, options = {}) {
           if (hit) return { result: reading === unwrapped ? hit : { ...hit, reason: `where a value or file pattern in it is empty, ${hit.reason}; write it out` } };
         }
       }
-      const miscRefusal = checkMiscCommand({ part, tokens, unwrapped, mode, root });
+      const miscRefusal = checkMiscCommand({ part, tokens, unwrapped, mode });
       if (miscRefusal) return { result: miscRefusal };
       const sbxWhy = checkSandboxRunnerFlags(bin, args, options.protectedPaths ?? [], root);
       if (sbxWhy) return { result: { ruleId: REFUSAL_RULES.SANDBOX_FLAGS_INVALID, reason: sbxWhy } };
@@ -1468,7 +1499,8 @@ export function classifyCommandRefusal(command, options = {}) {
       return bins.some((b) => SCRIPT_INTERPRETER_BINS.has(b) && !SHELL_BINS.has(b)) ? checkInlineCodeRefusal(hd.body, protectedList, root) : null;
     },
   });
-  return direct ?? deferredRefusal;
+  const late = () => ({ ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: tooComplexReason("time") });
+  return direct ?? deferredRefusal ?? (deletes.length > 0 ? within(2 * PARSE_LIMITS.maxMs, () => trackedTreeDelete(deletes, root), late) : null);
 }
 
 /** The reason why `command` is refused, or null; `options` as for `classifyCommandRefusal`. */
@@ -2253,36 +2285,6 @@ export function sandboxRequirementFor(command, options = {}) {
   });
 }
 
-// --- 4. Workspace Key, Seen Tracker & Handoff -------------------------------
+// --- 4. Workspace Key -------------------------------------------------------
 
 export const keyOf = (ws) => { const p = path.resolve(ws).replace(/\\/g, "/"); return createHash("sha256").update(process.platform === "win32" ? p.toLowerCase() : p).digest("hex").slice(0, 16); };
-
-export function firstCall(sessionId, hook = "start") {
-  if (!sessionId) return true;
-  const file = path.join(stateDir(), `seen-${hook}.json`), seen = readJsonSafe(file, []);
-  if (Array.isArray(seen) && seen.includes(sessionId)) return false;
-  updateJsonState(file, (prev) => { const list = Array.isArray(prev) ? prev : []; return list.includes(sessionId) ? list : [...list, sessionId].slice(-200); });
-  return true;
-}
-
-export function gitLine(ws) {
-  const run = (args) => spawnSync("git", args, { cwd: ws, encoding: "utf8", timeout: 5000 });
-  let branch = run(["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (branch.status !== 0) branch = run(["symbolic-ref", "--short", "HEAD"]);
-  if (branch.status !== 0) return null;
-  const dirty = (run(["status", "--porcelain"]).stdout || "").split("\n").filter(Boolean).length;
-  return `${path.basename(ws)} — branch ${branch.stdout.trim()}, ${dirty} uncommitted file(s).`;
-}
-
-export function handoff(input, ws) {
-  const script = path.join(HERE, "handoff.mjs");
-  if (!existsSync(script)) return null;
-  const dir = stateDir();
-  mkdirSync(dir, { recursive: true });
-  const pointer = path.join(dir, `handoff-${keyOf(ws)}.json`);
-  const r = spawnSync(process.execPath, [script], {
-    cwd: ws, input: JSON.stringify(input), encoding: "utf8", timeout: 12000,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ws, AGENT_HARNESS_HANDOFF_POINTER: pointer, ZAPKA_HANDOFF_POINTER: pointer },
-  });
-  try { return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null; } catch { return null; }
-}

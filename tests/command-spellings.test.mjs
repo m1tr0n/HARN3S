@@ -1,8 +1,8 @@
 // A command that is refused or confined in its plain form gets the same answer in another spelling (DECISIONS 2026-12-24).
 import "./helpers/isolated-home.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import fs, { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import childProcess, { spawnSync } from "node:child_process";
+import fs, { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -10,10 +10,10 @@ import { after, describe, it } from "node:test";
 import { decide } from "../.claude/hooks/guard-bash.mjs";
 import { runInSandbox } from "../scripts/sandbox-run.mjs";
 
-/** What the command guard answers in the project `root`, as on Linux and as on Windows unless `options` say: the rule that refuses, or its decision. */
-const answer = (command, tool_name, options, root) => {
+/** What the command guard answers in the project `root`, as on Linux and as on Windows unless `options` say: the rule that refuses, or its decision. `cwd`: where the shell stands. */
+const answer = (command, tool_name, options, root, cwd = root) => {
   const [linux, windows = linux] = (options ? [options] : [{ platform: "linux" }, { platform: "win32" }]).map((opts) => {
-    const d = decide({ tool_name, tool_input: { command }, cwd: root }, root, opts);
+    const d = decide({ tool_name, tool_input: { command }, cwd }, root, opts);
     return d.ruleId ?? d.decision;
   });
   return linux === windows ? linux : `${linux}, on Windows ${windows}`;
@@ -31,8 +31,8 @@ describe("Another spelling of a refused or confined command gets the same answer
     return dir;
   };
   const plain = project("plain"), closed = project("closed", { "conf/.env": "PLACEHOLDER=1\n" });
-  const check = (expected, { root = plain, tool = "Bash" } = {}) => {
-    const wrong = Object.entries(expected).flatMap(([wanted, commands]) => commands.map((command) => [answer(command, tool, null, root), wanted, command])).filter(([got, wanted]) => got !== wanted);
+  const check = (expected, { root = plain, tool = "Bash", cwd = root } = {}) => {
+    const wrong = Object.entries(expected).flatMap(([wanted, commands]) => commands.map((command) => [answer(command, tool, null, root, cwd), wanted, command])).filter(([got, wanted]) => got !== wanted);
     assert.equal(wrong.map(([got, wanted, command]) => `${got}, not ${wanted}: ${command}`).join("\n"), "");
   };
 
@@ -206,6 +206,88 @@ describe("Another spelling of a refused or confined command gets the same answer
     }, { root: process.cwd() });
   });
 
+  /** A git repository that tracks the files of `project` and `files`. */
+  const repository = (name, files = []) => {
+    const dir = project(name, Object.fromEntries(files.map((file) => [file, "x\n"])));
+    for (const args of [["init", "-q"], ["add", "."]]) { const r = spawnSync("git", args, { cwd: dir, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); }
+    return dir;
+  };
+  /** Puts `instead` in the place of `spawnSync` until the test `t` ends; it gets the real one and the arguments. */
+  const realSpawn = childProcess.spawnSync, useSpawn = (fn) => { childProcess.spawnSync = fn; syncBuiltinESMExports(); };
+  const swapSpawn = (t, instead) => { t.after(() => useSpawn(realSpawn)); useSpawn((...args) => instead(realSpawn, args)); };
+
+  it("refuses to delete a folder with files git tracks, wherever the command runs and whatever pattern names it", () => {
+    const repo = repository("tracked", ["a.txt", "src/b/c.txt", "lib/d.txt", "uploads/.gitkeep", "app/[id]/x/page.txt", "app/(new)/page.txt", "packages/one/test/e.txt", "packages/two/index.txt", "dist.config.txt", "newest/f.txt", ".github/ci/f.txt", "my-lib/f.txt", "v1/f.txt", "-old/f.txt"]);
+    for (const file of ["new/n.txt", "dist/o.txt", "node_modules/m/i.txt", "src/new/n.txt", "uploads/f.bin", "packages/two/dist/o.txt"]) put(repo, file, "x\n");
+    symlinkSync(path.join(repo, "src"), path.join(repo, "link"), "junction");
+    check({
+      TRACKED_TREE_DELETE: [
+        "rm -r src", "rm -r ./src/", "rm -rf src new", 'rm -r "$PWD/src"', `rm -r "${repo.replace(/\\/g, "/")}/src"`, "echo src | xargs rm -r", "find . -name src -exec rm -r {} +", "rm src -r", "rm --recursive src", "rm --rec src", "rm -fr src", "rm -R src", "rm -r src//", "rm -r src/.", "rm -r new/../src", "busybox rm -r src", "rm -r uploads", "rm -r app/[id]", "rm -r 'app/[id]'", "rm -r 'app/(new)'",
+        "rm -r src/*", "rm -rf ./src/* new", "rm -r src/*/", "rm -r src/b*", "rm -r s?c", "rm -r [s]rc", "rm -r s[!x]c", "rm -r */b", "rm -r packages/*/test", "rm -r packages/**", "rm -r **/test", "rm -r packages/**/test", "rm -r 'app/[id]'/*", "rm -r src/!(a.txt)", "rm -r src/(b|x)", "rm -r src/*(/)", "echo src/* | xargs rm -r",
+        "cd src && rm -r b", "cd src; rm -r b", "(cd src && rm -r b)", "pushd src && rm -r b", "env -C src rm -r b", "sudo -D src rm -r b", "bash -c 'cd src && rm -r b'", 'cd "$PWD/src" && rm -r b', "cd src && rm -rf ../lib", "cd src && rm -r ../src/*", "cd src/b && rm -r ../b",
+        "cd nowhere; rm -r src", "cd src/b && rm -rf ../..", "rm -rf ../..", "cd s*c && rm -r b",
+        // A pattern above the project, a negated class with digits, a class with a name.
+        "cd src && rm -rf ../../*", "cd src && rm -rf ../../trac*", "rm -rf ../t*/src", "rm -rf ../*/s*/b", "cd src && rm -rf ../../**/b", "rm -r -- src", "rm -r -- -old",`rm -rf ${path.dirname(base).replace(/\\/g, "/")}/*/tracked`, "rm -r my[!0-9]lib", "rm -r my[!1-9a-z]lib", "rm -r [[:lower:]]rc", "cmd /c 'del /f/s/q src'",
+        ...(process.platform === "win32" ? [`rm -r ${repo.replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`).replace(/\\/g, "/")}/src`, `cd ${repo.replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`).replace(/\\/g, "/")}/src && rm -r b`] : []),
+        "rm -r link/b", "rm -r link/*", "rm -r link/", "cd link && rm -r b", "cmd /c 'rd /s /q src'", "cmd /c 'rd /s/q src'", "cmd /c 'rd /q/s src'", "D=src; rm -r $D/b", "D=src; cd $D && rm -r b", "rm -rf new && rm -r src/b",
+      ],
+      // Windows has no sandbox that could hold loops and brace lists.
+      "TRACKED_TREE_DELETE, on Windows COMMAND_TOO_COMPLEX": ["for d in src lib; do rm -r $d; done", "cd src && for d in b new; do rm -r $d; done", "rm -r src/{b,new}"],
+      allow: [
+        "rm -rf node_modules dist", "rm -r new", "rm a.txt", "rm -rf /tmp/x", "rm -rf new/*", "rm -rf node_modules/* dist/*", "rm -rf uploads/*", "rm -rf src/new", "rm -rf src/*.log", "rm -rf packages/*/dist", "rm -rf packages/two/dist", "rm -rf **/node_modules", "rm -rf ./**/__pycache__", "rm -rf **/ci", "rm -rf test two", "rm -rf lib/d*", "rm -f src/*.txt", "rm src/a.txt src/b/c.txt",
+        "rm -rf 'app/[x]'", "rm -rf 'app/(old)'", "rm -rf 'new[z-a]'", "rm -rf v[!1]", "rm -rf ../other* ../*/new ../x[z-a]", "cd n*w && rm -rf dist","rm -rf s*b src?b src[!x]b", "rm -rf link", "rm -rf ''", "rm -rf '' new", "cd src && rm -rf new", "cd packages/two && rm -rf dist node_modules", "find . -name node_modules -prune -exec rm -rf {} +", "find . -name __pycache__ | xargs rm -rf",
+      ],
+    }, { root: repo });
+    check({ [/^(?:win32|darwin)$/.test(process.platform) ? "TRACKED_TREE_DELETE" : "allow"]: ["rm -r SRC", "rm -r Src/*"] }, { root: repo });
+    check({
+      TRACKED_TREE_DELETE: ["rm -r b", "rm -r ./b/", "rm -r b/*", 'rm -r "$PWD/b"', "rm -r ../lib", "rm -r ../src/b", "rm -r ../packages/*/test"],
+      // Only the root has a tracked `lib`.
+      allow: ["rm -rf new", "rm -rf lib", "rm -rf ../dist ../node_modules", "rm c.txt"],
+    }, { root: repo, cwd: path.join(repo, "src") });
+    // The project and the folder the shell stands in, one of them behind a link; the project in a folder of the repository.
+    const alias = path.join(base, "alias");
+    symlinkSync(repo, alias, "junction");
+    for (const [root, at] of [[alias, repo], [repo, alias]]) check({ TRACKED_TREE_DELETE: ["rm -r b", "rm -r ../src", `rm -r "${at.replace(/\\/g, "/")}/src"`], allow: ["rm -rf new", "rm -rf lib"] }, { root, cwd: path.join(at, "src") });
+    check({ TRACKED_TREE_DELETE: ["rm -r b", "rm -r b*"], allow: ["rm -rf new", "rm -rf ../dist"] }, { root: path.join(repo, "src") });
+    check({
+      TRACKED_TREE_DELETE: ["Remove-Item -Recurse src", "Remove-Item -Recurse -Path:src", "Remove-Item -LiteralPath:src -Recurse","Remove-Item -Recurse -Force src/*", "Remove-Item .\\src -Recurse", "ri -r src/b", "cd src; Remove-Item -Recurse b", "cmd /c rd /s /q src"],
+      allow: ["Remove-Item -Recurse -Force node_modules", "Remove-Item -Recurse new/*", "Remove-Item a.txt", "Remove-Item src/a.txt -Force"],
+    }, { root: repo, tool: "PowerShell" });
+    const { reason } = decide({ tool_name: "Bash", tool_input: { command: "rm -r src/*" }, cwd: repo }, repo);
+    assert.ok(reason.includes("src/a.txt") && reason.includes("`git rm -r`") && reason.length <= 400, reason);
+  });
+
+  it("refuses it as well where git has very many files to name or gives no complete answer", (t) => {
+    // 96,000 bytes of names.
+    const many = repository("many", Array.from({ length: 1_500 }, (_, i) => `src/${String(i).padStart(59, "x")}`));
+    for (const file of ["new/n.txt", "node_modules/m/i.txt"]) put(many, file, "x\n");
+    check({ TRACKED_TREE_DELETE: ["rm -r src", "rm -r src/*", "cd src && rm -r ../src"], allow: ["rm -rf node_modules new", "rm -rf new/*", "rm src/a.txt"] }, { root: many });
+    const broken = repository("broken");
+    writeFileSync(path.join(broken, ".git", "index"), "x");
+    check({ TRACKED_TREE_DELETE: ["rm -r src", "rm -rf new"], allow: ["rm src/a.txt", "rm -rf /tmp/x"] }, { root: broken });
+    const { reason } = decide({ tool_name: "Bash", tool_input: { command: "rm -rf new" }, cwd: broken }, broken);
+    assert.ok(reason.includes("`git ls-files`") && reason.length <= 400, reason);
+    // Too slow, stopped in the middle, done but cut off, not there.
+    for (const [code, stdout, status = null] of [["ETIMEDOUT", ""], ["ENOBUFS", "AGENTS.md\0docs/"], ["ENOBUFS", "AGENTS.md\0docs/", 0], ["ENOENT", null]]) {
+      swapSpawn(t, (real, args) => (args[1]?.includes("ls-files") ? { status, stdout, stderr: stdout && "", error: Object.assign(new Error(`spawnSync git ${code}`), { code }) } : real(...args)));
+      check({ TRACKED_TREE_DELETE: ["rm -r src", "rm -rf new"], allow: ["rm src/a.txt", "rm -rf /tmp/x"] }, { root: many });
+      check({ TRACKED_TREE_DELETE: ["rm -rf new"] }, { root: path.join(many, "src") });
+      // Where no repository is, git tracks nothing.
+      check({ allow: ["rm -rf src", "rm -rf new"] });
+    }
+  });
+
+  it("asks git once for all names of a command, and only where it deletes a folder of the project", (t) => {
+    const repo = repository("once", ["src/b/c.txt"]);
+    let starts = 0;
+    swapSpawn(t, (real, args) => { if (args[1]?.includes("ls-files")) starts++; return real(...args); });
+    for (const [wanted, command] of [[1, `rm -rf ${Array.from({ length: 400 }, (_, i) => `d${i}`).join(" ")}`], [1, "rm -rf new && cd src && rm -rf new dist/* && rm -rf ../node_modules"], [0, "rm src/a.txt"], [0, "rm -rf /tmp/x"], [0, "ls -R src"]]) {
+      starts = 0;
+      assert.equal(answer(command, "Bash", { platform: "linux" }, repo), "allow", command.slice(0, 80));
+      assert.equal(starts, wanted, command.slice(0, 80));
+    }
+  });
+
   it("finds an edit in place whatever options stand with it", () => {
     check({
       PROTECTED_SHELL_MUTATION: [
@@ -304,7 +386,7 @@ describe("Another spelling of a refused or confined command gets the same answer
     t.after(() => use(disk));
     use({ lstatSync: fromMemory(disk.lstatSync), realpathSync: fromMemory(disk.realpathSync) });
     for (const command of [
-      `docker ${many("-a x")} volume rm`, `docker compose ${many("--a $b")} down ${many("-v")}`, `kubectl ${many("-n x")} delete ns a`, `JAVA_TOOL_OPTIONS='${many("-Xmx1g @")}' java A`, `echo ${many("a")} | xargs -n1 rm`, `echo ${many("a")} | xargs -I{} git add {}`, `printf '${many("%s", 200)}' ${many("a")} | xargs git add`,
+      `docker ${many("-a x")} volume rm`, `rm -r ${many("a")}`, `rm -r ${many("*a*b")}`, `docker compose ${many("--a $b")} down ${many("-v")}`, `kubectl ${many("-n x")} delete ns a`, `JAVA_TOOL_OPTIONS='${many("-Xmx1g @")}' java A`, `echo ${many("a")} | xargs -n1 rm`, `echo ${many("a")} | xargs -I{} git add {}`, `printf '${many("%s", 200)}' ${many("a")} | xargs git add`,
       `printf '%s${"x".repeat(30_000)}' ${many("a", 9_000)} | xargs git add`, `git rebase ${many("-x ls", 4_000)}`, `cp -r ${many("~/.a*")} a`, `find ${many("a")} -exec cat {} +`, `find . ${many("-name a")} -exec cat {} +`, `find . ${many("\\(")} -name a -exec cat {} +`, `find . ${many("-name '*a' -o")} -name b -exec rm {} +`, `find . -regex '${".*".repeat(40)}x' -exec cat {} +`, `sed ${many("-e x")} a`, `perl ${many("-w")} a`, `unshare ${many("-r")} ls`, ...["cat ", "rm docs/", "cp -r ~/."].map((text) => `${text}${"*".repeat(60)}x a`), `cat <<EOF\n${many("\\$A_KEY")}\nEOF`,
     ]) {
       asked = 0;
