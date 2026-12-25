@@ -657,7 +657,7 @@ describe("Six faults found on main by a check of all branches (2026-12-24)", () 
       "diff --git a/x b/x\n@@ -1 +1 @@\n-password:\n\\ No newline at end of file", "diff --git a/x b/x\n@@ -1 +1 @@\n+password:\n@@ -9 +9 @@ services:\n+  name: x", "https://example.invalid/packages/react@18/umd", "Checked the password policy\nstep2.done", "Version of the token service:\nv12.30.1",
       "tokens:\n  ci: null\n  old: \"\"", '"tokens": {}, "x": 1', "password: ***", "password: <your password>", "pwd = C:\\srv\\app", "git clone ssh://git@host.example:group/project.git",
       "| `--token` | The token |", "http://[::1]:5173/@fs/x", "https://unpkg.com/react@18/umd", "find . -name login -not -path './docs/*'",
-      "password:\nuser: jane", "password =\nuser = jane", "DB_PASSWORD= # set in the vault\nDB_HOST=localhost", "Server=db;Pwd=;Encrypt=yes", "TOKEN=\n  npm run build", '"token": null,', "echo ${DB_PASSWORD:-}", '  "--token",\n  "--dry-run"', "const TOKENS = [\n];\nconst user = 1;",
+      "password:\nuser: jane", "password =\nuser = jane", "DB_PASSWORD= # set in the vault\nDB_HOST=localhost", "Server=db;Pwd=;Encrypt=yes", "TOKEN=\n  npm run build", '"token": null,', '"max_tokens": "4096",\n"model": "x"', "echo ${DB_PASSWORD:-}", '  "--token",\n  "--dry-run"', "const TOKENS = [\n];\nconst user = 1;",
       "  password: string;", "function login(user: string, password: string) {", "if (!token) {\n  return null;\n}", 'if (event.key === "Enter") {', "  .then((token) => {\n    next();\n  })", '"node_modules/js-tokens": {\n  "license": "MIT"\n}',
       "src/secrets.ts:45:10 - error TS2339", "token.mjs:12:5: error", '"src/token.ts": "9f86d081"', "PASS  src/token.test.js (5.1 s)", "secretName: regcred", "secret/regcred created", '"required": ["id", "name"]', "  --token string   Bearer token for the API server",
       "pass: 12", '"pwd": "/srv/app"', "token_count=17 cached_tokens=3", "public_key: abc", "PRIMARY KEY (id)", '"js-tokens": "^4.0.0",', "The password has changed.", "HEAD is now at 1234567 fix: token refresh", "-----BEGIN CERTIFICATE-----",
@@ -683,7 +683,7 @@ describe("Six faults found on main by a check of all branches (2026-12-24)", () 
     for (const text of [
       `      "integrity": "sha512-${lot}",`, `256 SHA256:${lot.replaceAll("=", "")} jane@example.invalid (ED25519)`, `example.invalid/x v0.1.0 h1:${lot}`,
       `commit ${createHash("sha1").update("placeholder").digest("hex")}`, `@sha256:${createHash("sha256").update("placeholder").digest("hex")}`, "id: 0f8fad5b-d9cb-469f-a165-70867728950e",
-      "/opt/node24/lib/node_modules/npm/node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js", "org.example.boot.autoconfigure.EnableAutoConfiguration", "getServerSidePropsWithRetries2", "https://example.invalid/m1tr0n/H-RN3S/blob/main/docs/DECISIONS-INDEX.md",
+      "/opt/node24/lib/node_modules/npm/node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js", "org.example.boot.autoconfigure.EnableAutoConfiguration", "getServerSidePropsWithRetries2", "goto _MyPatternMapBuild_bail0;", "https://example.invalid/m1tr0n/H-RN3S/blob/main/docs/DECISIONS-INDEX.md",
     ]) assert.ok(keep(dir, text).kept.includes(`\n${text}\nx`), text);
   }));
 
