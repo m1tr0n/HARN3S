@@ -7,7 +7,7 @@
 // Usage:
 //   node scripts/floor-guard.mjs            # checks working tree + staged diff against HEAD
 //   node scripts/floor-guard.mjs --staged   # checks staged diff only (for pre-commit)
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -312,18 +312,24 @@ function pushViolation(violations, flaggedMap, file, rule, message, snippet, sta
   });
 }
 
-function hasDatedDecisionInRepo(root, staged = false) {
-  const refs = staged ? ["HEAD"] : process.env.RULES_BASE_REF ? [process.env.RULES_BASE_REF, "HEAD"] : ["HEAD"];
-  for (const ref of refs) {
-    try {
-      const args = staged
-        ? ["diff", "--cached", "--unified=0", "--", "docs/DECISIONS.md"]
-        : ["diff", "--unified=0", ref, "--", "docs/DECISIONS.md"];
-      const diff = execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
-      if (/^\+## \d{4}-\d{2}-\d{2}\s+—/m.test(diff)) return true;
-    } catch {}
+/**
+ * `git diff HEAD` over what git tracks in `root`, or over the paths in `only`; throws when git fails.
+ * A repository that has no commit yet is compared with the empty tree, so everything counts as added.
+ * That is one where no ref and no log names a commit and none is stored: on an orphan branch, or with
+ * the branch of HEAD lost, git's error stands, because a removed test would not show there.
+ */
+export function diffAgainstHead(root, { only = [], timeout } = {}) {
+  const opts = { cwd: root, encoding: "utf8", input: "", stdio: "pipe", timeout, maxBuffer: 64 * 1024 * 1024 };
+  const diffFrom = (tree) => execFileSync("git", ["diff", tree, "--unified=0", "--no-color", "--", ...only], opts);
+  try {
+    return diffFrom("HEAD");
+  } catch (err) {
+    const answersWithout = (unwanted, ...args) => { const r = spawnSync("git", args, opts); return r.status === 0 && !unwanted.test(r.stdout); };
+    const noCommitYet = answersWithout(/./, "rev-list", "-n", "1", "--all", "--reflog") &&
+      answersWithout(/^(?!(?:blob|tree)$)./m, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)");
+    if (!noCommitYet) throw err;
+    return diffFrom(execFileSync("git", ["hash-object", "-t", "tree", "--stdin"], opts).trim());
   }
-  return false;
 }
 
 function diffTextHasDatedDecision(diffText) {
@@ -568,14 +574,12 @@ function scanText(file, text, violations, opts = {}) {
 }
 
 function getDiff() {
-  const args = stagedOnly
-    ? ["diff", "--cached", "--unified=0", "--no-color"]
-    : ["diff", "HEAD", "--unified=0", "--no-color"];
   try {
-    return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
+    if (!stagedOnly) return diffAgainstHead(ROOT);
+    return execFileSync("git", ["diff", "--cached", "--unified=0", "--no-color"], { cwd: ROOT, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Floor Guard failed closed: git ${args.slice(0, 2).join(" ")} failed (${msg})`);
+    throw new Error(`Floor Guard failed closed: git diff ${stagedOnly ? "--cached" : "HEAD"} failed (${msg})`);
   }
 }
 
@@ -867,11 +871,12 @@ export function scanTestErosion(diffText, options = {}) {
 }
 
 function decisionsDiffText(root, staged) {
-  const args = staged
-    ? ["diff", "--cached", "--unified=0", "--no-color", "--", "docs/DECISIONS.md"]
-    : ["diff", process.env.RULES_BASE_REF || "HEAD", "--unified=0", "--no-color", "--", "docs/DECISIONS.md"];
+  const file = "docs/DECISIONS.md";
+  const base = staged ? "--cached" : process.env.RULES_BASE_REF;
   try {
-    return addedDecisionText(execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 }));
+    return addedDecisionText(base
+      ? execFileSync("git", ["diff", base, "--unified=0", "--no-color", "--", file], { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 })
+      : diffAgainstHead(root, { only: [file] }));
   } catch {
     return "";
   }

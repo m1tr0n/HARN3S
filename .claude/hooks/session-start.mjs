@@ -33,17 +33,6 @@ const run = (cmd, args, cwd) => {
 const safeSessionKey = (s) => (String(s || "default").trim() || "default").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 64) || "default";
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 
-export async function checkFastApiHealth(timeoutMs = 800) {
-  try {
-    const res = await fetch("http://localhost:8000/api/healthz", {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    return Boolean(res?.ok);
-  } catch {
-    return false;
-  }
-}
-
 // Each guard must refuse a payload that is always refused (audit F09: a guard that cannot
 // load used to fail open silently). Returns the names of guards that did not refuse.
 const GUARD_PROBES = [
@@ -156,10 +145,6 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   const branch = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], root) ?? "main";
   const dirty = lines.length;
   const projectName = path.basename(path.resolve(root)) || "workspace";
-  const apiSuffix =
-    typeof opts?.apiHealth === "boolean"
-      ? `; backend ${opts.apiHealth ? "answering on :8000" : "NOT running on :8000"}`
-      : "";
   if (opts?.audit !== false) {
     safeAudit({
       session: sessionId,
@@ -192,7 +177,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
     output: {
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s)${apiSuffix}.${warning ? `\n${warning}` : ""}${learned ? `\n${learned}` : ""}`,
+        additionalContext: `${projectName} environment — branch: ${branch}, ${dirty} uncommitted file(s).${warning ? `\n${warning}` : ""}${learned ? `\n${learned}` : ""}`,
       },
       ...(warning ? { systemMessage: warning } : {}),
     },
@@ -204,8 +189,6 @@ async function main() {
   for await (const chunk of process.stdin) raw += chunk;
   let payload = {};
   try { payload = raw.trim() ? JSON.parse(raw) : {}; } catch { payload = {}; }
-  const hasBackend = existsSync(path.join(DEFAULT_ROOT, "backend", "app", "main.py"));
-  const apiHealth = hasBackend ? await checkFastApiHealth() : undefined;
   let brokenGuards = [];
   try { brokenGuards = probeGuards(DEFAULT_ROOT); } catch { brokenGuards = ["guard self-check"]; }
   // The fallback copy is refreshed only from a tree whose guards all work (DECISIONS 2026-12-07).
@@ -229,7 +212,7 @@ async function main() {
     startKey = null;
   }
   const { output } = evaluate(payload, DEFAULT_ROOT, {
-    brokenGuards, hookDisable, hooksPathWarning, startKey, ...(apiHealth !== undefined ? { apiHealth } : {}),
+    brokenGuards, hookDisable, hooksPathWarning, startKey,
   });
   process.stdout.write(JSON.stringify(output));
 }

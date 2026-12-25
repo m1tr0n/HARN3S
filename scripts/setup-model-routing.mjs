@@ -23,6 +23,7 @@ export const MODEL_ROUTING_FILES = [
 
 const VERIFY_FILES = [
   ...MODEL_ROUTING_FILES,
+  ".agents/skills/autopilot-build/SKILL.md",
 ];
 
 export function applyModelRoutingToProject(targetDir, sourceRoot = ROOT) {
@@ -81,13 +82,8 @@ function main() {
     mkdirSync(d, { recursive: true });
   }
 
-  const buildSkills = [
-    ".agents/skills/autopilot-build/SKILL.md",
-    ".agents/skills/zan-build/SKILL.md",
-  ].filter((rel) => existsSync(path.join(ROOT, rel)));
-
   let allPresent = true;
-  for (const rel of [...VERIFY_FILES, ...buildSkills]) {
+  for (const rel of VERIFY_FILES) {
     const full = path.join(ROOT, rel);
     if (existsSync(full)) {
       console.log(`ok   ${rel}`);
@@ -95,10 +91,6 @@ function main() {
       console.error(`MISS ${rel}`);
       allPresent = false;
     }
-  }
-  if (buildSkills.length === 0) {
-    console.error("MISS .agents/skills/{autopilot-build,zan-build}/SKILL.md");
-    allPresent = false;
   }
 
   // The routing lives in its own rule file (DECISIONS 2026-12-04, phase 1B), so a Claude session does

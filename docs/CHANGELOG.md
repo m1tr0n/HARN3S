@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased] - six small faults: a project without a commit, adoption, kept output, line endings, leftovers (2026-12-24)
+### Security
+- The large command outputs that the Antigravity hook keeps in `.claude/hooks/.observations/` are for the user alone now (files 0600, folder 0700, also a folder that is there already), and what looks like a key, a token or a password is blacked out before they are written, in the command as well as in its output. It is found by its name (on the same line, in the field beside it or on the lines below it) or by its look (known shapes of keys, strings that look drawn by lot). Not every secret is recognised: DECISIONS lists what can stay. Where the folder is a link, nothing is kept. Outputs kept before this update stay as they are until 40 newer ones push them out: delete the folder to be rid of them.
+- The hook that turns Windows line endings into LF leaves alone what lies outside the project and what holds secrets, also behind a link. `.env` was among the names it rewrote.
+### Fixed
+- A new project without a commit: Floor Guard, `verify` and the Stop hook compare it with the empty tree. They failed at `git diff HEAD`, so step 3 of `ADOPT.md` was red and the agent was sent back to work for nothing. On every other error of git Floor Guard still fails closed, also on an orphan branch.
+- Adoption adds the lines for all files the harness makes on a machine to a project's own `.gitignore`, not only those for `.scratch/`, and leaves the project's bytes and line endings as they are. A project adopted earlier gets them when `adopt.mjs` runs there again.
+- `node scripts/adopt.mjs --help` prints the usage. An unknown option, a stray word or a missing value is an error with exit code 2. All of these installed the harness before, most of them into the current folder.
+### Changed
+- Leftovers of another project are gone. The session start no longer asks a server on port 8000 of this machine when the project has a `backend/app/main.py`. The handoff note finds Antigravity's plans by the shape of their names (`task.md`, `implementation_plan.md`, then `<topic>_plan.md`, the newest first). `setup-model-routing.mjs` names only a skill of this harness.
+### Tests
+- Sixteen tests in `tests/universal-harness.test.mjs`, one or more for each fault. One of them adopts the harness into a new folder, a Node and a Python project and runs the checks of `ADOPT.md` there.
+
 ## [Unreleased] - another spelling or a second name gets the same answer (2026-12-24)
 ### Security
 - Printing, copying, packing or searching a whole folder of keys or logins in the home folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh` and the like) is refused, as reading `~/.ssh/id_rsa` was. A command that reads the whole home folder, a folder above it, `~/.config`, `~/.claude` or `~/.cargo` runs in the OS sandbox, which closes the secret files there; on Windows it is refused. A pattern that finds a file with logins (`cat ~/.config/*/hosts.yml`) and a link to a folder that holds some are refused as well.

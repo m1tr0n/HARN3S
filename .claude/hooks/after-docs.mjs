@@ -1,13 +1,10 @@
 #!/usr/bin/env node
 // PostToolUse on Write|Edit. Two jobs on the file that was just written.
 //
-// **1. Line endings.** `.gitattributes` pins the whole repository to LF, and
-// says why: `deploy/backup.sh` and `deploy/postfix/entrypoint.sh` are
-// bind-mounted straight into Alpine containers, and a shebang ending in CRLF
-// makes the container fail with a confusing "not found". Editing tools on
-// Windows write CRLF, and this session produced it four times in files as
-// varied as a route, a test and DECISIONS.md — each caught by a git warning and
-// fixed by hand afterwards. Converting at write time removes the class.
+// **1. Line endings.** `.gitattributes` pins the whole repository to LF: a
+// shell script whose shebang ends in CRLF fails with a confusing "not found".
+// Editing tools on Windows write CRLF. Converting at write time removes the
+// class. Files outside the project and files that hold secrets stay as they are.
 //
 // **2. The rule checker.** When the file is `docs/SESSION.md` or one of the
 // protected documents, run it and hand the result straight back.
@@ -22,22 +19,25 @@ import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly, updateSessionRecord } from "../../harness/global/audit.mjs";
-import { loadProtectedPaths } from "../../harness/global/core.mjs";
+import { isSecretPath, loadProtectedPaths, realpathThroughAncestor } from "../../harness/global/core.mjs";
 
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
 const safeAnomaly = (root, sessionId, event) => { try { return trackSessionAnomaly(root, sessionId, event); } catch { return null; } };
 
 const TEXT_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md", ".txt",
-  ".yml", ".yaml", ".css", ".html", ".sh", ".sql", ".prisma", ".env",
+  ".yml", ".yaml", ".css", ".html", ".sh", ".sql", ".prisma",
   ".gitignore", ".gitattributes", ".dockerignore", ".template",
 ]);
 
-/** CRLF to LF, in place, only for text this repository owns. */
-function normaliseLineEndings(file) {
+/** CRLF to LF, in place, only for text whose real place is in the project and that holds no secrets under either name. */
+function normaliseLineEndings(file, rel, root) {
   const ext = path.extname(file) || path.basename(file);
   if (!TEXT_EXTENSIONS.has(ext)) return false;
   try {
+    const real = path.relative(realpathThroughAncestor(root), realpathThroughAncestor(file)).split(path.sep).join("/");
+    if (real.startsWith("..") || path.isAbsolute(real)) return false;
+    if (isSecretPath(`./${rel}`) || isSecretPath(`./${real}`)) return false; // `./`: a name may start with a dash
     if (statSync(file).size > 2_000_000) return false;
     const raw = readFileSync(file);
     if (!raw.includes(13)) return false;
@@ -201,7 +201,7 @@ export function evaluate(parsed = {}, root = ROOT, opts = {}) {
   const absolute = path.resolve(root, file);
   const rel = path.relative(root, absolute).split(path.sep).join("/");
 
-  const converted = normaliseLineEndings(absolute);
+  const converted = normaliseLineEndings(absolute, rel, root);
   const rewriteNote = wholeFileRewriteNote(toolName, rel, absolute, root);
   const anomaly = safeAnomaly(root, sessionId, { hook: "after-docs", tool: toolName || "Write", targetRel: rel, isEdit: true, contentDigest: contentDigestOf(absolute) });
   const withNote = (text) => [rewriteNote, text, anomaly?.warning].filter(Boolean).join("\n\n");

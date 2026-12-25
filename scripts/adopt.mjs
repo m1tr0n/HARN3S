@@ -6,13 +6,13 @@
 // without overwriting existing domain docs, merges missing package.json harness scripts,
 // verifies hooks & rules, and outputs an Agent Tailoring Manifest JSON.
 //
-// Usage:
-//   node scripts/adopt.mjs [--target <dir>] [--source <repo>] [--bootstrap-global] [--stack auto|python|node|go|rust|flutter|generic] [--force-templates] [--json]
+// Usage: node scripts/adopt.mjs --help
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 import { CLAUDE_AGENT_FILES, PROJECT_SCRIPTS, UNIVERSAL_SKILLS, addMissingProtected, resolveRepoDir } from "./harness-sync.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -26,6 +26,12 @@ const { HOME, writeAtomicText } = await import(CORE_URL);
 const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
 
 const defaultHarnessHome = () => process.env.AGENT_HARNESS_HOME || HOME || path.join(os.homedir(), ".agent-harness");
+
+// What the harness writes on one machine and nobody commits, as in the harness's own .gitignore.
+const HARNESS_IGNORES = [
+  ".claude/hooks/.observations/", ".claude/hooks/.stop-state.json", ".claude/hooks/.agy-state.json", ".claude/hooks/.handoff.json",
+  ".harness-backup/", ".scratch/*", "!.scratch/.gitkeep",
+];
 
 function resolveSourceRepo(explicitSource = null) {
   if (explicitSource) return path.resolve(explicitSource);
@@ -452,9 +458,10 @@ export async function adoptProject({
   const ignorePath = safeDst(".gitignore");
   const ignoreText = existsSync(ignorePath) ? readFileSync(ignorePath, "utf8") : "";
   const ignoreLines = new Set(ignoreText.split(/\r?\n/).map((l) => l.trim()));
-  const missingIgnore = [".scratch/*", "!.scratch/.gitkeep"].filter((l) => !ignoreLines.has(l));
+  const missingIgnore = HARNESS_IGNORES.filter((l) => !ignoreLines.has(l));
   const eol = ignoreText.includes("\r\n") ? "\r\n" : "\n";
-  if (missingIgnore.length) writeAtomicText(ignorePath, `${ignoreText.replace(/(\r?\n)*$/, ignoreText ? eol : "")}${missingIgnore.join(eol)}${eol}`, 0o644);
+  // Appended, not rewritten: every byte the project wrote stays.
+  if (missingIgnore.length) appendFileSync(ignorePath, `${ignoreText && !ignoreText.endsWith("\n") ? eol : ""}${missingIgnore.join(eol)}${eol}`);
   // AGENTS.md points at the decisions index: build it from the project's DECISIONS.md.
   const indexScript = path.join(target, "scripts", "decisions-index.mjs");
   if (existsSync(indexScript) && (forceTemplates || !existsSync(path.join(target, "docs", "DECISIONS-INDEX.md")))) {
@@ -674,20 +681,47 @@ const isCliEntry = import.meta.main ?? Boolean(
       : path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]))
 );
 
+const USAGE = `Usage: node scripts/adopt.mjs [options]
+
+Installs the harness into a project, or updates it there, and prints what it did as JSON.
+
+  --target <dir>      the project (default: the current folder)
+  --source <repo>     the harness repository to install from (default: the one this script is part of)
+  --stack <name>      auto, python, node, go, rust, flutter or generic (default: auto)
+  --bootstrap-global  also install the hooks for all projects of this user
+  --force-templates   replace files the project may have adapted, such as AGENTS.md, by the templates
+  --allow-downgrade   install over a newer version of the harness
+  --json              no effect, the output is always JSON
+  --help, -h          print this text and change nothing`;
+
+/** The options in `argv`; throws on one that is not in USAGE, on a stray word and on a missing value. */
+function parseCli(argv) {
+  const text = { type: "string" }, flag = { type: "boolean" };
+  const { values } = parseArgs({
+    args: argv,
+    options: { target: text, source: text, stack: text, "bootstrap-global": flag, "force-templates": flag, "allow-downgrade": flag, json: flag, help: { ...flag, short: "h" } },
+  });
+  for (const [name, value] of Object.entries(values)) if (value === "") throw new Error(`Option '--${name}' needs a value`);
+  return values;
+}
+
 if (isCliEntry) {
-  const argv = process.argv.slice(2);
-  const has = (f) => argv.includes(f);
-  const val = (f) => {
-    const i = argv.indexOf(f);
-    return i !== -1 && i + 1 < argv.length ? argv[i + 1] : null;
-  };
-  adoptProject({
-    targetDir: val("--target") || process.cwd(),
-    sourceRepo: val("--source") || null,
-    bootstrapGlobal: has("--bootstrap-global"),
-    stack: val("--stack") || "auto",
-    forceTemplates: has("--force-templates"),
-    allowDowngrade: has("--allow-downgrade"),
+  let cli = null;
+  try {
+    cli = parseCli(process.argv.slice(2));
+  } catch (err) {
+    // Node goes on with a way to pass such a word all the same, which does not work here.
+    console.error(`adopt: ${err.message.replace(/\. To specify a positional[\s\S]*/, "")}\n\n${USAGE}`);
+    process.exitCode = 2;
+  }
+  if (cli?.help) console.log(USAGE);
+  else if (cli) adoptProject({
+    targetDir: cli.target ?? process.cwd(),
+    sourceRepo: cli.source ?? null,
+    bootstrapGlobal: cli["bootstrap-global"],
+    stack: cli.stack ?? "auto",
+    forceTemplates: cli["force-templates"],
+    allowDowngrade: cli["allow-downgrade"],
   })
     .then((manifest) => {
       console.log(JSON.stringify(manifest, null, 2));

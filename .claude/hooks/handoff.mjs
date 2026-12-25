@@ -27,7 +27,7 @@
 //
 //   echo '{"hook_event_name":"SessionStart","session_id":"x"}' | node .claude/hooks/handoff.mjs
 import { execFileSync, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, fsyncSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, fsyncSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -275,15 +275,18 @@ function ago(ms) {
   return h < 48 ? `${h} h` : `${Math.round(h / 24)} days`;
 }
 
-/** Antigravity's plan files (`task.md`, `implementation_plan.md`, `legaltech_kz_plan.md`) tails if written. */
+/** The tails of Antigravity's plan files: `task.md`, `implementation_plan.md`, then others named like it (`<topic>_plan.md`), the newest first; three at most. */
 function antigravityPlans(dir) {
   if (!dir) return [];
+  const rank = (name) => 1 + ["implementation_plan.md", "task.md"].indexOf(name.toLowerCase());
+  const files = readdirSync(dir).filter((name) => /^(?:task|(?:[\w.-]*[_-])?plan)\.md$/i.test(name))
+    .map((name) => { try { return { name, time: statSync(path.join(dir, name)).mtimeMs }; } catch { return { name, time: 0 }; } })
+    .sort((a, b) => rank(b.name) - rank(a.name) || b.time - a.time);
   const plans = [];
-  for (const name of ["task.md", "implementation_plan.md", "legaltech_kz_plan.md"]) {
-    const file = path.join(dir, name);
-    if (!existsSync(file)) continue;
+  for (const { name } of files) {
+    if (plans.length === 3) break;
     try {
-      const raw = readFileSync(file, "utf8");
+      const raw = readFileSync(path.join(dir, name), "utf8");
       if (raw.trim()) plans.push({ name, text: clipMarkdown(raw, 700, true) });
     } catch {}
   }

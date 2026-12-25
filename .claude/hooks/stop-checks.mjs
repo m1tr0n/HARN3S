@@ -12,12 +12,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, resolveStateDir } from "../../harness/global/audit.mjs";
 import { loadProtectedPaths, readJsonSafe, updateJsonState } from "../../harness/global/core.mjs";
 
+let diffAgainstHead = null;
 let scanDiff = null;
 let scanUntrackedFiles = null;
 let scanTestErosion = null;
 let floorLoadError = null;
 try {
-  ({ scanDiff, scanUntrackedFiles, scanTestErosion } = await import("../../scripts/floor-guard.mjs"));
+  ({ diffAgainstHead, scanDiff, scanUntrackedFiles, scanTestErosion } = await import("../../scripts/floor-guard.mjs"));
 } catch (err) {
   floorLoadError = err instanceof Error ? err.message : String(err);
 }
@@ -45,6 +46,9 @@ const run = (cmd, args, cwd) => {
     return null;
   }
 };
+
+/** What the session changed, as Floor Guard sees it; "" when git fails: refusing then is left to the Floor Guard run inside verify, where the project has that script. */
+const floorDiff = (root) => { try { return diffAgainstHead(root, { timeout: 10_000 }); } catch { return ""; } };
 
 const safeSessionKey = (s) => (String(s || "default").trim() || "default").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 64) || "default";
 const safeAudit = (event, root) => { try { appendHookAudit(event, root); } catch {} };
@@ -126,11 +130,11 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
   // Run Floor Guard in-process against current git diff AND untracked code files
   let floorFailure = null;
   let violations = [];
-  if (floorLoadError || !scanDiff || !scanUntrackedFiles) {
+  if (floorLoadError || !diffAgainstHead || !scanDiff || !scanUntrackedFiles) {
     floorFailure = `Floor Guard module failed to load (${floorLoadError || "missing exports"})`;
     messages.push(floorFailure);
   } else {
-    const diff = run("git", ["diff", "HEAD", "--unified=0", "--no-color"], root) ?? "";
+    const diff = floorDiff(root);
     // The HEAD diff holds any DECISIONS entry that approves a removal (DECISIONS 2026-12-07).
     violations = [...scanDiff(diff), ...(scanTestErosion ? scanTestErosion(diff) : []), ...scanUntrackedFiles(root)];
     if (violations.length > 0) {
@@ -160,7 +164,7 @@ export function evaluate(payload = {}, root = DEFAULT_ROOT, opts = {}) {
 
   // Deterministic Two-Attempt Loop Detector
   const failureSig = floorFailure
-    ? (floorLoadError || !scanDiff || !scanUntrackedFiles
+    ? (floorLoadError || !diffAgainstHead || !scanDiff || !scanUntrackedFiles
         ? "floor:load-error"
         : `floor:${violations.map((v) => `${v.file}:${v.rule}`).join(",")}`)
     : verifySig;
