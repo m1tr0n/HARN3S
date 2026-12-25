@@ -112,3 +112,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-24 — Speed test of the command guard: the disk of the machine no longer counts · active · `docs/DECISIONS.md`, `tests/command-spellings.test.mjs`
 - 2026-12-24 — Six small faults: a project without a commit, adoption, kept output, line endings, leftovers · active · `.claude/hooks/after-bash.mjs`, `.claude/hooks/after-docs.mjs`, `.claude/hooks/handoff.mjs`, `.claude/hooks/session-start.mjs`, `.claude/hooks/stop-checks.mjs`, `docs/DECISIONS.md`, `scripts/adopt.mjs`, `scripts/floor-guard.mjs`
 - 2026-12-25 — Correction: which changes the tests of the redaction notice · active · `docs/DECISIONS.md`
+- 2026-12-25 — Kept output: passwords, tokens and keys with a Russian label · active · `.claude/hooks/after-bash.mjs`, `docs/DECISIONS.md`

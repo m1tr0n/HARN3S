@@ -430,6 +430,11 @@ describe("Six faults found on main by a check of all branches (2026-12-24)", () 
       yamlFlatList: `api_keys:\n- ${v}\n- ${v}`,
       yamlMap: `secrets:\n  databaseUrl: ${v}\n  other:\n    url: "${v}"`,
       notInAscii: `passwords:\n  - пароль-NotARealValue\n  - ключ`,
+      // A label in Russian.
+      russian: `Пароль: ${v}\nВаш новый пароль: ${v}\nПАРОЛЬ = ${v}\nПароль для jane: ${v}\nПароль от базы данных: "${v}"\nПользователь: jane, пароль: ${v}\nЛогин с паролем: ${v}`,
+      russianKeys: `Токен: ${v}\nТокен доступа бота: ${v}\nСекретный ключ: ${v}\nЗакрытый ключ = ${v}\nКлюч API: ${v}\nAPI-ключ: ${v}\nКлюч доступа: ${v}\nСохраните копию секретного ключа: ${v}\nВход с ключом доступа: ${v}`,
+      russianInFiles: `{"пароль":"${v}","id":1}\n| Пароль | ${v} |\nweb-1  | Пароль: ${v}\nconfig/app.yml:3:пароль: ${v}`,
+      russianBelow: `Пароли:\n  - ${v}\n  - ${v}\nПароль: |\n  ${v}`,
       jsonList: `"tokens": [\n  "${v}",\n  "${v}"\n],`,
       stringOverLines: `password: "two\n  ${v}"`,
       nextLine: `const token =\n  "${v}";`,
@@ -661,6 +666,7 @@ describe("Six faults found on main by a check of all branches (2026-12-24)", () 
       "  password: string;", "function login(user: string, password: string) {", "if (!token) {\n  return null;\n}", 'if (event.key === "Enter") {', "  .then((token) => {\n    next();\n  })", '"node_modules/js-tokens": {\n  "license": "MIT"\n}',
       "src/secrets.ts:45:10 - error TS2339", "token.mjs:12:5: error", '"src/token.ts": "9f86d081"', "PASS  src/token.test.js (5.1 s)", "secretName: regcred", "secret/regcred created", '"required": ["id", "name"]', "  --token string   Bearer token for the API server",
       "pass: 12", '"pwd": "/srv/app"', "token_count=17 cached_tokens=3", "public_key: abc", "PRIMARY KEY (id)", '"js-tokens": "^4.0.0",', "The password has changed.", "HEAD is now at 1234567 fix: token refresh", "-----BEGIN CERTIFICATE-----",
+      "Пароль успешно изменён.", "Пароль принят, пользователь: jane", "Токенов: 4096", "Токены: 4096", "Токенизатор: bert-base", "Беспарольный вход: включён", "Парольная политика: строгая", "Ключ: value", "Ключевые слова: a, b", "Проверка пароля и токена прошла",
     ]) assert.equal(keptOf(text), text);
   }));
 

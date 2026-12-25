@@ -9,8 +9,8 @@ Updated: 2026-12-25
 - 2026-12-24/25 (branch `claude/kind-fermat-t2l9eo`, from 161fc46; DECISIONS "Six small faults…"): Floor Guard, verify and the Stop hook work without a commit; adoption fills `.gitignore` and checks its options; kept output is private, recognised secrets are cut; line endings change only in the project; leftovers of another project are gone. Open: BACKLOG.
 
 ## 🔄 In progress
-- `claude/kind-fermat-t2l9eo` waits for the owner's word for `main`; it leaves `core.mjs`, `shell-parser.mjs` and the command guards to other sessions.
-- No review of their own had: the last three guard fixes of PR #8, the corrections after the review of the other branch, the redaction in `after-bash.mjs` (BACKLOG).
+- `claude/russian-labels-179821816722502` (from `main` d1bf8b4): kept output knows Russian labels; waits for the owner's word for `main`. Other sessions change `core.mjs` and the command guards.
+- No review of their own had: the last three guard fixes of PR #8, the corrections after the review of the other branch.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then, on the owner's word, fast-forward `main`. A macOS job cancelled after 15 minutes without a step (run 51547775770) found no free machine: run the failed jobs again. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.

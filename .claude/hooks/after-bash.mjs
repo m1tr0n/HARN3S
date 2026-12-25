@@ -34,7 +34,9 @@ function textOf(response) {
 // the shape of a known key or looks drawn by lot goes wherever it stands. In doubt both cut too much. An output can be one line of megabytes,
 // so every look back or ahead that may be repeated is bounded.
 const CUT = "[REDACTED]";
-const SECRET_NAME = String.raw`(?:(?:(?:access|account|admin|aes|api|app|auth|client|consumer|crypto|decryption|encryption|hmac|jwt|license|master|preshared|private|recovery|rsa|secret|service|session|shared|signing|ssh|ssl|storage|stripe|symmetric|tls|unseal|vault|webhook)[ ._-]?(?:key|salt)` +
+// The same in Russian: `Пароль для jane: …`, `Токен доступа: …`, `Секретный ключ = …`, `API-ключ: …`; up to three words before the sign.
+const RUSSIAN_NAME = String.raw`(?<![а-яё])(?:парол(?:ь|я|е|ем|и)|токены?|(?:(?:секретн|приватн|закрыт)[а-яё]{2,3} |api[ -]?)ключ(?:а|ом|и)?|ключ(?:а|ом|и)? (?:api|доступа))(?![а-яё])(?:(?: [^\s:=,;"'()]{1,40}){1,3}(?=["']?[ \t]?[:=]))?`;
+const SECRET_NAME = String.raw`(?:${RUSSIAN_NAME}|(?:(?:access|account|admin|aes|api|app|auth|client|consumer|crypto|decryption|encryption|hmac|jwt|license|master|preshared|private|recovery|rsa|secret|service|session|shared|signing|ssh|ssl|storage|stripe|symmetric|tls|unseal|vault|webhook)[ ._-]?(?:key|salt)` +
   String.raw`|[._-](?:keys?|pat|salt)(?![a-z])|secret|secure-?string|credential|passphrase|passw(?:or)?d|token(?!iz)|authorization|cookie|mnemonic|(?:basic|http|proxy)[._-]?auth|identified (?:by|(?:with|via) \S{1,60} (?:by|as|using)))[\w.-]{0,80}(?: \d{1,2}(?=:))?` +
   String.raw`|(?<![a-z])(?:auth|dsn|jwt|psk)|(?<!by|com|sur|tres|over|under)pass\d{0,2}|(?<!old)(?:pwd|pw)\d{0,2})(?![\w.-])`;
 const ABOUT_A_SECRET = /(?:ref|name|path|file|type)s?$|(?:primary|foreign|public|cache|sort|partition)[._-]?keys?$/i;
@@ -62,7 +64,7 @@ const SCHEME = /(?:basic|bearer|digest|negotiate|ntlm|token|api-?key|bot|ssws|ss
 // Values that tell nothing: none, a type, a placeholder, a version; a number behind a name that counts; test results, folders.
 const NOTHING = new RegExp(String.raw`(?:(?:true|false|null|none|nil|undefined|string|str|number|boolean|\{\}|\[\]|""|''|\*{3,}|<[\w .|-]{1,40}>|\((?:none|null|empty|unset|not set|optional|required|hidden|sensitive(?: value)?|known after apply)\))(?=[ \t]*(?:[,;)}\]\\#]|$)|[ \t]\|[ \t])` +
   String.raw`|["']?[\^~>=<v]{0,2}\d{1,5}\.\d{1,5}\.\d{1,5}(?:[-+.]?[a-z]{1,8}[.-]?\d{0,8})?["']?(?=[\s,;)}\]]|$))`, "iy");
-const COUNTED = /(?:tokens|keys|cookies|secrets|credentials)$|(?:count|limit|usage|used|total|budget|size|length|ttl|timeout)$/i;
+const COUNTED = /(?:tokens|keys|cookies|secrets|credentials|токены|пароли)$|(?:count|limit|usage|used|total|budget|size|length|ttl|timeout)$/i;
 const NUMBER = /["']?[\d.,]{1,16}(?:[kmb%]|ms|s)?["']?(?=[\s;)}\]|/]|,(?:\s|$|["'][\w.-]{1,80}["'][ \t]*:|(?<=:[\d.,]{1,16},)[\w-]{1,80}:|(?<==[\d.,]{1,16},)[\w-]{1,80}=[^\s=])|$)/iy;
 const NO_PASSWORD = /["']?(?:\d{1,5}(?:\/\d{1,5}|%|\.)?(?=["']?(?:[\s,;:)\]}|]|$))|[~.]?\/|[A-Z]:\\)/iy;
 

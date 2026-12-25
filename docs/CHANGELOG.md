@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - kept output: Russian labels (2026-12-25)
+### Security
+- In the large command outputs that the Antigravity hook keeps, a password, token or key with a Russian label ("Пароль: …", "Токен доступа: …", "Секретный ключ = …") is blacked out like one with an English name.
+
 ## [Unreleased] - six small faults: a project without a commit, adoption, kept output, line endings, leftovers (2026-12-24)
 ### Security
 - The large command outputs that the Antigravity hook keeps in `.claude/hooks/.observations/` are for the user alone now (files 0600, folder 0700, also a folder that is there already), and what looks like a key, a token or a password is blacked out before they are written, in the command as well as in its output. It is found by its name (on the same line, in the field beside it or on the lines below it) or by its look (known shapes of keys, strings that look drawn by lot). Not every secret is recognised: DECISIONS lists what can stay. Where the folder is a link, nothing is kept. Outputs kept before this update stay as they are until 40 newer ones push them out: delete the folder to be rid of them.
