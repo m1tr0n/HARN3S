@@ -2,14 +2,18 @@
 // Shared between global hooks (~/.agent-harness/) and project hooks (.claude/hooks/*.mjs).
 //   - Stores hash-chained JSONL logs (<= 400 B/line) in ~/.agent-harness/audit/<keyOf(ws)>/
 //   - Session sensors (refusal streak, return to earlier content, repeated output) in ~/.agent-harness/state/<keyOf(ws)>/
+//   - Notes of the global entry points: first call of a session, branch line, handoff
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { HOME, keyOf, readJsonSafe, updateJsonState, withFileLock } from "./core.mjs";
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS_SHA256 = "0".repeat(64);
 const MAX_AUDIT_LINE_BYTES = 399; // + "\n" <= 400 B
 const VALID_DECISIONS = new Set(["allow", "deny", "sandbox", "warn"]);
@@ -465,4 +469,38 @@ export function trackSessionAnomaly(ws = process.cwd(), sessionId = "default", e
     churnFiles,
     warning: warnings.length > 0 ? warnings.join(" ") : null,
   };
+}
+
+// --- Notes of the global entry points (claude-global.mjs, agy-global.mjs) ----
+
+const stateDir = () => path.join(harnessHome(), "state");
+
+export function firstCall(sessionId, hook = "start") {
+  if (!sessionId) return true;
+  const file = path.join(stateDir(), `seen-${hook}.json`), seen = readJsonSafe(file, []);
+  if (Array.isArray(seen) && seen.includes(sessionId)) return false;
+  updateJsonState(file, (prev) => { const list = Array.isArray(prev) ? prev : []; return list.includes(sessionId) ? list : [...list, sessionId].slice(-200); });
+  return true;
+}
+
+export function gitLine(ws) {
+  const run = (args) => spawnSync("git", args, { cwd: ws, encoding: "utf8", timeout: 5000 });
+  let branch = run(["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (branch.status !== 0) branch = run(["symbolic-ref", "--short", "HEAD"]);
+  if (branch.status !== 0) return null;
+  const dirty = (run(["status", "--porcelain"]).stdout || "").split("\n").filter(Boolean).length;
+  return `${path.basename(ws)} — branch ${branch.stdout.trim()}, ${dirty} uncommitted file(s).`;
+}
+
+export function handoff(input, ws) {
+  const script = path.join(HERE, "handoff.mjs");
+  if (!existsSync(script)) return null;
+  const dir = stateDir();
+  mkdirSync(dir, { recursive: true });
+  const pointer = path.join(dir, `handoff-${keyOf(ws)}.json`);
+  const r = spawnSync(process.execPath, [script], {
+    cwd: ws, input: JSON.stringify(input), encoding: "utf8", timeout: 12000,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLAUDE_PROJECT_DIR: ws, AGENT_HARNESS_HANDOFF_POINTER: pointer, ZAPKA_HANDOFF_POINTER: pointer },
+  });
+  try { return JSON.parse(r.stdout)?.hookSpecificOutput?.additionalContext ?? null; } catch { return null; }
 }

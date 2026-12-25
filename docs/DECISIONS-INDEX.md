@@ -113,3 +113,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-24 — Six small faults: a project without a commit, adoption, kept output, line endings, leftovers · active · `.claude/hooks/after-bash.mjs`, `.claude/hooks/after-docs.mjs`, `.claude/hooks/handoff.mjs`, `.claude/hooks/session-start.mjs`, `.claude/hooks/stop-checks.mjs`, `docs/DECISIONS.md`, `scripts/adopt.mjs`, `scripts/floor-guard.mjs`
 - 2026-12-25 — Correction: which changes the tests of the redaction notice · active · `docs/DECISIONS.md`
 - 2026-12-25 — Kept output: passwords, tokens and keys with a Russian label · active · `.claude/hooks/after-bash.mjs`, `docs/DECISIONS.md`
+- 2026-12-25 — Command guard: a folder git tracks is not deleted, whatever names it · active · `audit.mjs`, `core.mjs`, `docs/DECISIONS.md`, `harness/global/agy-global.mjs`, `harness/global/audit.mjs`, `harness/global/claude-global.mjs`, `harness/global/core.mjs`

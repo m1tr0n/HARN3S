@@ -4,6 +4,16 @@
 ### Security
 - In the large command outputs that the Antigravity hook keeps, a password, token or key with a Russian label ("Пароль: …", "Токен доступа: …", "Секретный ключ = …") is blacked out like one with an English name.
 
+## [Unreleased] - a folder git tracks is not deleted, whatever names it (2026-12-25)
+### Security
+- A recursive delete of a folder in which git tracks files was refused only in its plain form and from the root of the project. Now a pattern counts for what it can find among the tracked files, a name is read from the folder the command runs in and through the links on the way, and shortened options of `rm` and `rd` of cmd count as well.
+- When git does not list the tracked files (it is missing, takes more than 3 seconds, is stopped, reports an error or its list was cut off), a recursive delete inside a repository is refused, and the refusal shows what git said. Before, the delete passed.
+### Changed
+- The command guard asks git once for all names of a command: 400 names take 24 ms instead of 0.8 s, two names 2.8 ms instead of 4.8. In a repository with 100,000 files two names take longer than before, 32 ms instead of 15. A delete outside the project does not start git.
+- `firstCall`, `gitLine` and `handoff` moved from `harness/global/core.mjs` to `harness/global/audit.mjs`. A script of your own that imports them has to name the new place.
+### Tests
+- Three groups in `tests/command-spellings.test.mjs`: the forms that are refused and the usual deletes that pass, a repository with 1,500 files and a git that gives no complete answer, and one start of git for each command. The speed test has two texts more.
+
 ## [Unreleased] - six small faults: a project without a commit, adoption, kept output, line endings, leftovers (2026-12-24)
 ### Security
 - The large command outputs that the Antigravity hook keeps in `.claude/hooks/.observations/` are for the user alone now (files 0600, folder 0700, also a folder that is there already), and what looks like a key, a token or a password is blacked out before they are written, in the command as well as in its output. It is found by its name (on the same line, in the field beside it or on the lines below it) or by its look (known shapes of keys, strings that look drawn by lot). Not every secret is recognised: DECISIONS lists what can stay. Where the folder is a link, nothing is kept. Outputs kept before this update stay as they are until 40 newer ones push them out: delete the folder to be rid of them.
