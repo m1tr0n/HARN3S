@@ -399,8 +399,8 @@ function* secretsIn(dir, links, folders = Infinity, names = 5000, fits = null) {
 }
 /** Whether a tree holds a secret file, or with `links` a link to one; a tree too large to be walked may hold one. */
 export const treeHasSecret = (dir, links = false) => !secretsIn(dir, links).next().done;
-/** Whether the tree `dir` holds a link to a secret under a name that does not tell it: a copy of what stands there keeps only this name. Of `dir` itself only the names that the simple pattern `part` finds count. */
-export const linksToSecrets = (dir, part = "") => secretsIn(dir, true, Infinity, 5000, /^[\w.*?-]+$/.test(part) ? globToRegExp(part) : null).some((name) => name !== null && !isSecretName(path.basename(name)));
+/** Whether the tree `dir` holds a link to a secret under a name that does not tell it: a copy of what stands there keeps only this name. Of `dir` itself only the names that the simple pattern `part` finds count, unless the command has made names itself. */
+export const linksToSecrets = (dir, part = "") => secretsIn(dir, true, Infinity, 5000, /^[\w.*?-]+$/.test(part) && linksSoFar().size === 0 ? globToRegExp(part) : null).some((name) => name !== null && !isSecretName(path.basename(name)));
 
 /** The secret files of the home folder and of the upper folders of the project. */
 const listSecrets = (root) => [...SECRET_FILES.map((file) => path.join(os.homedir(), file)), ...[".ssh", ".gnupg/private-keys-v1.d"].flatMap((dir) => filesUnder(path.join(os.homedir(), dir))).filter((file) => !/[\\/](?:conf|know|auth)[^\\/]*$|\.pub$/.test(file)), ...(root ? secretsIn(root, false, 64) : [])].filter(Boolean);

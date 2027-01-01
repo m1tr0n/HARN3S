@@ -149,11 +149,12 @@ describe("The guards judge a file by where its path leads (2027-01-01)", () => {
           ...["ls", "cat", "grep x", "wc -l", "du -sh", "chmod 644", "rm", "git add"].map((read) => `${read} web/*`), "cat */a.txt", "find . -name '*-link'", "find web -name '*'"] : []),
       ],
       // These follow the links in a tree, and a copy of what stands there has another name.
-      sandbox: [...["linked", "ring"].flatMap((tree) => ["grep -R x", "rg -L x", "rg --follow x", "tar chf a.tar", "tar -c --dereference -f a.tar", "zip -r a.zip"].map((read) => `${read} ${tree}`)), "cp -rL linked b", "cp -aL linked b", "cp -rL lin* b", "cp -rL linke[d] b", "cp -rL ./l*/ b", "cp -r --dereference linked b", "rsync -aL linked/ b", "rsync -a --copy-links linked/ b", "cd linked && cp -RL . ../b", "exec 3<docs; echo x > /proc/self/fd/3/PROTECTED.txt", "exec 3<docs; rm /dev/fd/3/PROTECTED.txt"],
+      sandbox: [...["linked", "ring"].flatMap((tree) => ["grep -R x", "rg -L x", "rg --follow x", "tar chf a.tar", "tar -c --dereference -f a.tar", "zip -r a.zip"].map((read) => `${read} ${tree}`)), "cp -rL linked b", "cp -aL linked b", "cp -rL lin* b", "cp -rL linke[d] b", "cp -rL ./l*/ b", "mv linked x && cp -rL x* b", "mv linked x.md; cp -rL *.md b", "cp -a linked x && cp -rL x* b", "cp -r --dereference linked b", "rsync -aL linked/ b", "rsync -a --copy-links linked/ b", "cd linked && cp -RL . ../b", "exec 3<docs; echo x > /proc/self/fd/3/PROTECTED.txt", "exec 3<docs; rm /dev/fd/3/PROTECTED.txt"],
     });
     check({ allow: ["rg x linked", "cat linked/a.txt", "cp linked/a.txt b.txt", "cp -rL ring b", "rsync -a linked/ b", "zip -ry a.zip linked", "cp -rL node_modules b", "cp -rL node_mod* b", "cp -rL ./node?modules b", "echo x > /dev/fd/2", "cat /proc/self/fd/0", ...["linked", "ring"].flatMap((tree) => ["grep -r x", "tar cf a.tar"].map((read) => `${read} ${tree}`))] });
     // On macOS `cp -r` copies what stands behind a link, and in Git Bash every copy does.
-    check({ [process.platform === "linux" ? "allow" : "sandbox"]: ["cp -r linked b", "cp -r linked x && cat x/a.txt", "cp -r . ../b && echo x > ../b/AGENTS.md"], [process.platform === "win32" ? "sandbox" : "allow"]: ["cp -R linked b", "cp -a linked b", "cp -a *.md x"] });
+    check({ [process.platform === "linux" ? "allow" : "sandbox"]: ["cp -r linked b", "cp -r linked x && cat x/a.txt", "cp -r . ../b && echo x > ../b/AGENTS.md"], [process.platform === "win32" ? "sandbox" : "allow"]: ["cp -R linked b", "cp -a linked b", "cp -a l* x"] });
+    check({ allow: ["cp -a *.md x"] });
     check({ allow: ["cat *", "ls *", "cp * ../src"] }, { cwd: path.join(root, "web") });
     check({ allow: ["Get-ChildItem | Select-String x", "Set-Location ../src; Get-ChildItem | Select-String x", "Set-Location ../src; Get-ChildItem | Remove-Item"] }, { tool: "PowerShell", cwd: path.join(root, "web") });
     check({

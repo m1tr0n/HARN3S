@@ -1039,3 +1039,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** A higher limit in the test, or a made-up home folder for it (the walk was the fault, and every user of macOS would pay for it).
 - **Verified by:** new cases in `tests/where-paths-lead.test.mjs` that failed before; `npm run verify -- --full`. CI on 3 OSes follows the push. No agent reviewed it.
 - **Status:** active.
+
+## 2027-01-01 — A pattern counts for the whole folder once the command has given something a new name
+
+- **Decision:** Part of the same approved work ("Продолжай"), before it reaches `main`. The protected paths changed under this entry are `harness/global/paths.mjs` and `docs/DECISIONS.md`. The narrower look of the entry above holds only while the command has not moved, copied or linked anything itself. On Windows, where every recursive copy counts as following links, `cp -a *.md x` passes now beside a link that it does not copy; the unit test that expected the sandbox there is corrected.
+- **Why:** A name that the command makes is not in the folder yet when the guard looks, so a pattern would miss it. CI on Windows showed the expectation that had come from the wider look.
+- **Rejected alternatives:** Going back to the whole folder for every pattern (the fault of the entry above).
+- **Verified by:** new cases in `tests/where-paths-lead.test.mjs` that failed before; `npm run verify -- --full`. CI on 3 OSes follows the push. No agent reviewed it.
+- **Status:** active.
