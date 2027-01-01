@@ -1007,3 +1007,11 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Keeping the advice for Cursor only (nothing recorded shows that refusal on a live Codex). Removing the count "39/39" of `npm test` inside the sandbox in the same change: the run does not pass there now (400 of 405), so the owner decides about that sentence separately.
 - **Verified by:** the entry of 2026-12-22 and the CHANGELOG section "Codex on a live host"; `npm run verify -- --full`. CI on 3 OSes follows the push.
 - **Status:** active.
+
+## 2027-01-01 — ADOPT.md: `npm test` inside the sandbox, and Codex before 0.145
+
+- **Decision:** With the owner's approval in this session on 2027-01-01 ("Внести и влить"), the protected paths changed under this entry are `ADOPT.md` and `docs/DECISIONS.md`. The sentence that this repository's `npm test` passes inside the sandbox (39/39) now says that a few tests of the sandbox itself fail there. The passage on Codex adds that before 0.145 a command that needs the sandbox is refused.
+- **Why:** On 2026-12-30, 400 of 405 tests passed inside the sandbox; the other five were not allowed to create folders directly in `/tmp` and `/var/tmp`. A reader with an older Codex would have expected a sandboxed run and met a refusal.
+- **Rejected alternatives:** A new count (it goes stale with the next test). Changing the five tests (they need real folders there; nobody asked for it).
+- **Verified by:** `npm test` inside the sandbox in three modes on 2026-12-30, the same five failures each time, and 405 of 405 outside it; the entry "Codex: read the patch from the field Codex sends…" (2026-12-22); `npm run verify -- --full`. CI on 3 OSes follows the push.
+- **Status:** active.
