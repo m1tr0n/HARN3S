@@ -10,8 +10,7 @@ Updated: 2027-01-01
 - 2026-12-25 (in `main` as 7fc377a; DECISIONS "Command guard: a folder git tracks…"): a recursive delete is compared with git's list of tracked files, asked for once; no complete answer means a refusal.
 
 ## 🔄 In progress
-- `claude/audit-docs-2026-12-30`: audit statuses, ADOPT.md on Codex; approved for `main` on 2027-01-01.
-- Two sessions may now change `core.mjs`, one after the other. It has no free line: make room first.
+- `claude/stoic-albattani-cw7n8e`: the owner's guard task of 2026-12-24; ready, not committed. Until it is in `main` no other session changes `core.mjs`.
 - No review of their own had: the last three guard fixes of PR #8, the corrections after the reviews of 2026-12-24/25.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then, on the owner's word, fast-forward `main`. A macOS job cancelled after 15 minutes without a step (run 51547775770) found no free machine: run the failed jobs again. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
@@ -21,7 +20,7 @@ Updated: 2027-01-01
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
 
 ## ⏸ Blocker
-- None.
+- The owner's "да" to the 14 protected files listed in the chat of that session.
 
 ## ❌ Problem
 - No open critical finding.
