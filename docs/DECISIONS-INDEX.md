@@ -114,3 +114,4 @@ One line per entry: date — title · status · paths the decision names. Grep a
 - 2026-12-25 — Correction: which changes the tests of the redaction notice · active · `docs/DECISIONS.md`
 - 2026-12-25 — Kept output: passwords, tokens and keys with a Russian label · active · `.claude/hooks/after-bash.mjs`, `docs/DECISIONS.md`
 - 2026-12-25 — Command guard: a folder git tracks is not deleted, whatever names it · active · `audit.mjs`, `core.mjs`, `docs/DECISIONS.md`, `harness/global/agy-global.mjs`, `harness/global/audit.mjs`, `harness/global/claude-global.mjs`, `harness/global/core.mjs`
+- 2027-01-01 — ADOPT.md: what was checked on a live Codex · active · `ADOPT.md`, `docs/DECISIONS.md`

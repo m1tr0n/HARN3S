@@ -1,6 +1,6 @@
 # Session State
 
-Updated: 2026-12-25
+Updated: 2027-01-01
 
 ## ✅ Done
 - Up to 2026-12-21: audits, Opus 5.5 plan, fallback write guard, optimizer rounds, PR #4 to #7 merged (CHANGELOG, DECISIONS). A self-locked guard is a known limit (BACKLOG).
@@ -10,7 +10,7 @@ Updated: 2026-12-25
 - 2026-12-25 (in `main` as 7fc377a; DECISIONS "Command guard: a folder git tracks…"): a recursive delete is compared with git's list of tracked files, asked for once; no complete answer means a refusal.
 
 ## 🔄 In progress
-- `claude/russian-labels-179821816722502`: kept output knows Russian labels of passwords and keys; approved for `main` on 2026-12-25.
+- `claude/audit-docs-2026-12-30`: audit statuses, ADOPT.md on Codex; approved for `main` on 2027-01-01.
 - Two sessions may now change `core.mjs`, one after the other. It has no free line: make room first.
 - No review of their own had: the last three guard fixes of PR #8, the corrections after the reviews of 2026-12-24/25.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then, on the owner's word, fast-forward `main`. A macOS job cancelled after 15 minutes without a step (run 51547775770) found no free machine: run the failed jobs again. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
