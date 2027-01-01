@@ -2090,6 +2090,27 @@ function sandboxWrapperFor(trimmed, { sandboxScript, root, startCwd, net, direct
   return `node ${q(fwd(script))} --root ${q(fwd(path.resolve(root)))} ${net} -- bash -c ${q(`cd ${q(fwd(startCwd))} && ${trimmed}`)}`;
 }
 
+/** These make no names, or names that `linksMade` follows. Behind any other program a pattern may find what is not there yet. */
+const KNOWN_NAMES_BINS = new Set([...PS_COPY_BINS, ...PS_MOVE_BINS, ...setOf("cp mv ln echo printf ls cat head tail wc grep pwd date sleep set true false test [ mkdir rm rmdir touch "
+  + "get-date write-output write-host get-childitem gci get-content gc get-item gi get-location test-path select-string set-content remove-item ri del")]);
+const GIT_KNOWN_NAMES = setOf("status diff log show add commit rev-parse ls-files");
+/** Whether the command may make names that the guard does not follow. `cp -H` keeps the links in a tree, and `linksMade` leaves it out. */
+function makesNames(bin, args) {
+  if (bin === "git") return !GIT_KNOWN_NAMES.has(gitCommandOf(args));
+  return !KNOWN_NAMES_BINS.has(bin) || (bin === "cp" && args.some((a) => /^-[a-zA-Z]*H/.test(a)));
+}
+/** The folder in which the first pattern of a path looks, and this pattern; of a path without one the path itself. */
+function cutAtPattern(text) {
+  const [, dir, part] = /^((?:[^*?[]*\/)?)([^/]*[*?[][^/]*)/.exec(text) ?? [];
+  return part ? [dir || ".", part] : [text, ""];
+}
+/** The folders that a copy of `word` goes through, each with the pattern that tells its names there, or with none for all of them. With `whole` the pattern does not tell everything. */
+function treesOf(word, whole) {
+  const name = homePath(word), [dir, part] = cutAtPattern(name);
+  const up = part !== "" && /\/\.\.(?:\/|$)/.test(name.slice(name.indexOf(part) + part.length));
+  // Behind a link that the pattern finds `..` is another folder than in the text. The walk through a whole folder has a limit, so the names of the pattern count as well.
+  return [up ? cutAtPattern(path.posix.normalize(name)) : [dir, part], ...(part && (up || whole) ? [[dir, ""]] : [])];
+}
 /** A path below a folder that the shell has opened: `exec 3<docs; rm /dev/fd/3/x`. */
 const OPEN_FOLDER_RE = /^\/(?:proc\/[^/]+|dev)\/+fd\/+[^/]+\/+./;
 const JAVA_OPTIONS_RE = /^(?:JAVA_TOOL|_JAVA|JDK_JAVA)_OPTIONS\+?=/;
@@ -2133,6 +2154,8 @@ function sandboxRequirement(command, options = {}) {
   // A change of the folder may never run (DECISIONS 2026-12-14): a script is trusted only if trusted from every directory passed.
   const place = foldersFrom(startCwd), seenCwds = place.all;
   useLinks();
+  // The commands that may have made names nobody follows. One text can be read several times.
+  const makers = new Set();
   const trustedScript = (p) => [...seenCwds].every((at) => isTrustedRepoScript(p, root, at));
   const isSandboxFromAll = (b, a) => [...seenCwds].every((at) => isSandboxInvocation(b, a, root, at));
   const secretsFromAny = (words, links = true) => [...seenCwds].some((at) => at === null || recursiveReadOfSecrets(words, at, links)); // a folder nobody can tell may hold some
@@ -2172,6 +2195,7 @@ function sandboxRequirement(command, options = {}) {
       if (!bin) return hasProcessSubstitution(part) ? substituted(0) : unknownFile(tokens, unresolvedList, 0);
       if (endsTest(part, mode) && /[$`]/.test(rawBin)) return { result: wrap("a value behind `||` in `[[ … ]]`, which dash runs as a command, requires OS sandbox confinement", 0) };
       if (followFolder(place, unwrapped, unresolvedList, mode)) return null;
+      if (makesNames(bin, args)) makers.add(part.trim());
       const made = bin === "ln" ? [unwrapped] : asLn(unwrapped);
       for (const one of made) linksMade(one, seenCwds);
       if (isSandboxFromAll(bin, args)) return { stopSubtree: true };
@@ -2229,8 +2253,9 @@ function sandboxRequirement(command, options = {}) {
         return { result: wrap(`${how ?? `'${bin}' reading`} a tree that holds secret files requires OS sandbox confinement`, 0) };
       }
       // Of a pattern the folder it looks in counts, with the names that its first part finds there.
-      const trees = new Set(TREE_COPY_BINS.has(bin) && followsLinks(bin, args) ? sourcesOf(bin, args).map((word) => homePath(word).replace(/(^|\/)([^/]*[*?[][^/]*)[^]*$/, "$1.\0$2")) : []);
-      if ([...trees].map((tree) => tree.split("\0")).some(([dir, part]) => [...seenCwds].some((at) => at && linksToSecrets(path.resolve(at, dir), part)))) return { result: wrap(`'${bin}' copies what stands behind a link to a secret file or folder and requires OS sandbox confinement`, 0) };
+      const whole = linksSoFar().size > 0 || [...makers].some((text) => text !== part.trim());
+      const trees = new Set(TREE_COPY_BINS.has(bin) && followsLinks(bin, args) ? sourcesOf(bin, args).flatMap((word) => treesOf(word, whole)).map((tree) => tree.join("\0")) : []);
+      if ([...trees].map((tree) => tree.split("\0")).some(([dir, names]) => [...seenCwds].some((at) => at && linksToSecrets(path.resolve(at, dir), names)))) return { result: wrap(`'${bin}' copies what stands behind a link to a secret file or folder and requires OS sandbox confinement`, 0) };
       if (made.length === 0) linksMade(unwrapped, seenCwds);
       return null;
     },

@@ -149,9 +149,11 @@ describe("The guards judge a file by where its path leads (2027-01-01)", () => {
           ...["ls", "cat", "grep x", "wc -l", "du -sh", "chmod 644", "rm", "git add"].map((read) => `${read} web/*`), "cat */a.txt", "find . -name '*-link'", "find web -name '*'"] : []),
       ],
       // These follow the links in a tree, and a copy of what stands there has another name.
-      sandbox: [...["linked", "ring"].flatMap((tree) => ["grep -R x", "rg -L x", "rg --follow x", "tar chf a.tar", "tar -c --dereference -f a.tar", "zip -r a.zip"].map((read) => `${read} ${tree}`)), "cp -rL linked b", "cp -aL linked b", "cp -rL lin* b", "cp -rL linke[d] b", "cp -rL ./l*/ b", "mv linked x && cp -rL x* b", "mv linked x.md; cp -rL *.md b", "cp -a linked x && cp -rL x* b", "cp -r --dereference linked b", "rsync -aL linked/ b", "rsync -a --copy-links linked/ b", "cd linked && cp -RL . ../b", "exec 3<docs; echo x > /proc/self/fd/3/PROTECTED.txt", "exec 3<docs; rm /dev/fd/3/PROTECTED.txt"],
+      sandbox: [...["linked", "ring"].flatMap((tree) => ["grep -R x", "rg -L x", "rg --follow x", "tar chf a.tar", "tar -c --dereference -f a.tar", "zip -r a.zip"].map((read) => `${read} ${tree}`)), "cp -rL linked b", "cp -aL linked b", "cp -rL lin* b", "cp -rL linke[d] b", "cp -rL ./l*/ b", "mv linked x && cp -rL x* b", "mv linked x.md; cp -rL *.md b", "cp -a linked x && cp -rL x* b",
+        // A link back to the folder around the pattern, `..` behind a pattern, and names that another program makes.
+        "cp -rL sel* b", "cp -rL src*/../linked b", "cp -rL sr*/../lin* b", "rsync -a linked/ x && cp -rL x* b", "git mv linked x && cp -rL x* b", "rename linked x linked; cp -rL x* b", "cp -r --dereference linked b", "rsync -aL linked/ b", "rsync -a --copy-links linked/ b", "cd linked && cp -RL . ../b", "exec 3<docs; echo x > /proc/self/fd/3/PROTECTED.txt", "exec 3<docs; rm /dev/fd/3/PROTECTED.txt"],
     });
-    check({ allow: ["rg x linked", "cat linked/a.txt", "cp linked/a.txt b.txt", "cp -rL ring b", "rsync -a linked/ b", "zip -ry a.zip linked", "cp -rL node_modules b", "cp -rL node_mod* b", "cp -rL ./node?modules b", "echo x > /dev/fd/2", "cat /proc/self/fd/0", ...["linked", "ring"].flatMap((tree) => ["grep -r x", "tar cf a.tar"].map((read) => `${read} ${tree}`))] });
+    check({ allow: ["rg x linked", "cat linked/a.txt", "cp linked/a.txt b.txt", "cp -rL ring b", "rsync -a linked/ b", "zip -ry a.zip linked", "cp -rL node_modules b", "cp -rL node_mod* b", "cp -rL ./node?modules b", "mkdir b && cp -rL node_mod* b && ls b", "cp a.txt c.txt; cp -rL node_mod* b", "cd src && cp -rL b* ../x","echo x > /dev/fd/2", "cat /proc/self/fd/0", ...["linked", "ring"].flatMap((tree) => ["grep -r x", "tar cf a.tar"].map((read) => `${read} ${tree}`))] });
     // On macOS `cp -r` copies what stands behind a link, and in Git Bash every copy does.
     check({ [process.platform === "linux" ? "allow" : "sandbox"]: ["cp -r linked b", "cp -r linked x && cat x/a.txt", "cp -r . ../b && echo x > ../b/AGENTS.md"], [process.platform === "win32" ? "sandbox" : "allow"]: ["cp -R linked b", "cp -a linked b", "cp -a l* x"] });
     check({ allow: ["cp -a *.md x"] });
@@ -208,6 +210,24 @@ describe("The guards judge a file by where its path leads (2027-01-01)", () => {
       SECRET_FILE_READ: ["New-Item -ItemType SymbolicLink -Path a2 -Target ~/.aws", "New-Item -ItemType Junction a2 -Value $HOME/.ssh", "New-Item a2 -ItemType SymbolicLink -Target $env:USERPROFILE\\.aws", "New-Item -ItemType:Junction -Path:a2 -Value:$HOME/.ssh", "New-Item a2 -ItemType Junction -Value ~/.aws -InformationAction Continue", "Rename-Item aws x; Get-Content x/credentials"],
       allow: ["New-Item -ItemType Junction -Path d -Target src", "New-Item d -ItemType Junction -Target docs", "New-Item -ItemType HardLink -Path b.txt -Target a.txt", "New-Item b.txt -Value AGENTS.md", "New-Item b.txt -ItemType f -Value AGENTS.md", "New-Item d,e -ItemType Directory -Force", "New-Item d,e -ItemType Junction -Target src; Remove-Item e/a.txt", "New-Item -ItemType Directory -Path b", "New-Item -ItemType File b.txt", "Rename-Item aws x", "Rename-Item code x; Remove-Item x/a.txt", "Move-Item papers x; Get-Content x/plain.md"],
     }, { tool: "PowerShell" });
+  });
+
+  it("looks at the names a pattern finds and, where it does not tell everything, at the whole folder as well", () => {
+    const made = ["turn", "big"].map((name) => path.join(root, name));
+    try {
+      for (const dir of [made[0], path.join(made[1], "lin")]) mkdirSync(dir, { recursive: true });
+      symlinkSync(root, path.join(made[0], "back"), "junction");
+      symlinkSync(path.join(home, ".ssh"), path.join(made[1], "lin/keys"), "junction");
+      // More names than the walk through a whole folder looks at.
+      for (let i = 0; i < 5100; i++) writeFileSync(path.join(made[1], `f${i}`), "");
+      check({
+        sandbox: ["cp -rL tur* b", "cp -rL big/li* b", "npm ci; cp -rL big/li* b", "ln -s src s2; cp -rL big/li* b"],
+        allow: ["git status && cp -rL node_mod* b", "set -e; cp -rL node_mod* b", "grep x a.txt; cp -rL node_mod* b"],
+      });
+      check({ sandbox: ["npm ci; Copy-Item -Recurse node_mod* b"], allow: ["Get-Date; Copy-Item -Recurse node_mod* b", "Write-Output hi; Copy-Item -Recurse node_mod* b", "Copy-Item a.txt c.txt; Copy-Item -Recurse node_mod* b"] }, { tool: "PowerShell" });
+      // `-H` keeps the links inside the tree; on Windows and macOS the first copy follows them.
+      check({ sandbox: ["cp -rH linked x && cp -rL x* b"] });
+    } finally { for (const dir of made) rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("judges the tests that node runs and the folders opened for the sandbox by their place", () => {

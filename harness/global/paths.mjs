@@ -382,8 +382,8 @@ function isSecretPlace(place, root) {
 const TREE_SKIP_DIRS = setOf(".git node_modules .venv venv __pycache__ target dist build");
 /** The files with secret names in the tree `dir`, with `links` also its links to secrets and what stands behind the others, the upper folders first; null at the end of a walk cut off after `folders` folders or `names` names (audit F25). */
 function* secretsIn(dir, links, folders = Infinity, names = 5000, fits = null) {
-  // Links may lead in a circle: each folder behind one counts once.
-  const queue = [[dir, 4]], seen = new Set([realpathThroughAncestor(dir)]), isNew = (name) => { const real = realpathThroughAncestor(name); return isFolder(name) && !seen.has(real) && seen.add(real); };
+  // Links may lead in a circle: each folder behind one counts once, and `dir` itself once more when only the names that fit are looked at there.
+  const queue = [[dir, 4]], seen = new Set(fits ? [] : [realpathThroughAncestor(dir)]), isNew = (name) => { const real = realpathThroughAncestor(name); return isFolder(name) && !seen.has(real) && seen.add(real); };
   for (const [at, depth] of queue) {
     let entries = [];
     try { entries = readdirSync(at, { withFileTypes: true }); } catch {}
@@ -399,8 +399,8 @@ function* secretsIn(dir, links, folders = Infinity, names = 5000, fits = null) {
 }
 /** Whether a tree holds a secret file, or with `links` a link to one; a tree too large to be walked may hold one. */
 export const treeHasSecret = (dir, links = false) => !secretsIn(dir, links).next().done;
-/** Whether the tree `dir` holds a link to a secret under a name that does not tell it: a copy of what stands there keeps only this name. Of `dir` itself only the names that the simple pattern `part` finds count, unless the command has made names itself. */
-export const linksToSecrets = (dir, part = "") => secretsIn(dir, true, Infinity, 5000, /^[\w.*?-]+$/.test(part) && linksSoFar().size === 0 ? globToRegExp(part) : null).some((name) => name !== null && !isSecretName(path.basename(name)));
+/** Whether the tree `dir` holds a link to a secret under a name that does not tell it: a copy of what stands there keeps only this name. Of `dir` itself only the names that the simple pattern `part` finds count. */
+export const linksToSecrets = (dir, part = "") => secretsIn(dir, true, Infinity, 5000, /^[\w.*?-]+$/.test(part) ?globToRegExp(part) : null).some((name) => name !== null && !isSecretName(path.basename(name)));
 
 /** The secret files of the home folder and of the upper folders of the project. */
 const listSecrets = (root) => [...SECRET_FILES.map((file) => path.join(os.homedir(), file)), ...[".ssh", ".gnupg/private-keys-v1.d"].flatMap((dir) => filesUnder(path.join(os.homedir(), dir))).filter((file) => !/[\\/](?:conf|know|auth)[^\\/]*$|\.pub$/.test(file)), ...(root ? secretsIn(root, false, 64) : [])].filter(Boolean);

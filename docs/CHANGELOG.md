@@ -7,7 +7,7 @@
 - After a move to a folder that is known only when the command runs (`cd $x`), a name like `PROTECTED.txt` or `credentials` needs the sandbox. So do a changed `CDPATH`, `HOME`, `OLDPWD` or `GLOBIGNORE`, `shopt -s dotglob`, `Set-Alias`, `Set-Variable` and `New-PSDrive`. PowerShell on Windows has no sandbox and is refused there: write the folder out.
 - `/proc/<pid>/task/<tid>/environ` is refused like `/proc/<pid>/environ`.
 - Glob, Grep and the tools of Antigravity that list a folder are refused for a folder of keys or logins such as `~/.ssh`, also under its own name. `ls` of such a folder still passes.
-- A reader or a copy that follows the links in a tree (`grep -R`, `tar -h`, `zip`, `cp -rL`, `Copy-Item -Recurse`) needs the sandbox when one of them leads to a secret.
+- A reader or a copy that follows the links in a tree (`grep -R`, `tar -h`, `zip`, `cp -rL`, `Copy-Item -Recurse`) needs the sandbox when one of them leads to a secret. Of a pattern only the names it finds count, and the whole folder where the pattern does not tell everything.
 - Files that one command of PowerShell hands to another count as named there, through a pipe or in parentheses (`Get-ChildItem docs | Remove-Item`, `Get-Content (Get-ChildItem ~/.ssh)`), and a path that it puts together (`Join-Path`, `'a' + 'b'`, `-f`) is read as the path it gives.
 - The folders that a command opens for the sandbox (`--rw`, `--ro`, `--root`) are judged by where they lead before the sandbox starts.
 ### Changed

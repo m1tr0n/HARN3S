@@ -1047,3 +1047,15 @@ Append only. Format: date / decision / why / rejected alternatives / status.
 - **Rejected alternatives:** Going back to the whole folder for every pattern (the fault of the entry above).
 - **Verified by:** new cases in `tests/where-paths-lead.test.mjs` that failed before; `npm run verify -- --full`. CI on 3 OSes follows the push. No agent reviewed it.
 - **Status:** active.
+
+## 2027-01-01 — A copy by pattern counts for the whole folder wherever the pattern does not tell everything
+
+- **Decision:** The owner approved changes to the files named here on 2027-01-01 ("Исправить в новой ветке", in answer to the question with this list). The protected paths changed under this entry are `harness/global/core.mjs`, `harness/global/paths.mjs` and `docs/DECISIONS.md`. Three corrections to the narrower look for links to secrets of the two entries above, for programs that copy what stands behind a link:
+  1. The folder around a pattern is not taken as seen when only some of its names were looked at, so a link that leads back to it is followed.
+  2. Behind a pattern `..` is read from the text, and beside that the whole folder around the pattern counts.
+  3. The narrower look holds only while every other command in the line is one that makes no names or one whose new names the guard follows (`cp` without `-H`, `mv`, `ln` and the like of PowerShell). Behind any other program the whole folder counts as well. The names of the pattern are always looked at by themselves, because the walk through a whole folder ends after 5,000 names.
+- **Why:** An independent review of 6bb5654 found that these forms had gone to the sandbox before the look was narrowed, and passed after it.
+- **Rejected alternatives:** A list of the programs that rename or unpack (one that is missing would let the copy pass; a list of harmless ones fails to the safe side). Going back to the whole folder for every pattern (false refusals, and a walk through the home folder on macOS).
+- **Known limits:** Behind another program, such as `npm ci && cp -rL node_mod* b`, the copy goes to the sandbox when a link to a secret lies next to the pattern. Only what is in the folder on the disk counts there, not where the new name comes from. A few rarer forms still pass, as before; they are with the owner.
+- **Verified by:** new cases in `tests/where-paths-lead.test.mjs` that failed before; `npm run verify -- --full`. The `reviewer` agent rejected the first version; the faults that version had brought in are corrected, with tests. No agent reviewed the corrections. CI on 3 OSes follows the push.
+- **Status:** active.
