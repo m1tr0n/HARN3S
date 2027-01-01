@@ -33,6 +33,7 @@ const { acquireLock, HOME, readJsonSafe, writeAtomicJson, writeAtomicText } = aw
 const { VERSION_FILE, backupDirFor, backupIfChanged, downgradeRefusal } = await import(VERSION_URL);
 
 const GLOBAL_RUNTIME_FILES = [
+  "paths.mjs",
   "shell-parser.mjs",
   "core.mjs",
   "version.mjs",
@@ -50,6 +51,7 @@ const GLOBAL_RUNTIME_FILES = [
 ];
 
 const STAGED_SYNTAX_FILES = [
+  "harness/global/paths.mjs",
   "harness/global/shell-parser.mjs",
   "harness/global/core.mjs",
   "harness/global/audit.mjs",
@@ -1163,9 +1165,9 @@ export function applyHarnessToProject({
       .map((f) => `${relDir}/${f}`);
   };
 
-  // Ordered deliberately: harness/global -> scripts -> .claude/hooks -> configs/routing/skills
+  // Ordered deliberately: harness/global (core.mjs behind the modules it imports) -> scripts -> .claude/hooks -> configs/routing/skills
   const executableFiles = [
-    ...listMjs("harness/global"),
+    ...listMjs("harness/global").sort((a, b) => Number(a.endsWith("/core.mjs")) - Number(b.endsWith("/core.mjs"))),
     ...PROJECT_SCRIPTS.map((s) => `scripts/${s}`).filter((rel) => existsSync(path.join(srcRoot, rel))),
     ...listMjs(".claude/hooks"),
     ...CLAUDE_AGENT_FILES.filter((rel) => existsSync(path.join(srcRoot, rel))),

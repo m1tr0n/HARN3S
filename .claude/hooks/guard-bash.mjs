@@ -13,7 +13,6 @@ import {
   deobfuscatePsToken,
   expandHomePath,
   loadProtectedPaths,
-  nextCwd,
   powerShellOpaqueExec,
   powerShellSandboxRewrite,
   readGitCommand,
@@ -23,6 +22,7 @@ import {
   sandboxWrapDisabledReason,
   tooComplexReason,
 } from "../../harness/global/core.mjs";
+import { foldersFrom, followFolder, oneDecision } from "../../harness/global/paths.mjs";
 import { ASSIGNMENT_RE, EACH, PARSE_LIMITS, cutText, extractNestedCommands, gitCommandOf, read, redirectionAt, visitCommand, within } from "../../harness/global/shell-parser.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -389,7 +389,7 @@ const DECISION_MS = 8000;
  * Computes the guard verdict with zero disk/audit/anomaly side effects. `opts` (tests): `platform`, `limitMs`.
  */
 export function decide(payload = {}, root = DEFAULT_ROOT, opts = {}) {
-  return within(opts.limitMs ?? DECISION_MS, () => judge(payload, root, opts), () => {
+  return oneDecision(within)(opts.limitMs ?? DECISION_MS, () => judge(payload, root, opts), () => {
     const rawReason = tooComplexReason("time");
     return { decision: "deny", status: 0, ruleId: REFUSAL_RULES.COMMAND_TOO_COMPLEX, reason: reasonFor(rawReason), rawReason, ...callOf(payload) };
   });
@@ -539,7 +539,8 @@ export function foreignCodeDestination(command, { root = null, cwd = null } = {}
   // The walk costs as much as a decision, and a missed spelling (`t\ar`) only loses the note.
   if (!root || !/clone|tar|unzip/i.test(command)) return null;
   const base = path.resolve(root);
-  let at = cwd ? path.resolve(base, String(cwd)) : base, found = null;
+  const place = foldersFrom(cwd ? path.resolve(base, String(cwd)) : base);
+  let at = place.now, found = null;
   const inside = (dir) => {
     if (!dir) return null;
     const rel = path.relative(base, path.resolve(at, expandHomePath(String(dir)))).split(path.sep).join("/");
@@ -567,7 +568,7 @@ export function foreignCodeDestination(command, { root = null, cwd = null } = {}
     onPart: ({ unwrapped }) => {
       const { bin, args } = unwrapped;
       if (!bin) return null;
-      if (bin === "cd" || bin === "pushd" || bin === "popd" || bin === "chdir") { at = nextCwd(at, bin, args, unwrapped.argOffset, []) ?? base; return null; }
+      if (followFolder(place, unwrapped)) { at = place.now ??= base; return null; }
       let dest = null;
       if (bin === "git") {
         const git = readGitCommand(args, at), d = git.args[0] === "clone" ? cloneDest(git.args.slice(1)) : null;

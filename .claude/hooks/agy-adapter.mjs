@@ -20,6 +20,7 @@ import {
   loadProtectedPaths,
   readJsonSafe,
   segments,
+  startFolderOf,
   updateJsonState,
 } from "../../harness/global/core.mjs";
 import { checkReadPaths, evaluate as evalGuardRead } from "./guard-read.mjs";
@@ -162,7 +163,8 @@ export function toClaudeInput(hook, payload) {
   const session_id = payload?.conversationId ?? null;
   switch (hook) {
     case "guard-bash":
-      return { tool_name: "Bash", tool_input: { command: commandOf(payload) }, session_id, shell: "antigravity" };
+      // Relative names in the command count from the folder it starts in.
+      return { tool_name: "Bash", tool_input: { command: commandOf(payload) }, cwd: startFolderOf(payload), session_id, shell: "antigravity" };
     case "after-bash":
       return {
         tool_name: "Bash",

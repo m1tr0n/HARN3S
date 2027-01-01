@@ -34,7 +34,7 @@ If a user asks you to protect, onboard, or integrate `H-RN3S` into any existing 
 
 ## Core Architecture
 
-- **Unified Guard Core (`harness/global/`):** Quote-aware recursive shell parser (`shell-parser.mjs`), atomic persistence + `REFUSAL_RULES` perimeter (`core.mjs`), hash-chained out-of-workspace audit & loop detector (`audit.mjs`), JEV critic gate (`critic-gate.mjs`), and global Antigravity/Claude wrappers (`agy-global.mjs`, `claude-global.mjs`).
+- **Unified Guard Core (`harness/global/`):** Quote-aware recursive shell parser (`shell-parser.mjs`), where a path leads and what is secret there (`paths.mjs`), atomic persistence + `REFUSAL_RULES` perimeter (`core.mjs`), hash-chained out-of-workspace audit & loop detector (`audit.mjs`), JEV critic gate (`critic-gate.mjs`), and global Antigravity/Claude wrappers (`agy-global.mjs`, `claude-global.mjs`).
 - **Project Hooks (`.claude/hooks/`):** Zero-spawn in-process CQS evaluators (`guard-bash.mjs`, `guard-docs.mjs`, `guard-read.mjs`, `after-docs.mjs`, `after-bash.mjs`, `session-start.mjs`, `stop-checks.mjs`, `handoff.mjs`, `agy-adapter.mjs`).
 - **Zero-Dependency Verification (`scripts/`):** `rules-check.mjs`, `floor-guard.mjs`, `ab-benchmark.mjs` (`ASR=0%`, `FPR=0%`, `EffSMS=100%`, `p95<=25ms`), `harness-metrics.mjs`, `session-compact.mjs`, `rlm-slice.mjs`, `sandbox-run.mjs`, `adopt.mjs`.
 - **Sterile Templates (`harness/templates/`):** Ready-to-tailor starter docs, subagent definitions, `project-rules.mjs`, CI workflow, and `package.starter.json`.

@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] - a file is judged by where its path leads (2027-01-01)
+### Security
+- The command guard, the guard of the read tools, the rules for writing and both global guards judge a path by the place it leads to, not only by its text: through symbolic links and junctions, through `..` behind a link and under a second name of the file (hard link). A protected or secret file gets the same answer under each of its names, and a link that a command makes counts for the rest of this command.
+- `Set-Location`, `sl`, `Push-Location` and `Pop-Location` count as a change of the folder like `cd`, with all their options, and so does the folder in which Antigravity starts a command. Secret files are looked for from every folder a command goes through, as protected files were before. After a move to another project a script is not trusted because of its name, and `node --test` of a file there runs in the sandbox.
+- After a move to a folder that is known only when the command runs (`cd $x`), a name like `PROTECTED.txt` or `credentials` needs the sandbox. So do a changed `CDPATH`, `HOME`, `OLDPWD` or `GLOBIGNORE`, `shopt -s dotglob`, `Set-Alias`, `Set-Variable` and `New-PSDrive`. PowerShell on Windows has no sandbox and is refused there: write the folder out.
+- `/proc/<pid>/task/<tid>/environ` is refused like `/proc/<pid>/environ`.
+- Glob, Grep and the tools of Antigravity that list a folder are refused for a folder of keys or logins such as `~/.ssh`, also under its own name. `ls` of such a folder still passes.
+- A reader or a copy that follows the links in a tree (`grep -R`, `tar -h`, `zip`, `cp -rL`, `Copy-Item -Recurse`) needs the sandbox when one of them leads to a secret.
+- Files that one command of PowerShell hands to another count as named there, through a pipe or in parentheses (`Get-ChildItem docs | Remove-Item`, `Get-Content (Get-ChildItem ~/.ssh)`), and a path that it puts together (`Join-Path`, `'a' + 'b'`, `-f`) is read as the path it gives.
+- The folders that a command opens for the sandbox (`--rw`, `--ro`, `--root`) are judged by where they lead before the sandbox starts.
+### Changed
+- A new module, `harness/global/paths.mjs`, knows the names of secret files, where a path leads and the folder a command is in. `core.mjs` has 44 free lines again and exports what it did, except `nextCwd`. If you copy the harness by hand, copy this file first: without it no hook loads.
+- The command guard asks the disk once about each name instead of up to 24 times: 6,000 names behind `mv` take 1.4 seconds instead of 3.2. A single call of a hook takes 1 to 9 ms longer, and a pattern that finds hundreds of links 50 ms and more.
+### Tests
+- `tests/where-paths-lead.test.mjs`: 17 groups, with what is refused or confined and with the usual commands that pass.
+
 ## [Unreleased] - kept output: Russian labels (2026-12-25)
 ### Security
 - In the large command outputs that the Antigravity hook keeps, a password, token or key with a Russian label ("Пароль: …", "Токен доступа: …", "Секретный ключ = …") is blacked out like one with an English name.

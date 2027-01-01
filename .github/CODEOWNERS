@@ -14,6 +14,7 @@
 /scripts/project-rules.mjs @m1tr0n
 /docs/PROTECTED.txt @m1tr0n
 /harness/global/shell-parser.mjs @m1tr0n
+/harness/global/paths.mjs @m1tr0n
 /harness/global/core.mjs @m1tr0n
 /harness/global/audit.mjs @m1tr0n
 /harness/global/critic-gate.mjs @m1tr0n

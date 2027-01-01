@@ -32,13 +32,14 @@ import {
   extractReadCandidates,
   grepOverSecretTree,
   grepTreeReason,
-  isSecretPath,
   loadProtectedPaths,
   pendingDecisionText,
   reasonFor,
   sandboxRequirementFor,
   sandboxWrapDisabled,
   sandboxWrapDisabledReason,
+  secretReadOf,
+  startFolderOf,
 } from "./core.mjs";
 
 export { REFUSAL_RULES, classifyCommandRefusal, classifyWriteRefusal, isSecretName, isSecretPath, refusalFor } from "./core.mjs";
@@ -201,7 +202,7 @@ export function handle(hook, payload) {
       if (standAside) return allow;
       const command = String(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? "");
       const protectedPaths = ws ? loadProtectedPaths(ws) : [];
-      const refusal = classifyCommandRefusal(command, { protectedPaths, root: ws });
+      const cwd = startFolderOf(payload), refusal = classifyCommandRefusal(command, { protectedPaths, root: ws, cwd });
       if (refusal) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: refusal.ruleId, ...actorPatch, reason: refusal.reason, command, durationMs: performance.now() - t0 }, auditRoot);
@@ -217,7 +218,7 @@ export function handle(hook, payload) {
           : existsSync(globalSbx)
             ? globalSbx.replace(/\\/g, "/")
             : null;
-      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript }) : null;
+      const req = sandboxScript ? sandboxRequirementFor(command, { root: ws, protectedPaths, sandboxScript, cwd }) : null;
       if (req && sandboxWrapDisabled()) { // audit F21: no bare run of a command that needs the sandbox
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", command });
         safeAudit({ session: sessionId, shell: "antigravity", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SANDBOX_WRAP_DISABLED, ...actorPatch, reason: req.reason, command, durationMs: performance.now() - t0 }, auditRoot);
@@ -237,7 +238,7 @@ export function handle(hook, payload) {
     case "guard-read": {
       if (standAside) return allow;
       const candidates = extractReadCandidates(payload?.toolCall?.name, payload?.toolCall?.args);
-      const blocked = candidates.some(isSecretPath);
+      const blocked = secretReadOf(payload?.toolCall?.name, payload?.toolCall?.args, [auditRoot], auditRoot);
       const targetRel = candidates[0] || "";
       if (blocked) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });

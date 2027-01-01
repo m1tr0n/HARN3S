@@ -33,7 +33,6 @@ import {
   extractReadCandidates,
   grepOverSecretTree,
   grepTreeReason,
-  isSecretPath,
   loadProtectedPaths,
   pendingDecisionText,
   powerShellOpaqueExec,
@@ -42,6 +41,7 @@ import {
   sandboxRequirementFor,
   sandboxWrapDisabled,
   sandboxWrapDisabledReason,
+  secretReadOf,
 } from "./core.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -224,7 +224,7 @@ export function handle(hook, input) {
     case "guard-read": {
       const candidates = extractReadCandidates(input?.tool_name, input?.tool_input);
       const targetRel = candidates[0] || "";
-      if (candidates.some(isSecretPath)) {
+      if (secretReadOf(input?.tool_name, input?.tool_input, [auditRoot], auditRoot)) {
         const anomaly = safeAnomaly(auditRoot, sessionId, { hook, tool: toolName, decision: "deny", targetRel });
         safeAudit({ session: sessionId, shell: "claude-code", hook, tool: toolName, decision: "deny", ruleId: REFUSAL_RULES.SECRET_FILE_READ, reason: SECRET_READ, targetRel, durationMs: performance.now() - t0 }, auditRoot);
         const res = deny(SECRET_READ);

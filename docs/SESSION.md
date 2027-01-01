@@ -5,13 +5,13 @@ Updated: 2027-01-01
 ## ✅ Done
 - Up to 2026-12-21: audits, Opus 5.5 plan, fallback write guard, optimizer rounds, PR #4 to #7 merged (CHANGELOG, DECISIONS). A self-locked guard is a known limit (BACKLOG).
 - 2026-12-22/23 (branch `claude/festive-noether-btxujb`, PR #8): `npm test` lists its files by hand, so add each new test file to it. Codex edits pass, and from 0.145 a command that needs the sandbox runs in it. The command guard reads text as bash, zsh, dash and PowerShell do; loops, conditions and brace lists run in the kernel sandbox (not on Windows). The sandbox gives a command the new files it names, its own `/tmp` and loopback (Linux).
-- 2026-12-24 (branch `claude/happy-franklin-3v87h2`, on top of PR #8, both in `main` as 9ab553b; DECISIONS "Command guard and sandbox: another spelling or a second name…"): the owner's list of commands that passed although their plain form is refused is closed. `core.mjs`, `shell-parser.mjs` and `sandbox-run.mjs` are at their size limits (BACKLOG).
+- 2026-12-24 (branch `claude/happy-franklin-3v87h2`, on top of PR #8, both in `main` as 9ab553b; DECISIONS "Command guard and sandbox: another spelling or a second name…"): the owner's list of commands that passed although their plain form is refused is closed. Files near their size limits: BACKLOG.
 - 2026-12-24/25 (in `main` as d1bf8b4; DECISIONS "Six small faults…"): Floor Guard, verify and the Stop hook work without a commit; adoption fills `.gitignore`; kept output is private, recognised secrets are cut. Open: BACKLOG.
 - 2026-12-25 (in `main` as 7fc377a; DECISIONS "Command guard: a folder git tracks…"): a recursive delete is compared with git's list of tracked files, asked for once; no complete answer means a refusal.
 
 ## 🔄 In progress
-- `claude/stoic-albattani-cw7n8e`: the owner's guard task of 2026-12-24; ready, not committed. Until it is in `main` no other session changes `core.mjs`.
-- No review of their own had: the last three guard fixes of PR #8, the corrections after the reviews of 2026-12-24/25.
+- `claude/stoic-albattani-cw7n8e` (DECISIONS "The guards judge a file by where its path leads…"): done, not in `main`: needs green CI and the owner's word. Until then no other session changes `core.mjs`.
+- No review of their own had: the last three guard fixes of PR #8, the corrections after the reviews of 2026-12-24/25 and those on this branch.
 - Repository is public as `m1tr0n/HARN3S` with the `main` ruleset. `main` takes only commits with green `verify` on 3 OSes: push the branch, wait for CI, then, on the owner's word, fast-forward `main`. A macOS job cancelled after 15 minutes without a step (run 51547775770) found no free machine: run the failed jobs again. `origin` here still names the old URL (GitHub redirects; the harness refuses `git remote set-url`).
 - Branch `claude/smoke-check-hosts-179650177012007` stays (remote deletes refused); it holds only the reverted f5eb2f8.
 - Owner steps: live check of Cursor hooks (F12); live check on Antigravity of the agent tool names, the `jetski` brain path and that hooks start in the repository root (`.agents/hooks.json` now names `.claude/hooks/...`); `git config core.hooksPath .githooks` in each other clone.
@@ -20,7 +20,7 @@ Updated: 2027-01-01
 - Optional: delete `~/.agent-harness/audit/` for clean metrics (logs before 2026-12-11 hold test events).
 
 ## ⏸ Blocker
-- The owner's "да" to the 14 protected files listed in the chat of that session.
+- None.
 
 ## ❌ Problem
 - No open critical finding.

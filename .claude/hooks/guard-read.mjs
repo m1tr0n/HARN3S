@@ -7,7 +7,8 @@ import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendHookAudit, trackSessionAnomaly } from "../../harness/global/audit.mjs";
-import { FAIL_CLOSED_REASON, REFUSAL_RULES, SECRET_READ, extractReadCandidates, isSecretName, isSecretPath, reasonFor, stripNtfsArtifacts, grepOverSecretTree as coreGrepOverSecretTree, grepTreeReason } from "../../harness/global/core.mjs";
+import { FAIL_CLOSED_REASON, REFUSAL_RULES, SECRET_READ, extractReadCandidates, isSecretName, isSecretPath, readPathsOf, reasonFor, stripNtfsArtifacts, grepOverSecretTree as coreGrepOverSecretTree, grepTreeReason } from "../../harness/global/core.mjs";
+import { namesakes, oneDecision, placesOf, realpathThroughAncestor, secretAmong } from "../../harness/global/paths.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = process.env.CLAUDE_PROJECT_DIR || path.resolve(HERE, "..", "..");
@@ -35,21 +36,20 @@ function loadReadDenyRules(root) {
   }
 }
 
-export function checkReadPaths(candidates, root = DEFAULT_ROOT) {
-  const deniedList = loadReadDenyRules(root).map((d) => d.toLowerCase());
-  for (const val of candidates) {
-    if (typeof val !== "string" || !val.trim()) continue;
-    const norm = stripNtfsArtifacts(val).replace(/\\/g, "/");
-    if (!norm) continue;
-    if (isSecretPath(norm)) return isSecretName(norm) ? path.posix.basename(norm) : norm;
-    try {
-      const rel = path.relative(root, path.resolve(root, norm)).split(path.sep).join("/");
-      const hit = deniedList.find((d) => rel.toLowerCase() === d);
-      if (hit) return hit;
-    } catch {}
-  }
-  return null;
-}
+/**
+ * The first of the `candidates` that names a secret file or one that a `Read(...)` deny rule lists, or null. The `paths`
+ * among them also count for the file they lead to from each of the folders `cwds`.
+ */
+export const checkReadPaths = oneDecision((candidates, root = DEFAULT_ROOT, paths = candidates, cwds = [root]) => {
+  const given = (list) => list.filter((val) => typeof val === "string" && val.trim()), names = given(paths);
+  const secret = given(candidates).map((val) => stripNtfsArtifacts(val).replace(/\\/g, "/")).find(isSecretPath) ?? secretAmong(names, cwds, root);
+  if (secret) return isSecretName(secret) ? path.posix.basename(secret) : secret;
+  const rules = loadReadDenyRules(root), places = rules.length > 0 ? names.flatMap((name) => placesOf(name, cwds)) : [];
+  return rules.find((rule) => {
+    const files = [root, realpathThroughAncestor(root)].map((top) => path.resolve(top, rule));
+    return places.some((place) => files.some((file) => file.toLowerCase() === place.toLowerCase()) || namesakes(place, () => files).length > 0);
+  }) ?? null;
+});
 
 /** Audit F25, Grep tool: see grepOverSecretTree in core.mjs (shared with the global hooks). */
 export function grepOverSecretTree(toolName, input = {}, root = DEFAULT_ROOT, cwd = null) {
@@ -67,7 +67,7 @@ export function decide(payload = {}, root = DEFAULT_ROOT, _opts = {}) {
   const toolName = String(payload?.tool_name ?? payload?.toolCall?.name ?? "");
   const tool = toolName || "Read";
   const candidates = extractReadCandidates(toolName, input);
-  const hit = checkReadPaths(candidates, root);
+  const hit = checkReadPaths(candidates, root, readPathsOf(toolName, input), [root, ...(payload?.cwd ? [path.resolve(root, String(payload.cwd))] : [])]);
   const targetRel = candidates[0] || hit || "";
   const tree = hit ? null : grepOverSecretTree(toolName, input, root, payload?.cwd);
   if (tree) {

@@ -1,8 +1,8 @@
 // Reads a command line the way its shell does and walks every command in it (v4.3 ARCH-01; synced to ~/.agent-harness/).
 import path from "node:path";
 import vm from "node:vm";
+import { foldPaths, setOf } from "./paths.mjs";
 
-const setOf = (words) => new Set(words.split(" "));
 export const SHELL_BINS = setOf("sh bash zsh dash ksh");
 export const ENV_DECL_BINS = setOf("export local declare readonly typeset");
 export const JS_EVAL_BINS = setOf("node nodejs bun deno perl ruby tsx");
@@ -875,6 +875,8 @@ export function tokenizeShellArgs(segment, { known = null, names = null, mode = 
 }
 
 const PS_VARIABLE_RE = /\$(?:(?:\w+:)?(\w+)|[$?^])/y, PS_CODEPOINT_RE = /`u\{([\da-fA-F]{1,6})\}/y, PS_PWD_RE = /^\s*(?:pwd|gl|Get-Location)\s*$/i;
+// The folder PowerShell is in: `$PWD.Path`, `(Get-Location).Path`.
+const PS_CWD_RE = /(?:\$pwd|\$\{pwd\}|\$?\(\s*(?:pwd|gl|get-location)\s*\))\.(?:provider)?path\b/gi;
 // A `$( … )` in a string is read again at each level; the walk refuses such nesting far earlier.
 const MAX_WORD_DEPTH = 40;
 const PS_LEAD_RE = new RegExp(String.raw`^\s*(?:(?:&|\.(?=${PS_CALLED_RE.source})|${PS_KEYWORD_RE.source})\s*)*`, "i");
@@ -882,7 +884,7 @@ const PS_LEAD_RE = new RegExp(String.raw`^\s*(?:(?:&|\.(?=${PS_CALLED_RE.source}
 // separate words, and `( … )`, `@( … )` and `$( … )` are read in place: `git ('reset', '--hard')` runs `git reset --hard`.
 function powerShellWords(part, unresolvedOut = null, empty = false, level = 0) {
   // What a word such as `x=1` sets for a POSIX shell is decided in the reading for that shell.
-  const list = Object.assign(new WordList(), { assigned: Infinity }), text = String(part ?? "");
+  const list = Object.assign(new WordList(), { assigned: Infinity }), text = String(part ?? "").replace(PS_CWD_RE, "$$PWD");
   const variable = (source, name) => {
     if (/^\$null$/i.test(source)) { if (list.operator) list.add(""); return; }
     if (/^pwd$/i.test(name)) { list.add("."); return; }
@@ -994,25 +996,28 @@ export function unwrapCommandTokens(tokens, forceValueAt = -1) {
   return res;
 }
 
-const PS_NO_VAL_FLAGS = setOf("-nop -noprofile -noni -noninteractive -nol -nologo -sta -mta -b -bypass -sshs -login -l -v -noe -noexit");
-const PS_VAL_FLAGS = setOf("-ep -executionpolicy -w -windowstyle -inputformat -if -outputformat -of -configurationname -version -wd -workingdirectory -settingsfile -custompipename -configurationfile");
+/** The options of PowerShell that take the next word. PowerShell reads the beginning of an option like the whole, and `/c` and `--c` like `-c`. */
+const PS_CLI_VALUE_RE = /^-(?:v|ep|ex|w|if|inp|o|config|cus|settings|ea|encodeda)[a-z]*$/;
+/** Its other options. A word that looks like one and is none of them is for PowerShell the name of a script: `pwsh -x` runs the file `-x`. */
+const PS_CLI_PLAIN = "-login -noexit -nologo -noninteractive -noprofile -noprofileloadtime -interactive -mta -sta -help -? -servermode -socketservermode -sshservermode -namedpipeservermode -removeworkingdirectorytrailingcharacter".split(" ");
 const CMD_NO_VAL_FLAGS = setOf("/d /q /v:on /v:off /e:on /e:off /f:on /f:off /s /u /a");
 export const CMD_SWITCH_RE = /^\/-?[a-z](?::[^\s/\\]*)?$/i;
 
-/** Parses PowerShell (`powershell`/`pwsh`) CLI flags into `{ kind: 'command'|'encoded'|'file'|'positional'|'none', ... }`. */
+/** Parses PowerShell (`powershell`/`pwsh`) CLI flags into `{ kind: 'command'|'encoded'|'file'|'positional'|'none', ... }`; `dir` is the folder of `-WorkingDirectory`. */
 export function parsePowerShellCli(args) {
-  const operand = (list) => (/\.ps1$/i.test(list[0]) ? { kind: "file", file: list[0] } : { kind: "positional", command: list.join(" ") });
+  let dir;
+  const operand = (list) => (/\.ps1$/i.test(list[0]) ? { kind: "file", file: list[0], dir } : { kind: "positional", command: list.join(" "), dir });
   for (let i = 0; i < args.length; i++) {
-    const a = String(args[i] ?? ""), [, name, attached] = /^([^:=]*)(?:[:=]([\s\S]*))?$/.exec(a), flag = name.toLowerCase(), rest = args.slice(i + 1);
-    if (a === "--") return rest[0] ? operand(rest) : { kind: "none" };
-    if (PS_NO_VAL_FLAGS.has(flag)) continue;
-    if (PS_VAL_FLAGS.has(flag)) { if (attached === undefined) i++; continue; }
-    if (/^-(?:e|ec|enc|encoded|encodedcommand)$/.test(flag)) return { kind: "encoded", payload: attached ?? rest[0] };
-    if (/^-(?:c|command)$/.test(flag)) return { kind: "command", command: (attached ? [attached, ...rest] : rest).join(" ") };
-    if (/^-(?:f|file)$/.test(flag)) return { kind: "file", file: attached ?? rest[0] ?? "" };
+    const a = String(args[i] ?? "").replace(/^(?:\/|[-\u2013-\u2015]{1,2})(?=[a-z]+(?:[:=]|$))/i, "-"), [, name, attached] = /^([^:=]*)(?:[:=]([\s\S]*))?$/.exec(a), flag = name.toLowerCase(), rest = args.slice(i + 1), is = (option) => flag.length > 1 && option.startsWith(flag);
+    if (a === "--") return rest[0] ? operand(rest) : { kind: "none", dir };
+    if (PS_CLI_VALUE_RE.test(flag)) { const value = attached ?? args[++i]; if (/^-w(?:d$|o)/.test(flag)) dir = value; continue; }
+    if (flag === "-ec" || is("-encodedcommand")) return { kind: "encoded", payload: attached ?? rest[0], dir };
+    if (is("-command")) return { kind: "command", command: (attached ? [attached, ...rest] : rest).join(" "), dir };
+    if (is("-file")) return { kind: "file", file: attached ?? rest[0] ?? "", dir };
     if (!a.startsWith("-")) return operand(args.slice(i));
+    if (!PS_CLI_PLAIN.some((option) => option.startsWith(flag))) return { kind: "file", file: args[i], dir };
   }
-  return { kind: "none" };
+  return { kind: "none", dir };
 }
 
 /** Parses `cmd` CLI switches into `{ kind: 'command'|'file'|'none', ... }`. */
@@ -1110,8 +1115,9 @@ export function extractNestedCommands({ bin, args, envSplitCmd }, names = null, 
   }
   if (bin === "powershell" || bin === "pwsh" || bin === "cmd") {
     const cli = bin === "cmd" ? parseCmdCli(args) : parsePowerShellCli(args), child = cli.kind === "encoded" ? decodePsUtf16Le(cli.payload) : cli.command;
-    if (child) nested.push(child);
-    if (cli.kind === "none" || child === "-") nested.push(input); // It reads its commands from its input.
+    // Without a command it reads its commands from its input.
+    const move = cli.dir ? `Set-Location '${cli.dir.replace(/'/g, "''")}'; ` : "", runs = [child, cli.kind === "none" || child === "-" ? input : ""].filter(Boolean);
+    nested.push(...runs.map((text) => move + text));
   } else if (bin === "eval") nested.push(rest.join(" "));
   else if (bin === "git") nested.push(...gitRuns(args, quoted));
   // bash runs the action string of `trap ACTION SIGNAL…` as code (DECISIONS 2026-12-18).
@@ -1295,7 +1301,7 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
     const words = args.map((word, i) => told(word, names[argOffset + i]));
     if (bin === "printf") return printfText(words[0] === "--" ? words.slice(1) : words) ?? (exhaust("length"), "");
     if (bin === "find") return (some ? foundBy : found)(words).join(words.includes("-print0") ? "\0" : "\n");
-    if (bin === "ls") return words.filter((word) => /^(?!-)(?:[\s\S]*[*?]|[\s\S]*\w$)/.test(word)).join("\n");
+    if (/^(?:ls|readlink|realpath)$/.test(bin)) return words.filter((word) => /^(?!-)(?:[\s\S]*[*?]|[\s\S]*\w$)/.test(word)).join("\n");
     if (bin !== "echo") return /^(?:cat|tee|sort|uniq|head|tail|tac|grep)$/.test(bin) ? readBy(tokens, names, () => read(some || /^(?:head|tail|grep)$/.test(bin))) : "";
     const line = words.slice(words.findIndex((word) => !/^-[neE]+$/.test(word))).join(" ");
     return line.includes("\\") ? `${line}\n${escaped(line)}` : line;
@@ -1314,7 +1320,7 @@ function visit(command, { variables = new Variables(), onPipeline = null, onPart
       if (differsInOldBash(text)) readings.push([text, "old"]);
     }
     // PowerShell runs nothing of a text it cannot parse, and where a POSIX shell may get it that reading is there already.
-    if (as === "only" || (as && !read(unit, "ps").invalid)) readings.push([unit, "ps"]);
+    if (as === "only" || (as && !read(unit, "ps").invalid)) for (const text of new Set([unit, foldPaths(unit, (own) => read(own, "ps").nodes)])) readings.push([text, "ps"]);
     try {
       readings.forEach(([text, mode], k) => {
         let repeats = k > 0;
