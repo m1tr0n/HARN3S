@@ -11,10 +11,10 @@
 - Files that one command of PowerShell hands to another count as named there, through a pipe or in parentheses (`Get-ChildItem docs | Remove-Item`, `Get-Content (Get-ChildItem ~/.ssh)`), and a path that it puts together (`Join-Path`, `'a' + 'b'`, `-f`) is read as the path it gives.
 - The folders that a command opens for the sandbox (`--rw`, `--ro`, `--root`) are judged by where they lead before the sandbox starts.
 ### Changed
-- A new module, `harness/global/paths.mjs`, knows the names of secret files, where a path leads and the folder a command is in. `core.mjs` has 44 free lines again and exports what it did, except `nextCwd`. If you copy the harness by hand, copy this file first: without it no hook loads.
+- A new module, `harness/global/paths.mjs`, knows the names of secret files, where a path leads and the folder a command is in. `core.mjs` has 19 free lines and exports what it did, except `nextCwd`. If you copy the harness by hand, copy this file first: without it no hook loads.
 - The command guard asks the disk once about each name instead of up to 24 times: 6,000 names behind `mv` take 1.4 seconds instead of 3.2. A single call of a hook takes 1 to 9 ms longer, and a pattern that finds hundreds of links 50 ms and more.
 ### Tests
-- `tests/where-paths-lead.test.mjs`: 17 groups, with what is refused or confined and with the usual commands that pass.
+- `tests/where-paths-lead.test.mjs`: 18 groups, with what is refused or confined and with the usual commands that pass.
 
 ## [Unreleased] - kept output: Russian labels (2026-12-25)
 ### Security
