@@ -2228,9 +2228,9 @@ function sandboxRequirement(command, options = {}) {
       if (foldersRead(unwrapped, seenCwds) || (how ? secretsFromAny(sourcesOf(bin, args), followsLinks(bin, args)) : found.length > 0 && secretsFromAny(found))) {
         return { result: wrap(`${how ?? `'${bin}' reading`} a tree that holds secret files requires OS sandbox confinement`, 0) };
       }
-      // Of a pattern the folder it looks in counts.
-      const trees = TREE_COPY_BINS.has(bin) && followsLinks(bin, args) ? sourcesOf(bin, args).map((word) => homePath(word).replace(/(^|\/)[^/]*[*?[][^]*$/, "$1.")) : [];
-      if (trees.some((dir) => [...seenCwds].some((at) => at && linksToSecrets(path.resolve(at, dir))))) return { result: wrap(`'${bin}' copies what stands behind a link to a secret file or folder and requires OS sandbox confinement`, 0) };
+      // Of a pattern the folder it looks in counts, with the names that its first part finds there.
+      const trees = new Set(TREE_COPY_BINS.has(bin) && followsLinks(bin, args) ? sourcesOf(bin, args).map((word) => homePath(word).replace(/(^|\/)([^/]*[*?[][^/]*)[^]*$/, "$1.\0$2")) : []);
+      if ([...trees].map((tree) => tree.split("\0")).some(([dir, part]) => [...seenCwds].some((at) => at && linksToSecrets(path.resolve(at, dir), part)))) return { result: wrap(`'${bin}' copies what stands behind a link to a secret file or folder and requires OS sandbox confinement`, 0) };
       if (made.length === 0) linksMade(unwrapped, seenCwds);
       return null;
     },
